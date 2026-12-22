@@ -1,7 +1,7 @@
 """Kills the program, its commands and a client that has tools at random, during sessions that do everything at once, moves,
 deletes and reboots among them. Half the time the program ends itself, at a system call that writes. kill.py SEED KILLS [FAULTS]"""
 import collections, random, re, sqlite3, traceback
-from agent import *
+from chai import *
 from branch import IN_TREE, Tree, against_log, calls_of
 
 SEED, KILLS = int(sys.argv[1]), int(sys.argv[2])
@@ -558,7 +558,7 @@ try:
             print("trial %d, %d kills, %.0f s" % (trials, kills, time.time() - start), flush=True)
             if agent:
                 agent.remove()
-            agent = Agent(faults=FAULTS, init="(import (agent client-tools))\n(client-patience '(1500 . 1500))")
+            agent = Chai(faults=FAULTS, init="(import (chai engine client-tools))\n(client-patience '(1500 . 1500))")
         t, before = Trial(agent, trials), len(problems)
         trials += 1
         try:

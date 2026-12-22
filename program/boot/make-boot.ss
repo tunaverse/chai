@@ -24,7 +24,7 @@
 ;; walked depth first: each lands after everything it needs. Chez's own have
 ;; no object file.
 (define ordered
-  (let loop ([todo '((chez-agent main))] [done '()])
+  (let loop ([todo '((chai main))] [done '()])
     (cond
       [(null? todo) done]
       [(member (car todo) done) (loop (cdr todo) done)]
@@ -40,7 +40,7 @@
 ;; Chez 10.4.1 empties every fxvector literal that vfasl-convert-file writes,
 ;; and (json) has two tables of them, so only Chez's own boot files are
 ;; converted, which starts them sooner.
-(apply make-boot-file (in-output "agent.boot") '("scheme" "petite")
+(apply make-boot-file (in-output "chai.boot") '("scheme" "petite")
   (append (map library-object-filename ordered) (list start)))
 (vfasl-convert-file (string-append chez-folder "/petite.boot") (in-output "petite.boot") '())
 (vfasl-convert-file (string-append chez-folder "/scheme.boot") (in-output "scheme.boot") '("petite"))

@@ -1,5 +1,5 @@
-(import (chezscheme) (test) (support) (scripted) (agent) (only (agent system) path-join ensure-folder!)
-  (chez-agent instructions))
+(import (chezscheme) (test) (support) (scripted) (chai engine) (only (chai engine system) path-join ensure-folder!)
+  (chai instructions))
 
 (define (put! path text)
   (ensure-folder! (path-parent path))
@@ -8,16 +8,16 @@
 ;; What a new session's model is told, and what went wrong.
 (define (told folder project)
   (define settings (path-join folder "settings"))
-  (call-with-agent folder
+  (call-with-engine folder
     (scripted-plugins (make-script '())
       (lambda () (register-prompt-section! "introduction" introduction))
       (lambda () (register-prompt-section! "AGENTS.md" (agents-files settings)))
       (lambda ()
         (register-prompt-section! "skills" (skills-list (list (path-join settings "skills"))))))
-    (lambda (agent)
-      (let ([s (create-session! agent project)])
-        (say agent s "x")
-        (let ([context (last-body agent s "context-opened")])
+    (lambda (engine)
+      (let ([s (create-session! engine project)])
+        (say engine s "x")
+        (let ([context (last-body engine s "context-opened")])
           (values (vector->list (get context "system")) (get context "problems")))))))
 
 (define (place-of text part)

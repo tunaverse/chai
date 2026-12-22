@@ -1,10 +1,10 @@
-;;; What an agent was doing when it was killed. The program in
+;;; What an engine was doing when it was killed. The program in
 ;;; tests/recovery runs one until it kills itself; the test then opens the
 ;;; same folder with the same plugins, in which nothing kills.
 (library (scenarios)
   (export scenario-plugins begin-scenario! kill-self! ran)
-  (import (chezscheme) (ai) (agent) (agent plugin) (scripted) (support)
-    (only (agent system) path-join pause!))
+  (import (chezscheme) (ai) (chai engine) (chai plugin) (scripted) (support)
+    (only (chai engine system) path-join pause!))
 
   (define (kill-self!)
     (load-shared-object #f)
@@ -26,7 +26,7 @@
                 (let ([line (get-line in)]) (if (eof-object? line) (reverse lines) (loop (cons line lines)))))))
           '())))
 
-  ;; DIE! is kill-self! in the agent that dies, and void in the one after.
+  ;; DIE! is kill-self! in the engine that dies, and void in the one after.
   (define (scenario-plugins folder die!)
     (define (kill-at place call) (when (equal? (call-argument call "die") place) (die!)))
     (define (run call)
@@ -79,49 +79,49 @@
 
   (define (die-at-end folder die!) (when (file-exists? (path-join folder "die-at-end")) (die!)))
 
-  (define (busy? agent session what) (equal? what (get (session-state agent session) "reason")))
+  (define (busy? engine session what) (equal? what (get (session-state engine session) "reason")))
 
-  ;; Does what NAME says until the agent is killed.
-  (define (begin-scenario! agent folder name)
+  ;; Does what NAME says until the engine is killed.
+  (define (begin-scenario! engine folder name)
     (define work (work-folder-of folder))
-    (unless (exists (lambda (e) (equal? (get e "session") "s")) (list-sessions agent))
-      (create-session! agent work '() "s")
+    (unless (exists (lambda (e) (equal? (get e "session") "s")) (list-sessions engine))
+      (create-session! engine work '() "s")
       (case name
         [("branch-summary")
-         (say agent "s" "m0" "m1")
-         (move! agent "s" (said-id agent "s" "m1") '((summary . #t)))
-         (send! agent "s" "n")]
+         (say engine "s" "m0" "m1")
+         (move! engine "s" (said-id engine "s" "m1") '((summary . #t)))
+         (send! engine "s" "n")]
         [("compaction")
-         (say agent "s" "m0" "m1" "m2")
-         (compact! agent "s")]
+         (say engine "s" "m0" "m1" "m2")
+         (compact! engine "s")]
         [("asks")
-         (send! agent "s" "asks")
-         (eventually "it asks" (lambda () (busy? agent "s" "question")))
+         (send! engine "s" "asks")
+         (eventually "it asks" (lambda () (busy? engine "s" "question")))
          (kill-self!)]
         [("queue")
-         (send! agent "s" "reply2")
-         (eventually "it replies" (lambda () (busy? agent "s" "replying")))
-         (send! agent "s" "f1")
-         (send! agent "s" "f2")
+         (send! engine "s" "reply2")
+         (eventually "it replies" (lambda () (busy? engine "s" "replying")))
+         (send! engine "s" "f1")
+         (send! engine "s" "f2")
          (kill-self!)]
         [("labelled")
-         (send! agent "s" "reply2")
-         (eventually "it replies" (lambda () (busy? agent "s" "replying")))
-         (label! agent "s" (said-id agent "s" "reply2") "here")
+         (send! engine "s" "reply2")
+         (eventually "it replies" (lambda () (busy? engine "s" "replying")))
+         (label! engine "s" (said-id engine "s" "reply2") "here")
          (kill-self!)]
         [("cancelled")
-         (send! agent "s" "cancelled")
-         (eventually "it runs" (lambda () (pair? (bodies agent "s" "tool-started"))))
-         (cancel-turn! agent "s")
+         (send! engine "s" "cancelled")
+         (eventually "it runs" (lambda () (pair? (bodies engine "s" "tool-started"))))
+         (cancel-turn! engine "s")
          (kill-self!)]
         [("locked")
-         (create-session! agent work '() "t")
-         (send! agent "s" "locked")]
+         (create-session! engine work '() "t")
+         (send! engine "s" "locked")]
         [("ended")
          (call-with-output-file (path-join folder "die-at-end") (lambda (out) (display "x" out)))
-         (send! agent "s" "x")]
+         (send! engine "s" "x")]
         [("held")
-         (send! agent "s" "reply")]
-        [else (send! agent "s" name)]))
+         (send! engine "s" "reply")]
+        [else (send! engine "s" name)]))
     (pause! 20000)
-    (error 'begin-scenario! "nothing killed the agent" name)))
+    (error 'begin-scenario! "nothing killed it" name)))

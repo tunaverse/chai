@@ -100,7 +100,7 @@ program: $(LAYOUTS) $(PROCESS_SHIM) $(EXE)/gen/sqlite/shared-object.sls $(EXE)/g
 	  $(abspath $(PROCESS_SHIM)) $(wildcard $(abspath $(SQLITE_DIR))/build/sqlite/libsqlite3.$(SHARED)) \
 	  $(wildcard $(abspath $(LIBCURL_DIR))/build/curl/cmake/lib/libcurl.$(SHARED))
 	$(CC) -c -I $(EXE)/boot -o $(EXE)/boot-files.o program/boot/embed.S
-	$(CAP) $(CC) -O2 -I$(CHEZ_DIR) -I$(PROCESS_DIR)/src/process -std=gnu11 $(if $(DARWIN),,-rdynamic) -o build/bin/chez-agent program/boot/main.c \
+	$(CAP) $(CC) -O2 -I$(CHEZ_DIR) -I$(PROCESS_DIR)/src/process -std=gnu11 $(if $(DARWIN),,-rdynamic) -o build/bin/chai program/boot/main.c \
 	  $(EXE)/boot-files.o $(PROCESS_SOURCES) $(EXE)/sqlite3.o $(LINK_CURL) $(foreach name,brotlidec brotlicommon zstd,$(call archive,$(name))) \
 	  $(CHEZ_DIR)/libkernel.a $(CHEZ_DIR)/liblz4.a $(CHEZ_DIR)/libz.a $(OPENSSL_LIBRARIES) $(SYSTEM_LIBRARIES)
 

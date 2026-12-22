@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: chez-agent
+          path: chai
       - uses: actions/checkout@v7
         with:
           repository: jaybonthius/chez-ai
@@ -73,13 +73,13 @@ jobs:
         run: brew install cmake pkgconf openssl@3 brotli zstd
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
-        working-directory: chez-agent
+        working-directory: chai
       - run: make -k test
-        working-directory: chez-agent
+        working-directory: chai
         timeout-minutes: 10
       - run: make -k test LEVEL=3
-        working-directory: chez-agent
+        working-directory: chai
         timeout-minutes: 10
       - run: make cases
-        working-directory: chez-agent
+        working-directory: chai
         timeout-minutes: 15

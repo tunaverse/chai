@@ -7,7 +7,7 @@ import os, re, shutil, subprocess, sys
 
 # name, file, what stands there, what the fault puts in its place, tests to run until one fails, and, when the fault's own
 # sign is that something never comes, what the test then says
-PROGRAM = "../../program/chez-agent/"
+PROGRAM = "../../../program/chai/"
 
 FAULTS = [
     ("a decision is saved though another record came first", "store.sls",
@@ -29,7 +29,7 @@ FAULTS = [
      "(< (item-n i) (state-cut s))", "#f", ["turn"]),
     ("the prompt is made anew for each request", "loop.sls",
      "(items (context-system context))", 
-     "(call-with-values (lambda () (system-prompt agent session now)) (lambda (texts problems) texts))",
+     "(call-with-values (lambda () (system-prompt engine session now)) (lambda (texts problems) texts))",
      ["tree", "compaction"]),
     ("calls have the vendor's ids", "state.sls",
      '(format "c~a_~a" (json-ref (entry-body e) "asked") place)', "(tool-call-id part)", ["turn", "tools"]),
@@ -38,8 +38,8 @@ FAULTS = [
      "[(not (verdict? verdict)) (loop (cdr hooks))]", ["tools"]),
     ("locks do not hold", "engine.sls",
      "[(or (not owner) (equal? owner me))", "[#t", ["tools"]),
-    ("locks are lost with the agent", "opening.sls",
-     "(for-each (lambda (session) (take-locks! agent session)) sessions)", "(void)", ["recovery"]),
+    ("locks are lost with the engine", "opening.sls",
+     "(for-each (lambda (session) (take-locks! engine session)) sessions)", "(void)", ["recovery"]),
     ("a tool's intent is not saved", "calls.sls",
      "(define (save-intent! a data)\n    (define id (attempt-id a))\n    (unless",
      "(define (save-intent! a data)\n    (define id (attempt-id a))\n    (unless #t", ["recovery", "tools"]),
@@ -48,12 +48,12 @@ FAULTS = [
      "(let ([outcome 'not-started])\n      (cond\n        [(outcome? outcome) outcome]", ["recovery"]),
     ("a watcher's last record is not compared", "commands.sls",
      "(equal? (stored-id known) id)", "#t", ["sessions"], "all came again"),
-    ("two agents open one folder", "system.sls",
+    ("two engines open one folder", "system.sls",
      "(fx= 0 (c-flock fd lock-exclusive-nonblocking))", "#t", ["storage"]),
     ("a move is lost", "commands.sls",
      "(save! store session (state-n s) (list (moved s)) (place-branch place))", "(list 1)", ["tree"]),
     ("a move is made again", "commands.sls",
-     "(define before (earlier agent session request))\n      (cond\n        [before (if",
+     "(define before (earlier engine session request))\n      (cond\n        [before (if",
      "(define before #f)\n      (cond\n        [before (if", ["tree"]),
     ("a move drops what waits", "state.sls",
      "(next-turn (add-spent s (get \"usage\") (get \"cost\")))",
@@ -66,7 +66,7 @@ FAULTS = [
      "(define changed? (changed-after? (storage store) session (state-end branch)))", "(define changed? #f)",
      ["tree"]),
     ("a call that has just ended is asked what became of it", "calls.sls",
-     "(when (as-it-was? agent session c)\n            (let", "(when #t\n            (let", ["tools"]),
+     "(when (as-it-was? engine session c)\n            (let", "(when #t\n            (let", ["tools"]),
     ("a crash looks like a clean stop", "opening.sls",
      '[else "crash"]', '[else "stop"]', ["recovery"]),
     ("a session whose last record is a label is taken for finished", "storage.sls",
@@ -78,7 +78,7 @@ FAULTS = [
     ("a client's new process is taken for the old one", "client-tools.sls",
      "[(and now run (not (string=? (car now) run)))", "[(and #f now run (not (string=? (car now) run)))", ["case:a_client_that_has_tools"], "'activity': 'working'"),
     ("a client that has a tool is not told that its result is saved", "calls.sls",
-     "(tell-result-saved! agent session id)", "(void)", ["case:a_client_that_has_tools"], "no tool-saved"),
+     "(tell-result-saved! engine session id)", "(void)", ["case:a_client_that_has_tools"], "no tool-saved"),
     ("a part can name any file", "files.sls",
      "[(and (content-name? name) (file-exists? (file-path folder name)))", "[(file-exists? (file-path folder name))",
      ["case:what_is_asked_wrongly"]),
@@ -148,7 +148,7 @@ def main(arguments):
     for name, file, old, new, tests, *sign in FAULTS:
         if only and not re.search(only, name):
             continue
-        path = os.path.join(COPY, "src", "agent", file)
+        path = os.path.join(COPY, "src", "chai", "engine", file)
         whole = open(path).read()
         if whole.count(old) != 1:
             sys.exit("%r is %d times in %s" % (old, whole.count(old), file))

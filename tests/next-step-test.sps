@@ -3,7 +3,7 @@
 ;;; ROUNDS sequences are tried, beginning with the random seed SEED.
 (import (chezscheme) (json) (ai) (only (ai format) make-reply-builder reply-origin-for begin-text!
     append-part! begin-tool-call! set-stop! set-usage! finish-reply! make-usage)
-  (test) (agent json) (agent errors) (agent state))
+  (test) (chai engine json) (chai engine errors) (chai engine state))
 
 (define (variable name default) (let ([v (getenv name)]) (if v (string->number v) default)))
 (define rounds (variable "ROUNDS" 1500))
@@ -132,7 +132,7 @@
           [else (earlier)]))))
 (define (held-by-a-move?) (eq? (held-by-an-end) 'a-move))
 
-(define (held-by-the-end-of-an-agent?)
+(define (held-by-the-end-of-an-engine?)
   (let loop ([rest (reverse records)] [crashes 0] [held? #f])
     (if (null? rest)
         held?
@@ -145,14 +145,14 @@
           [("turn-ended" "moved" "forked") (loop (cdr rest) 0 #f)]
           [("continue") (loop (cdr rest) 0 #f)]
           [else (loop (cdr rest) crashes held?)]))))
-(define (held?) (or (held-by-an-end) (held-by-the-end-of-an-agent?)))
-(define (stopped?) (or (held-by-the-end-of-an-agent?) (and (held-by-an-end) (not (moving?)))))
+(define (held?) (or (held-by-an-end) (held-by-the-end-of-an-engine?)))
+(define (stopped?) (or (held-by-the-end-of-an-engine?) (and (held-by-an-end) (not (moving?)))))
 
 ;; Whether R is a continue that takes up a turn that had ended.
 (define (reopens? r)
   (and (string=? (type r) "continue")
        (as-of (before r)
-         (and (not (open?)) (owed?) (not (held-by-a-move?)) (not (held-by-the-end-of-an-agent?))))))
+         (and (not (open?)) (owed?) (not (held-by-a-move?)) (not (held-by-the-end-of-an-engine?))))))
 (define (open?)
   (exists (lambda (r) (or (member (type r) '("model-started" "summary-asked")) (reopens? r))) (this-turn)))
 ;; Whether this turn has to end with a reply, and is not only a compaction.
@@ -458,7 +458,7 @@
     (add! "tools-changed" '(("added" . #((("name" . "x") ("description" . "d")))) ("removed" . #()))))
   (let ([asked (add! "model-started" `(("purpose" . ,purpose) ("takes" . ,(list->vector takes))))])
     (when (chance 3) (disturb!))
-    ;; Three times in ten the agent ends here.
+    ;; Three times in ten the engine ends here.
     (case (random 10)
       [(0 1 2) (void)]
       [(3 4)

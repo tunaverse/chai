@@ -26,11 +26,11 @@ SYM(scheme_boot_end):
 
   DATA
   .p2align 4
-  .globl SYM(agent_boot_start)
-  .globl SYM(agent_boot_end)
-SYM(agent_boot_start):
-  .incbin "agent.boot"
-SYM(agent_boot_end):
+  .globl SYM(chai_boot_start)
+  .globl SYM(chai_boot_end)
+SYM(chai_boot_start):
+  .incbin "chai.boot"
+SYM(chai_boot_end):
 
 #if defined(__ELF__)
   .section .note.GNU-stack,"",@progbits

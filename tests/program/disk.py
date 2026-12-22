@@ -1,9 +1,9 @@
 """Fills the disk under the program, again and again, and sometimes kills it while the disk is full. disk.py ROUNDS SEED"""
 import random
-from agent import *
+from chai import *
 rounds, seed = int(sys.argv[1]), int(sys.argv[2])
 random.seed(seed)
-a = Agent()
+a = Chai()
 base, seen = a.base, a.small_disk(os.environ.get("DISK", "48m"))
 disk = os.path.join(base, "disk")
 sent, refused, failed_edits, waits, killed, longest = 0, 0, 0, 0, 0, 0

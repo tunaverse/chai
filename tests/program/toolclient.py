@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A client that owns tools. It keeps each call's result until the agent says it is saved. toolclient.py SOCKET CONTROL EFFECTS"""
+"""A client that owns tools. It keeps each call's result until Chai says it is saved. toolclient.py SOCKET CONTROL EFFECTS"""
 import random, sys, threading
-from agent import *
+from chai import *
 path, control, effects = sys.argv[1:4]
 run, calls, offered = str(os.getpid()), {}, {}
 

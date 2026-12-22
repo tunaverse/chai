@@ -1,11 +1,11 @@
 (library (support)
-  (export new-folder remove-folder call-with-test-agent call-with-agent work-folder-of
+  (export new-folder remove-folder call-with-test-engine call-with-engine work-folder-of
     scripted-plugins say wait records types bodies last-body record-of said-id get
     contains? eventually call-refused results outcomes count-of
     define-gate tool hook tiny-png)
-  (import (chezscheme) (json) (ai) (agent) (only (agent plugin) make-agent-tool) (agent json) (agent system) (scripted)
-    (only (agent engine) agent-store) (only (agent store) storage)
-    (only (agent storage) stored-records) (only (agent tree) record->json))
+  (import (chezscheme) (json) (ai) (chai engine) (only (chai plugin) make-agent-tool) (chai engine json) (chai engine system) (scripted)
+    (only (chai engine core) engine-store) (only (chai engine store) storage)
+    (only (chai engine storage) stored-records) (only (chai engine tree) record->json))
 
   (define (new-folder)
     (ensure-folder! "build/scratch")
@@ -21,63 +21,63 @@
       (set-default-settings! '((provider . "scripted") (model . "m1")))
       (for-each (lambda (add) (add)) more)))
 
-  (define (call-with-agent folder plugins procedure)
-    (let ([agent (open-agent (path-join folder "data") plugins)])
+  (define (call-with-engine folder plugins procedure)
+    (let ([engine (open-engine (path-join folder "data") plugins)])
       (dynamic-wind
         void
-        (lambda () (procedure agent))
-        (lambda () (close-agent agent 0)))))
+        (lambda () (procedure engine))
+        (lambda () (close-engine engine 0)))))
 
-  ;; PROCEDURE is given the agent and a new session in a folder of its own.
-  (define (call-with-test-agent plugins procedure)
+  ;; PROCEDURE is given the engine and a new session in a folder of its own.
+  (define (call-with-test-engine plugins procedure)
     (let ([folder (new-folder)])
       (dynamic-wind
         void
         (lambda ()
-          (call-with-agent folder plugins
-            (lambda (agent) (procedure agent (create-session! agent (work-folder-of folder) '() "s")))))
+          (call-with-engine folder plugins
+            (lambda (engine) (procedure engine (create-session! engine (work-folder-of folder) '() "s")))))
         (lambda () (remove-folder folder)))))
 
   (define patience 20000)
 
-  (define (wait agent session)
-    (let ([how (wait-until-idle agent session patience)])
+  (define (wait engine session)
+    (let ([how (wait-until-idle engine session patience)])
       (when (eq? how 'working)
-        (error 'wait "the session does not come to rest" (session-state agent session)))
+        (error 'wait "the session does not come to rest" (session-state engine session)))
       how))
 
-  (define (say agent session . messages)
-    (for-each (lambda (message) (send! agent session message) (wait agent session)) messages))
+  (define (say engine session . messages)
+    (for-each (lambda (message) (send! engine session message) (wait engine session)) messages))
 
-  (define (records agent session)
-    (map record->json (stored-records (storage (agent-store agent)) session 0 1000000)))
+  (define (records engine session)
+    (map record->json (stored-records (storage (engine-store engine)) session 0 1000000)))
   (define (get value . path) (apply json-ref value path))
-  (define (types agent session) (map (lambda (r) (get r "type")) (records agent session)))
-  (define (bodies agent session type)
+  (define (types engine session) (map (lambda (r) (get r "type")) (records engine session)))
+  (define (bodies engine session type)
     (map (lambda (r) (get r "body"))
-         (filter (lambda (r) (equal? (get r "type") type)) (records agent session))))
-  (define (last-body agent session type) (car (reverse (bodies agent session type))))
-  (define (count-of type agent session) (length (bodies agent session type)))
+         (filter (lambda (r) (equal? (get r "type") type)) (records engine session))))
+  (define (last-body engine session type) (car (reverse (bodies engine session type))))
+  (define (count-of type engine session) (length (bodies engine session type)))
 
   ;; The nth record of a type, or the last.
   (define record-of
     (case-lambda
-      [(agent session type) (car (reverse (all-of agent session type)))]
-      [(agent session type n) (list-ref (all-of agent session type) n)]))
-  (define (all-of agent session type)
-    (filter (lambda (r) (equal? (get r "type") type)) (records agent session)))
+      [(engine session type) (car (reverse (all-of engine session type)))]
+      [(engine session type n) (list-ref (all-of engine session type) n)]))
+  (define (all-of engine session type)
+    (filter (lambda (r) (equal? (get r "type") type)) (records engine session)))
 
   (define (part-text parts) (get (vector-ref parts 0) "text"))
 
-  (define (said-id agent session text)
+  (define (said-id engine session text)
     (get (find (lambda (r) (equal? (part-text (get r "body" "parts")) text))
-           (reverse (all-of agent session "user-message")))
+           (reverse (all-of engine session "user-message")))
       "id"))
 
   ;; Each (NAME OUTCOME TEXT), in the order in which they were saved.
-  (define (results agent session)
+  (define (results engine session)
     (map (lambda (b) (list (get b "name") (get b "outcome") (part-text (get b "parts"))))
-         (bodies agent session "tool-result")))
+         (bodies engine session "tool-result")))
 
   (define (contains? text part)
     (let ([n (string-length text)] [m (string-length part)])
@@ -95,7 +95,7 @@
   ;; The kind of the refusal, or what the thunk gave.
   (define (call-refused thunk)
     (guard (c [(session-error? c) (session-error-kind c)]) (thunk)))
-  (define (outcomes agent session) (map cadr (results agent session)))
+  (define (outcomes engine session) (map cadr (results engine session)))
 
   ;; A gate that a test opens, and that a tool waits at.
   (define-syntax define-gate

@@ -6,7 +6,7 @@ import re, hashlib, json, os, random, socket, struct, sys, threading, time
 LOG = open(sys.argv[1], "a", buffering=1)
 FAULTS = float(os.environ.get("MOCK_FAULTS", "0"))
 DELAY = float(os.environ.get("MOCK_DELAY", "0.002"))
-PLAIN = "MOCK_PLAIN" in os.environ  # so that the cost of a long request is the agent's
+PLAIN = "MOCK_PLAIN" in os.environ  # so that the cost of a long request is Chai's
 SUMMARY = "Summary of the conversation so far:\n"
 lock, answered, tokens = threading.Lock(), {}, {}
 

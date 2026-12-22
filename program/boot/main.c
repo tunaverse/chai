@@ -8,13 +8,13 @@
 
 extern char petite_boot_start[], petite_boot_end[];
 extern char scheme_boot_start[], scheme_boot_end[];
-extern char agent_boot_start[], agent_boot_end[];
+extern char chai_boot_start[], chai_boot_end[];
 
 int main(int argc, const char *argv[]) {
   Sscheme_init(0);
   Sregister_boot_file_bytes("petite", petite_boot_start, petite_boot_end - petite_boot_start);
   Sregister_boot_file_bytes("scheme", scheme_boot_start, scheme_boot_end - scheme_boot_start);
-  Sregister_boot_file_bytes("agent", agent_boot_start, agent_boot_end - agent_boot_start);
+  Sregister_boot_file_bytes("chai", chai_boot_start, chai_boot_end - chai_boot_start);
   Sbuild_heap(argv[0], 0);
   char resolved[PATH_MAX];
 #ifdef __APPLE__

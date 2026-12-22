@@ -1,6 +1,6 @@
 """The program through its socket and its commands, killed at chosen moments among them. cases.py [--only TEXT]"""
 import base64, stat, traceback
-from agent import *
+from chai import *
 from branch import Tree, against_log, calls_of
 
 CASES = {}
@@ -33,7 +33,7 @@ def turn(c, v, session, text, **k):
 
 
 def again(a, v, session="s", **hello):
-    """A client of the agent that has come after, which watches from where the view is."""
+    """A client of Chai that has come after, which watches from where the view is."""
     c = a.client(**hello)
     v.live, v.state = {}, None
     c.call("watch", session=session, **v.place())
@@ -85,8 +85,8 @@ def starting_and_stopping(a):
     r = a.command("restart")
     assert r.returncode == 0 and a.client().hello["pid"] != pid, r
     assert a.command("stop").returncode == 0 and not a.answers()
-    assert a.command("stop").stderr == "No agent runs.\n"
-    # What is saved can be read without an agent.
+    assert a.command("stop").stderr == "Chai does not run.\n"
+    # What is saved can be read without a Chai that runs.
     assert a.command("list").stdout.startswith("s  ") and len(a.command("export", "s").stdout.splitlines()) == len(exported)
     r = a.command("export", "none")
     assert r.returncode == 2 and "no such session: none" in r.stderr, r
@@ -108,7 +108,7 @@ def a_service_that_comes_back(a):
     pid = c.hello["pid"]
     unit = open("/proc/%d/cgroup" % pid).read().strip().split("/")[-1]
     try:
-        assert unit.startswith("chez-agent-"), unit
+        assert unit.startswith("chai-"), unit
         v = open_session(a, c)
         c.call("send", session="s", text=script("m1", [tool("bash", command="sleep 1; echo $GREETING; echo x >> ran; umask")]))
         until(c, v, lambda v: "tool-started" in kinds(v.records))
@@ -175,7 +175,7 @@ def the_folder_is_private(a):
 
 @case
 def without_a_runtime_folder(a):
-    path = "/tmp/chez-agent-%d" % os.getuid()
+    path = "/tmp/chai-%d" % os.getuid()
     if os.path.exists(path):
         return "%s is there already" % path
     try:
@@ -230,7 +230,7 @@ def an_init_in_several_files(a):
     assert results(v.records) == [("greet", "done", '{"to":"you"}')]
 
 
-# ---------------------------------------------------------------- commands and files when the agent dies
+# ---------------------------------------------------------------- commands and files when Chai dies
 
 @case
 def commands_outlive_the_agent(a):
@@ -350,7 +350,7 @@ def threads_that_cannot_be_started(a):
         assert time.time() < end, state
         # A command's shell may not have been able to start it either.
         if state["activity"] == "waiting":
-            failed += "the agent failed on this session" in state["reason"]
+            failed += "Chai failed on this session" in state["reason"]
             time.sleep(1)
             c.go_on("s")
         time.sleep(0.1)
@@ -582,7 +582,7 @@ def a_client_that_has_tools(a):
     time.sleep(0.2)
     c = a.client(instance="editor", run="1")
     assert called(c) == first
-    a.kill()  # so is the agent
+    a.kill()  # so is Chai
     a.serve()
     w, c = again(a, v), a.client(instance="editor", run="1")
     assert called(c) == first
@@ -601,7 +601,7 @@ def a_client_that_has_tools(a):
         try:
             c = a.client(instance="editor", run="2")
             break
-        except Refused as e:  # until the agent has seen the old one go
+        except Refused as e:  # until Chai has seen the old one go
             assert e.args[0] == 5
             time.sleep(0.02)
     look = called(c)
@@ -916,7 +916,7 @@ def what_agents_files_say_reaches_the_model(a):
 def main(only):
     failed, names = [], [n for n in CASES if not only or only in n]
     for name in names:
-        a, start = Agent(), time.time()
+        a, start = Chai(), time.time()
         try:
             skipped = CASES[name](a)
             print("%s %-42s %.1f s" % ("skip " if skipped else "ok   ", name, time.time() - start), skipped or "", flush=True)

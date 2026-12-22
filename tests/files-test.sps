@@ -1,18 +1,18 @@
 ;;; The program's read, write and edit, called as the loop calls them.
-(import (except (chezscheme) read write) (test) (support) (scripted) (agent) (host) (only (agent system) path-join)
-  (chez-agent files))
+(import (except (chezscheme) read write) (test) (support) (scripted) (chai engine) (host) (only (chai engine system) path-join)
+  (chai tools files))
 
 (define (add tool) (lambda () (register-tool! tool)))
 
 ;; Each STEP is a list of calls; gives the results, each (NAME OUTCOME TEXT).
 (define (results-of folder . calls)
   (let ([script (make-script (list (cons "go" (append (map list calls) '("end")))))])
-    (call-with-agent folder
+    (call-with-engine folder
       (scripted-plugins script (add read-tool) (add write-tool) (add edit-tool))
-      (lambda (agent)
-        (let ([s (create-session! agent (work-folder-of folder))])
-          (say agent s "go")
-          (results agent s))))))
+      (lambda (engine)
+        (let ([s (create-session! engine (work-folder-of folder))])
+          (say engine s "go")
+          (results engine s))))))
 
 (define-syntax with-folder
   (syntax-rules ()
@@ -161,11 +161,11 @@
                            ("new" . ,(format "done ~a\n" i))))
                       (iota 20))
                  "end")))])
-      (call-with-agent folder (scripted-plugins script (add edit-tool))
-        (lambda (agent)
-          (let ([s (create-session! agent (work-folder-of folder))])
-            (say agent s "go")
-            (check-equal? (make-list 20 "done") (outcomes agent s))))))
+      (call-with-engine folder (scripted-plugins script (add edit-tool))
+        (lambda (engine)
+          (let ([s (create-session! engine (work-folder-of folder))])
+            (say engine s "go")
+            (check-equal? (make-list 20 "done") (outcomes engine s))))))
     (check-equal? (apply string-append (map (lambda (i) (format "done ~a\n" i)) (iota 20))) (text-in path))))
 
 (define (call-with-home home thunk)

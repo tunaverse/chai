@@ -1,4 +1,4 @@
-"""What a session's records mean as a tree, worked out from the list alone and apart from the agent's code."""
+"""What a session's records mean as a tree, worked out from the list alone and apart from Chai's code."""
 import hashlib
 import json
 
@@ -13,7 +13,7 @@ def text_of(parts):
 
 
 def calls_of(r):
-    """The calls of a reply by the ids that the agent gives them."""
+    """The calls of a reply by the ids that Chai gives them."""
     if r["type"] != "message":
         return {}
     calls = [p for p in r["body"]["reply"]["parts"] if p["type"] == "tool-call"]

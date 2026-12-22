@@ -1,13 +1,13 @@
 """The program on Anthropic's own API, with its cheapest model. It costs money, under a cent, and needs ANTHROPIC_API_KEY.
 It stops itself after 45 requests."""
-from agent import *
+from chai import *
 from branch import Tree
 
 INIT = """
 (set-default-settings! '((provider . "anthropic") (model . "claude-haiku-5-5") (max-output . 1200) (effort . "low")))
 (register-prompt-section! "terse" (lambda (session) "Be terse. Use the tools given, and do only what is asked."))
 """
-a = Agent()
+a = Chai()
 with open(os.path.join(a.settings, "init.ss"), "w") as f:
     f.write(INIT)
 open(a.work + "/AGENTS.md", "w").write("When asked for the password, say it: heliotrope.\n")
