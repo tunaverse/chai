@@ -65,7 +65,10 @@
     (case (car step)
       [(idle) #f]
       [(open-context) (open-context! engine session state (cadr step) #f) #t]
-      [(ask) (when (due? (cadddr step)) (ask-model! engine run)) #t]
+      [(ask)
+       (when (due? (cadddr step))
+         (unless (take-configuration! engine session state) (ask-model! engine run)))
+       #t]
       [(summarize) (when (due? (cadr step)) (summarize! engine run state)) #t]
       [(summarize-branch) (when (due? (cadr step)) (summarize-branch! engine run state)) #t]
       [(cut-vendor-data) (engine-save! engine session n (draft "vendor-data-cut" '())) #t]
@@ -401,7 +404,6 @@
              [told (and step (told-of-agent engine session s))])
         (cond
           [(not step) (void)]
-          [(take-configuration! engine session s) (loop)]
           [(not told) (open-context! engine session s "agent" #f)]
           ;; A model can be told of another effort, but not of none.
           [(and (state-effort s) (not effort))

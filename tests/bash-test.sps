@@ -2,7 +2,7 @@
 ;;; the engine dies is tested with the program itself.
 (import (chezscheme) (test) (support) (scripted) (ai) (chai engine)
   (only (chai engine registry) make-call make-services make-session agent-tool-start agent-tool-cancel outcome-kind)
-  (only (chai engine system) path-join pause! monotonic-milliseconds) (chai tools bash))
+  (only (chai engine system) path-join pause! monotonic-milliseconds) (chai tools bash) (chai tools conversing))
 
 (define (with-commands commands procedure)
   (let ([folder (new-folder)]
@@ -73,6 +73,50 @@
     (check (contains? (cadr result) "first\n"))
     (check (contains? (cadr result) "last\n"))))
 
+(define (background-call command . more) `((call "bash" ("command" . ,command) ("background" . #t) ,@more)))
+(define (with-background lines settings procedure)
+  (let ([folder (new-folder)] [script (make-script lines)])
+    (dynamic-wind
+      void
+      (lambda ()
+        (call-with-engine folder (scripted-plugins script (lambda () (for-each register-tool! (list bash-tool subagent-tool))))
+          (lambda (engine) (procedure engine (create-session! engine (work-folder-of folder) settings "s")))))
+      (lambda () (remove-folder folder)))))
+(define (end-of engine s)
+  (eventually "the work ends" (lambda () (pair? (bodies engine s "work-ended"))))
+  (let ([body (last-body engine s "work-ended")]) (list (get body "outcome") (get (vector-ref (get body "parts") 0) "text"))))
+
+(test "a command in the background has only the time limit that was asked for, but in a child also the usual one"
+  (with-background (list (list "go" (background-call "echo on; sleep 0.7; echo off") "went on")) '((command-time . 0.2))
+    (lambda (engine s)
+      (say engine s "go")
+      (check-equal? "went on" (last-reply engine s))
+      (check-equal? '("done" "on\noff\n") (end-of engine s))))
+  (with-background (list (list "go" (background-call "sleep 48.21" '("timeout" . 0.2)) "went on")) '()
+    (lambda (engine s)
+      (say engine s "go")
+      (check-equal? "failed" (car (end-of engine s)))
+      (check (not (alive? "48.21")))))
+  (with-background (list '("go" ((call "subagent" ("task" . "serve"))) "end") (list "serve" (background-call "sleep 48.22") "serving")) '((command-time . 0.2))
+    (lambda (engine s)
+      (say engine s "go")
+      (check (contains? (caddr (car (results engine s))) "ok [bash-1 has ended: failed]"))
+      (check (not (alive? "48.22"))))))
+
+(test "a command that the user sends to the background goes on for as long as it takes, and a stop ends it"
+  (with-background '(("go" ((call "bash" ("command" . "echo on; sleep 48.23"))) "went on")) '((command-time . 0.6))
+    (lambda (engine s)
+      (send! engine s "go")
+      (eventually "it runs" (lambda () (alive? "48.23")))
+      (send-to-background! engine s (get (last-body engine s "tool-started") "call"))
+      (wait engine s)
+      (pause! 900)
+      (check (alive? "48.23"))
+      (check-equal? '("on\n" 0 #t) (call-with-values (lambda () (read-work engine s "bash-1")) list))
+      (end-work! engine s "bash-1")
+      (check (not (alive? "48.23")))
+      (check-equal? "cancelled" (car (end-of engine s))))))
+
 (test "a cancel ends a command and all that it started"
   (with-commands '("echo on; sleep 48.12 & sleep 48.12")
     (lambda (engine s folder)
@@ -104,8 +148,8 @@
     (define call
       (make-call "c" "bash" (list (cons "command" (format "sleep 2; echo x > '~a'" marker)) (cons "timeout" 10))
         (make-session #f "s" (work-folder-of folder)) '(("PATH" . "/usr/bin:/bin")) '()
-        (make-services (lambda (data) ((agent-tool-cancel bash-tool) call data)) void (lambda (text) (void)) void
-          (lambda () #f) (lambda () folder) (lambda (call words) words))))
+        (make-services (lambda (data child) ((agent-tool-cancel bash-tool) call data)) void (lambda (text) (void)) void
+          (lambda () #f) (lambda () folder) (lambda (call words) words) (lambda () #f) (lambda () #f) void)))
     (let ([ms (took (lambda () (check (not (eq? 'done (outcome-kind ((agent-tool-start bash-tool) call)))))))])
       (check (< ms 1500)))
     (pause! 2200)

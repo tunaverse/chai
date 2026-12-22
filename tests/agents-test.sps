@@ -217,7 +217,7 @@
             (check-equal? '("find" "grep" "ls" "read") (sort string<? (offered engine child)))
             (check (not (told? engine child "that subagent can start"))))
           (say engine s "dig")
-          (check-equal? "dug" (caddr (car (reverse (results engine s)))))
+          (check (contains? (caddr (car (reverse (results engine s)))) "dug\n\n[To ask"))
           (let ([deep (child-of engine s 1)])
             (check (member "subagent" (offered engine deep)))
             (check-equal? '("done") (outcomes engine deep))))

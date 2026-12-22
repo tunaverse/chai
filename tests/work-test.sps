@@ -46,7 +46,7 @@
 
 (define (goes-on engine s) (map (lambda (w) (get w "work")) (vector->list (get (session-state engine s) "work"))))
 (define (last-shown script) (shown (car (script-requests script))))
-(define news "[bash-1 has ended: done]built")
+(define news "[bash-1 has ended: done]\nbuilt")
 (define (ended? engine s) (null? (goes-on engine s)))
 (define (work-ends! engine s text outcome)
   (define before (length (goes-on engine s)))
@@ -187,7 +187,7 @@
     (check-equal? 'idle (wait engine s))
     (check-equal? 0 (count-of "work-told" engine s))
     (say engine s "x")
-    (check-equal? '("[bash-2 has ended: cancelled]stopped" "[bash-1 has ended: cancelled]stopped" "x")
+    (check-equal? '("[bash-2 has ended: cancelled]\nstopped" "[bash-1 has ended: cancelled]\nstopped" "x")
       (list-tail (last-shown script) 8))))
 
 (test "a tool that does not end when it is told to loses its work, and nothing waits for it"
@@ -205,7 +205,7 @@
     (check-equal? '("It is not known what became of bash-1.") (notices engine s))
     (check-equal? 0 (count-of "work-told" engine s))
     (say engine s "x")
-    (check (member "[bash-1 has ended: unknown]Who knows." (last-shown script)))))
+    (check (member "[bash-1 has ended: unknown]\nWho knows." (last-shown script)))))
 
 (test "a session that is deleted takes its work with it"
   (with-work (script engine s)
@@ -220,7 +220,7 @@
     (say engine s "go")
     (eventually "it ends" (lambda () (ended? engine s)))
     (wait engine s)
-    (check (member "[bash-1 has ended: done]hidden" (last-shown script)))))
+    (check (member "[bash-1 has ended: done]\nhidden" (last-shown script)))))
 
 ;;; ---------------------------------------------------------------- hidden
 

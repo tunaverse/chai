@@ -448,7 +448,9 @@
     (define store (engine-store engine))
     (define there
       (branch-at store session (stored-parent (result-of-call (storage store) session (work-call w) 0))))
-    (define a (attempt-in engine session there (find-call there (work-call w))))
+    (define c (find-call there (work-call w)))
+    ;; What a branch says is not all of a session's state.
+    (define a (new-attempt engine session (state-of engine session) c (tool-named (call-state-name c) (state-tools there))))
     (for-each (lambda (key) (hold-lock! engine session (work-call w) key)) (attempt-locks a))
     (when (begin-work! engine session (work-call w) (handle a)) (run-attempt! a 'settle)))
 

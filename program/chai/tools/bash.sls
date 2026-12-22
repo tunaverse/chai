@@ -164,9 +164,9 @@
       [(= (size-of folder) 0) (done "(no output)" details)]
       [else (done (whole-output folder) details)]))
 
-  (define (why-stop folder limit deadline)
+  (define (why-stop folder limit deadline limited?)
     (cond
-      [(and deadline (> (monotonic-milliseconds) deadline))
+      [(and (> (monotonic-milliseconds) deadline) (limited?))
        (format "it ran longer than ~a seconds. Give a longer timeout if it needs one" limit)]
       [(> (size-of folder) (most-output)) (format "it wrote more than ~a bytes" (most-output))]
       [else #f]))
@@ -182,8 +182,8 @@
   (define (wait call folder data own)
     (define limit (cdr (assoc "timeout" data)))
     ;; Whoever waits for this session would otherwise wait for a server too.
-    (define awaited? (or (session-parent (call-session call)) (session-setting (call-session call) 'unattended)))
-    (define (limited?) (or (cdr (assoc "asked" data)) awaited? (not (call-in-background? call))))
+    (define (awaited?) (or (session-parent (call-session call)) (session-setting (call-session call) 'unattended)))
+    (define (limited?) (or (cdr (assoc "asked" data)) (not (call-in-background? call)) (awaited?)))
     ;; Chez's monotonic clock begins with its process, so only the time of day
     ;; tells how long a command had run under another.
     (define ran (if own 0 (max 0 (- (seconds-now) (cdr (assoc "began" data))))))
@@ -209,7 +209,7 @@
                (stop! folder)
                (in-doubt folder "The command was stopped.")]
               [gone? (in-doubt folder "The command was started and was then killed.")]
-              [(why-stop folder limit (and (limited?) deadline))
+              [(why-stop folder limit deadline limited?)
                => (lambda (why)
                     ;; The disk may be full, of this command's output even.
                     (guard (c [(i/o-error? c) (void)]) (write-text (stopped folder) why))

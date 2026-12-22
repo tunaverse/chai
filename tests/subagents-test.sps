@@ -53,7 +53,7 @@
     (eventually "it ends" (lambda () (null? (goes-on engine s))))
     (wait engine s)
     (check-equal? 1 (count-of "work-told" engine s))
-    (check (starts-with? (list-ref (last-shown script s) 4) "[subagent-1 has ended: done]found it\n\n[To ask this agent more"))
+    (check (starts-with? (list-ref (last-shown script s) 4) "[subagent-1 has ended: done]\nfound it\n\n[To ask this agent more"))
     (check-equal? 10 (get (vector-ref (get (last-body engine s "work-ended") "spent") 0) "output"))))
 
 (define again-lines
@@ -110,7 +110,7 @@
       (check-equal? "[subagent-1 asks you, and waits for your answer]\n1. Which? (red, blue)\n2. Why?" (list-ref shown 3))
       (check-equal? '(("ask" "done" "The blue one.")) (results engine child))
       (check-equal? "session" (get (last-body engine child "answer") "origin" "kind"))
-      (check (exists (lambda (m) (and (string? m) (starts-with? m "[subagent-1 has ended: done]found it"))) shown)))
+      (check (exists (lambda (m) (and (string? m) (starts-with? m "[subagent-1 has ended: done]\nfound it"))) shown)))
     (check-equal? 1 (length (bodies engine s "turn-ended")))))
 
 (test "the user can answer for the parent, which then knows it; and nobody but a child has one"
@@ -130,7 +130,7 @@
     (eventually "it ends" (lambda () (null? (goes-on engine s))))
     (open!)
     (wait engine s)
-    (check (exists (lambda (request) (exists (lambda (m) (and (string? m) (contains? m "has ended: done]found it"))) (shown request))) (script-requests script)))))
+    (check (exists (lambda (request) (exists (lambda (m) (and (string? m) (contains? m "has ended: done]\nfound it"))) (shown request))) (script-requests script)))))
 
 (test "the model waits for work, reads it and stops it, and hears the user meanwhile"
   (with-agents (script engine s)

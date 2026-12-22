@@ -895,6 +895,192 @@ def subagents(a):
     wait_for(lambda: not a.groups())
 
 
+def background(command, **more):
+    return tool("bash", command=command, background=True, **more)
+
+
+def news(v):
+    return [text_of(r["body"]["parts"]) for r in v.records if r["type"] == "work-told"]
+
+
+@case
+def work_that_goes_on(a):
+    """A command and an agent go on after their turn, through a kill and a restart; they are read, sent there, and stopped."""
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [background("echo on; sleep 1.5; echo x >> ran; echo off"), tool("subagent", task=script("k1", [tool("bash", command="sleep 1; echo y >> ran")]), background=True)]))
+    works = {w["tool"]: w for w in v.state["work"]}
+    assert v.state["activity"] == "idle" and set(works) == {"bash", "subagent"} and works["subagent"]["session"].startswith("s."), v.state
+    assert v.state["children"][0]["work"] == works["subagent"]["work"]
+    assert {e["session"]: e.get("work") for e in c.call("list")["sessions"]}["s"] == 2
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    assert len(c.call("state", session="s")["work"]) == 2
+    a.command("restart")
+    a.process.wait()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and not v.state["work"] and len(news(v)) == 2)
+    assert sorted(open(a.work + "/ran").read().split()) == ["x", "y"]
+    assert any("has ended: done]\non\noff\n" in t for t in news(v)) and any("has ended: done]\nack:; reply 1 to k1." in t for t in news(v)), news(v)
+    c.call("send", session="s", text=script("m2", [tool("bash", command="echo here; sleep 50")]))
+    until(c, v, lambda v: any(t[0] == "here\n" for t in v.live.values()))
+    call = [r for r in v.records if r["type"] == "tool-started"][-1]["body"]["call"]
+    name = c.call("send-to-background", session="s", call=call)["work"]
+    refused(3, c, "send-to-background", session="s", call="none")
+    until(c, v, lambda v: idle(v) and v.state["work"])
+    assert c.call("read-work", session="s", work=name) == {"text": "here\n", "at": 0, "running": True}
+    assert c.call("read-work", session="s", work=name, **{"from": 3})["text"] == "e\n"
+    refused(3, c, "message-work", session="s", work=name, text="x")
+    c.call("stop-work", session="s", work=name)
+    wait_for(lambda: not a.groups())
+    until(c, v, lambda v: idle(v) and not v.state["work"])
+    assert not os.path.isdir(a.data + "/calls/s") or not os.listdir(a.data + "/calls/s")
+    turns = v.state["turn"]
+    turn(c, v, "s", script("m3"))
+    assert v.state["turn"] == turns + 1 and "has ended: cancelled]" in news(v)[-1]
+    good(a)
+
+
+@case
+def a_reboot_while_work_goes_on(a):
+    """What became of it is not known, which starts no turn; the user is told, and so is the model with his next message."""
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [background("echo on; sleep 60")]))
+    wait_for(lambda: c.call("read-work", session="s", work="bash-1")["text"])
+    a.kill()
+    a.reboot()
+    for r in v.records:
+        if r["type"] == "tool-started":
+            r["body"] = json.loads(a.query("SELECT body FROM record WHERE type = 'tool-started'")[0][0])
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and not v.state["work"])
+    assert [r["body"]["text"] for r in v.records if r["type"] == "notice"] == ["It is not known what became of bash-1."] and v.state["turn"] == 2
+    turn(c, v, "s", script("m2"))
+    assert "The machine restarted while the command ran." in news(v)[0]
+    good(a)
+
+
+@case
+def a_child_that_asks_its_parent(a):
+    """It has its parent's conversation, asks it, and is asked again."""
+    os.makedirs(a.settings + "/agents")
+    open(a.settings + "/agents/second.md", "w").write("---\ndescription: Goes on from here\ncontext: parent\n---\nYou are the second.\n")
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1"))
+    c.call("send", session="s", text=script("m2", [tool("subagent", agent="second", task="look")]))
+    until(c, v, lambda v: any(r["type"] == "tool-result" for r in v.records), 30)
+    child = v.records[-1]["body"].get("details", {}).get("session") or next(r for r in v.records if r["type"] == "tool-result")["body"]["details"]["session"]
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 3)
+    forked = next(r for r in a.records(child) if r["type"] == "forked")
+    assert forked["body"]["parent"]["session"] == "s"
+    entries = [e for e in a.vendor.entries() if e.get("session") in ("s", child)]
+    first = next(e for e in entries if e["session"] == child)
+    before = [e for e in entries if e["session"] == "s"][1]
+    assert first["prefix"] == before["prefix"] and first["items"][:len(before["items"])] != [], (first, before)
+    w = View()
+    c.call("watch", session=child)
+    until(c, w, idle)
+    turn(c, w, child, script("k1", [tool("ask", parent=True, questions=[{"text": "Which?"}])]))
+    assert results(w.records)[-1][1] == "failed" and "does not wait" in results(w.records)[-1][2], results(w.records)
+    c.call("unwatch", session=child)
+    c.notes = []
+    c = again(a, v)
+    c.call("send", session="s", text=script("m3", [tool("subagent", task=script("k2", [tool("ask", parent=True, questions=[{"text": "Which?"}])]))]))
+    until(c, v, lambda v: v.state["children"] and v.state["children"][0]["requests"] and "work-asked" in kinds(v.records))
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and v.state["work"])
+    assert any("asks you, and waits for your answer]\n1. Which?" in t for t in news(v)), news(v)
+    c.call("message-work", session="s", work=v.state["work"][0]["work"], text="That one.")
+    until(c, v, lambda v: idle(v) and not v.state["work"])
+    asker = [s for s in a.sessions() if s.startswith("s.") and s != child][0]
+    assert results(a.records(asker)) == [("ask", "done", "That one.")]
+    good(a)
+
+
+@case
+def what_clients_can_list_find_and_take_elsewhere(a):
+    os.makedirs(a.settings + "/skills/tides")
+    open(a.settings + "/skills/tides/SKILL.md", "w").write("---\nname: tides\ndescription: When it turns\n---\nx\n")
+    a.serve()
+    c = a.client()
+    models = c.call("models")["models"]
+    haiku = next(m for m in models if m["provider"] == "anthropic" and m["name"] == "claude-haiku-5-5")
+    assert haiku["window"] == 1000000 and "low" in haiku["efforts"]
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("read", path="nothing.txt")]))
+    assert [s["name"] for s in c.call("skills")["skills"]] == [s["name"] for s in c.call("skills", session="s")["skills"]] == ["tides"]
+    refused(-32603, c, "skills", session="none")
+    c.call("create", session="t", folder=a.base)
+    assert [e["session"] for e in c.call("list", search="NOTHING.txt")["sessions"]] == ["s"]
+    assert [e["session"] for e in c.call("list", search=a.base)["sessions"]] in (["s", "t"], ["t", "s"])
+    whole = a.command("export", "s").stdout
+    open(a.base + "/s.jsonl", "w").write(whole)
+    r = a.command("import", a.base + "/s.jsonl")
+    assert r.returncode == 0, r
+    copy = r.stdout.strip()
+    assert a.records(copy) == v.records and a.command("export", copy).stdout == whole
+    w = View()
+    c.call("watch", session=copy)
+    turn(c, w, copy, script("m2"))
+    refused(8, c, "import", session="x", records=[{"n": 1}])
+    good(a)
+
+
+@case
+def plugins_from_git(a):
+    source = a.base + "/plugin"
+    os.mkdir(source)
+    git = lambda *args: subprocess.run(["git", "-C", source, "-c", "user.name=a", "-c", "user.email=a@b", *args], check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+
+    def commit(text):
+        open(source + "/plugin.ss", "w").write('(register-method! "says" (lambda (params) "%s"))' % text)
+        git("add", "-A")
+        git("commit", "-q", "-m", "x")
+    commit("one")
+    a.init('(use-plugin "file://%s")' % source)
+    a.serve()
+    assert a.client().call("says") == "one"
+    commit("two")
+    r = a.command("update")
+    assert r.returncode == 0 and "file://%s: " % source in r.stdout and "chai restart" in r.stdout, r
+    assert "has nothing new" in a.command("update").stdout
+    assert a.client().call("says") == "one"
+    a.command("restart")
+    a.process.wait()
+    assert a.client().call("says") == "two"
+
+
+@case
+def without_a_model(a):
+    """The user is told what to write where, and the session goes on once he has."""
+    path = a.settings + "/init.ss"
+    whole = open(path).read()
+    open(path, "w").write("")
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1"))
+    said = v.state["last-turn"]["message"]
+    assert "No provider is chosen" in said and path in said and "set-default-settings!" in said, said
+    a.kill()
+    open(path, "w").write(whole)
+    a.serve()
+    c = again(a, v)
+    c.go_on("s")
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 3)
+    assert acks(v.records) == ["m1"], v.records[8:]
+
+
 @case
 def what_agents_files_say_reaches_the_model(a):
     open(a.settings + "/AGENTS.md", "w").write("Say it in French.")

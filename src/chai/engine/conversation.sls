@@ -45,9 +45,13 @@
   (define (news-parts news record answered?)
     (define (text->part text) (object (field "type" "text") (field "text" text)))
     (if (eq? (news-about news) 'ended)
-        (list->vector
-          (cons (text->part (format "[~a has ended: ~a]" (news-work news) (json-ref record "outcome")))
-            (items (json-ref record "parts"))))
+        (let* ([parts (items (json-ref record "parts"))]
+               [first (and (pair? parts) (equal? (json-ref (car parts) "type") "text") (car parts))]
+               [heading (format "[~a has ended: ~a]\n" (news-work news) (json-ref record "outcome"))])
+          (list->vector
+            (if first
+                (cons (replace-fields first (field "text" (string-append heading (json-ref first "text")))) (cdr parts))
+                (cons (text->part heading) parts))))
         (vector
           (text->part
             (apply string-append

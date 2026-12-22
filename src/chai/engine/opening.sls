@@ -112,7 +112,8 @@
     (engine-stage-set! engine 'stopped)
     (for-each (lambda (session) (cancel-model-call! engine session)) (busy-sessions engine))
     (wait-for-sessions cancel-patience)
-    (stop-listening! engine)
     ;; Not worth a wait for a full disk: the next engine takes it for a crash.
     (guard (c [(disk-trouble? c) (void)]) (set-meta! store "ended" "stop"))
+    ;; What was saved before that has been told to the listeners by now.
+    (stop-listening! engine)
     (close-store! store)))
