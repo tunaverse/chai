@@ -76,6 +76,11 @@
   (check-equal? "ok f2" (last-reply agent "s"))
   (check-equal? 3 (count-of "turn-ended" agent "s")))
 
+(after-dying (agent folder "labelled")
+  (check-equal? 'idle (wait agent "s"))
+  (check-equal? 2 (count-of "model-started" agent "s"))
+  (check-equal? 1 (count-of "turn-ended" agent "s")))
+
 (after-dying (agent folder "cancelled")
   (check-equal? 'idle (wait agent "s"))
   (check-equal? "cancelled" (last-reason agent "s"))

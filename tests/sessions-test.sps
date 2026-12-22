@@ -206,3 +206,31 @@
       (eventually "it is told" (lambda () (pair? (seen 'state))))
       (delete-session! agent s)
       (eventually "it is gone" (lambda () (equal? '("s") (seen 'deleted)))))))
+
+;;; ---------------------------------------------------------------- serving
+
+(define (serve-in-thread agent path limit)
+  (let ([why #f])
+    (fork-thread (lambda () (set! why (guard (c [#t c]) (serve-agent! agent path limit)))))
+    (lambda () why)))
+
+(test "an agent answers at a socket until it has had nothing to do for long enough, or is closed"
+  (let ([folder (new-folder)])
+    (define path (path-join folder "s/socket"))
+    (define (listening?) (file-exists? path))
+    (call-with-agent folder (scripted-plugins (make-script '()))
+      (lambda (agent)
+        (let ([why (serve-in-thread agent path 200)])
+          (eventually "it listens" listening?)
+          (check-raises error? (serve-agent! agent path))
+          (eventually "it ends" why)
+          (check-equal? 'idle (why))
+          (check (not (listening?))))
+        (let ([why (serve-in-thread agent path #f)])
+          (eventually "it listens again" listening?)
+          (check-equal? #o600 (get-mode path))
+          (close-agent agent 0)
+          (eventually "it ends" why)
+          (check-equal? 'closed (why)))
+        (check-raises assertion-violation? (serve-agent! agent "socket"))))
+    (remove-folder folder)))

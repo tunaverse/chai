@@ -6,7 +6,7 @@
     (only (agent registry) make-registry call-with-registry registry-problem)
     (only (agent opening) start-agent!)
     (only (agent store) open-store close-store! storage)
-    (only (agent storage) stored-session-exists? stored-session-list stored-records)
+    (only (agent storage) storage-trouble? stored-session-exists? stored-session-list stored-records)
     (only (agent tree) record->json) (chez-agent places) (chez-agent bash) (chez-agent files)
     (chez-agent conversing) (chez-agent instructions) (chez-agent background)
     (prefix (chez-agent client) agent:))
@@ -70,7 +70,16 @@
           [(answered?) #f]
           ;; Another one ends, or reads the sessions for its user.
           [else (pause! 100) (open)])))
-    (let ([agent (open)])
+    ;; #f stands for trouble, as what open gives can be #f too.
+    (define (opened told?)
+      (let ([result
+             (guard (c [(storage-trouble? c)
+                        (unless told?
+                          (say (string-append "Waiting, as nothing can be saved: " (condition-text c))))
+                        #f])
+               (list (open)))])
+        (cond [result (car result)] [else (pause! 1000) (opened #t)])))
+    (let ([agent (opened #f)])
       (cond
         [(not agent) 3]
         [else

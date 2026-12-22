@@ -637,7 +637,8 @@ def subagents(a):
     assert [r["body"]["model"] for r in a.records(child) if r["type"] == "model-started"] == ["claude-haiku-5-5"]
     turns = v.state["turn"]
     c.call("send", session="s", text=script("m2", [tool("subagent", task=script("k3", [tool("bash", command="sleep 60")]))]))
-    until(c, v, lambda v: v.state["children"] and v.state["children"][0]["activity"] == "working" and groups(a))
+    until(c, v, lambda v: v.state["children"] and v.state["children"][0]["activity"] == "working")
+    wait_for(lambda: groups(a))
     start = time.time()
     c.call("cancel", session="s", turn=turns)
     until(c, v, lambda v: idle(v) and v.state["turn"] > turns)

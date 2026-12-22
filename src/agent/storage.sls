@@ -71,13 +71,15 @@
         (error 'open-storage "the database holds something else"))
       version))
 
+  ;; Nothing is written when there is nothing to do, as the disk may be full.
   (define (migrate! connection steps)
-    (sqlite-call-with-transaction connection
-      (lambda ()
-        (let ([version (check-version connection (length steps))])
-          (for-each (lambda (step) (step connection)) (list-tail steps version))
-          (sqlite-execute-script connection (format "PRAGMA user_version = ~a" (length steps)))))
-      'immediate))
+    (when (< (check-version connection (length steps)) (length steps))
+      (sqlite-call-with-transaction connection
+        (lambda ()
+          (let ([version (check-version connection (length steps))])
+            (for-each (lambda (step) (step connection)) (list-tail steps version))
+            (sqlite-execute-script connection (format "PRAGMA user_version = ~a" (length steps)))))
+        'immediate)))
 
   (define (open-connection path)
     (let ([connection (sqlite-open path)])
@@ -88,7 +90,8 @@
     (let ([connection (open-connection path)])
       (guard (c [#t
                  (sqlite-close connection)
-                 (if (sqlite-error? c)
+                 (if (and (sqlite-error? c)
+                          (or (not (storage-trouble? c)) (= (primary-code c) corrupt)))
                      (errorf 'open-storage "~a cannot be read, and is left as it is: ~a" path
                        (condition-text c))
                      (raise c))])
@@ -146,9 +149,9 @@
   ;; The disk's state, which may pass, not the fault of what was saved.
   (define (storage-trouble? c)
     (and (sqlite-error? c)
-         (memv (fxlogand (sqlite-error-code c) 255)
-           (list busy interrupted failed-disk corrupt full cannot-open))
+         (memv (primary-code c) (list busy interrupted failed-disk corrupt full cannot-open))
          #t))
+  (define (primary-code c) (fxlogand (sqlite-error-code c) 255))
 
   (define (call-with-changes storage procedure)
     (let ([connection (storage-writer storage)])
@@ -172,13 +175,14 @@
       (rows from "SELECT id FROM session WHERE parent = ?" session)))
 
   ;; Without reading the rest of a session whose last record leaves nothing
-  ;; to do.
+  ;; to do. A label can come at any moment, so it says nothing of that.
   (define (unfinished-sessions from)
     (map (lambda (row) (vector-ref row 0))
       (rows from
         "SELECT s.id FROM session s
-         JOIN record r ON r.session = s.id AND r.n = (SELECT max(n) FROM record WHERE session = s.id)
-         WHERE NOT (r.type IN ('created', 'label')
+         JOIN record r ON r.session = s.id AND r.n =
+           (SELECT n FROM record WHERE session = s.id AND type <> 'label' ORDER BY n DESC LIMIT 1)
+         WHERE NOT (r.type = 'created'
            OR (r.type IN ('turn-ended', 'moved', 'forked') AND json_extract(r.body, '$.waiting') = '[]'))")))
 
   (define (insert-session! changes session time)

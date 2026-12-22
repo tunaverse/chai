@@ -1,23 +1,34 @@
-"""Kills the agent, its commands and a client that owns tools at random, during sessions that do everything at once.
-kill.py SEED KILLS [FAULTS]"""
-import collections, random, traceback
+"""Kills the program, its commands and a client that has tools at random, during sessions that do everything at once, moves
+among them. Half the time the program ends itself, at a system call that writes. kill.py SEED KILLS [FAULTS]"""
+import collections, random, re, sqlite3, traceback
 from agent import *
-from branch import IN_TREE, Tree, against_log
+from branch import IN_TREE, Tree, against_log, calls_of
 
 SEED, KILLS = int(sys.argv[1]), int(sys.argv[2])
 FAULTS = float(sys.argv[3]) if len(sys.argv) > 3 else 0.04
 random.seed(SEED)
-POINTS = ["after-asked", "mid-stream", "before-message", "after-message", "after-intent", "after-spawn", "before-result", "after-result",
-          "half-written", "before-rename", "after-rename", "file-locked", "after-turn", "after-move", "after-move", "after-summary", "after-moved"]
-ACCOUNTS = [{"account": "claude", "model": "claude-opus-5-6"}, {"account": "gpt", "model": "gpt-5.5"}, {"account": "zai", "model": "glm"},
-            {"account": "expiring", "model": "claude-sonnet-5-6"}, {"account": "helper", "model": "m"}]
+# What the program does at these: fdatasync saves records, and the others write files and start commands. Most fall well after
+# the start, which has some of its own.
+POINTS = [("fdatasync", 200)] * 5 + [("fsync", 12), ("rename", 6), ("write", 40), ("mkdir", 40), ("posix_spawn", 8), ("unlink", 30)]
+WHENS = ["before", "after", "half"]
+ACCOUNTS = [{"provider": "claude", "model": "claude-opus-5-6"}, {"provider": "gpt", "model": "gpt-5.6"}, {"provider": "zai", "model": "glm"},
+            {"provider": "expiring", "model": "claude-sonnet-5-6"}]
 counts, problems, windows = collections.Counter(), [], collections.Counter()
 serial = 0
 
 
 def problem(text):
     problems.append(text)
-    print("PROBLEM", text[:500], flush=True)
+    print("PROBLEM", text[:300], flush=True)
+
+
+def die_at():
+    name, most = random.choice(POINTS)
+    return "%s:%s:%d" % (name, random.choice(WHENS if name == "write" else WHENS[:2]), random.randint(1, most))
+
+
+def said_in(r):
+    return json.loads(text_of(r["body"]["parts"]))
 
 
 def token():
@@ -52,7 +63,7 @@ class Trial:
         self.start_tools()
 
     def start_tools(self):
-        self.tools = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests/toolclient.py"), self.a.socket, self.control, self.effects],
+        self.tools = subprocess.Popen([sys.executable, os.path.join(HERE, "toolclient.py"), self.a.socket, self.control, self.effects],
                                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def offer(self):
@@ -83,7 +94,7 @@ class Trial:
         if kind == "ask":
             return tool("ask", question="Which?")
         if kind == "subagent" and depth < 2:
-            return tool("subagent", prompt=script(token(), *self.steps(depth + 1)))
+            return tool("subagent", task=script(token(), *self.steps(depth + 1)))
         if kind == "missing":
             return tool("nothing", x=1)
         return tool("read", path=self.shared)
@@ -149,7 +160,7 @@ class Trial:
             if v.state and not v.state.get("end") and idle(v):
                 del self.wants[s]  # nothing was ever said in it
                 continue
-            if not (v.state and s in self.watched and (idle(v) or "the move failed" in v.state.get("reason", "")) and v.state["through"] == len(v.records) and v.state.get("end")):
+            if not (v.state and s in self.watched and (idle(v) or "what was sent meanwhile waits" in v.state.get("reason", "")) and v.state["through"] == len(v.records) and v.state.get("end")):
                 continue
             tree, want = Tree(v.records), self.wants.pop(s)
             old_ends = [r["body"]["from"] for r in v.records if r["type"] == "moved" and r["body"]["from"] in tree.by]
@@ -170,11 +181,11 @@ class Trial:
                 self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(),
                                                    value=random.choice(["allow", "allow", "deny"]) if q["kind"] == "approval" else "blue")))
         why = state.get("reason", "")
-        if state["activity"] == "waiting" and ("not known" in why or "crashed" in why or "the move failed" in why):
+        if state["activity"] == "waiting" and any(x in why for x in ("not known", "crashed", "what was sent meanwhile waits")):
             key = (s, "go on", state.get("through", state.get("turn")), why)
             if "through" not in state or key not in self.answered:
                 self.answered.add(key)
-                self.outbox.append(("continue", dict(session=s, turn=state["turn"], request=token())) if "move" not in why or random.random() < 0.6 else ("take-back", dict(session=s, request=token())))
+                self.outbox.append(("continue", dict(session=s, turn=state["turn"], request=token())) if "meanwhile" not in why or random.random() < 0.6 else ("take-back", dict(session=s, request=token())))
                 counts["continue: " + why[:20]] += 1
         for child in state.get("children", []):
             self.respond(child["session"], child)
@@ -257,7 +268,7 @@ class Trial:
     def kill(self):
         groups = []
         if random.random() < 0.25:
-            for folder, _, files in os.walk(os.path.join(self.a.data, "files")):
+            for folder, _, files in os.walk(os.path.join(self.a.data, "calls")):
                 try:
                     if "status" in files and not open(folder + "/status").read().strip():
                         groups.append(int(open(folder + "/pid").read()))
@@ -296,13 +307,13 @@ class Trial:
             if s.split(".")[0] in self.views:
                 counts["sessions"] += 1
                 self.check_session(s, lines, ledger, shared, [e for e in log if e["session"] == s], log)
-                if s in self.views:
+                if s in self.told:
                     self.check_moves(s)
         for f in self.forks:
             self.check_fork(*f)
         for (s, id), n in self.accepted.items():
             r = self.a.records(s)[n - 1]
-            if r["type"] != "user-message" or json.loads(r["body"]["text"])["id"] != id:
+            if r["type"] != "user-message" or said_in(r)["id"] != id:
                 problem("%s: the accepted message %s is not record %d" % (s, id, n))
 
     def check_moves(self, s):
@@ -320,7 +331,7 @@ class Trial:
             if not place:
                 bad("a move to %s was accepted" % params["to"])
                 continue
-            if [m["id"] for m in result["messages"]] != place[1] or any(m["text"] != tree.by[m["id"]]["body"]["text"] for m in result["messages"]):
+            if [m["id"] for m in result["messages"]] != place[1] or any(m["parts"] != tree.by[m["id"]]["body"]["parts"] for m in result["messages"]):
                 bad("a move gave back the wrong text")
             if result["moved"] == "nowhere":
                 if not tree.same(params["from"], place[0]):
@@ -373,7 +384,7 @@ class Trial:
         spent = collections.Counter()
         for r in rows:
             b = r["body"]
-            for u in ((b.get("reply") or {}).get("usage"), b.get("usage") if r["type"] in ("moved", "context-opened") else None):
+            for u in [(b.get("reply") or {}).get("usage"), b.get("usage") if r["type"] in ("moved", "context-opened") else None] + (b.get("spent") or []):
                 if u and r["n"] > own:
                     spent["input"] += u.get("uncached") or 0
                     spent["output"] += u.get("output") or 0
@@ -422,9 +433,9 @@ class Trial:
                 bad("live text is left: %s" % list(v.live))
         fork = max([r["n"] for r in rows if r["type"] == "forked"] or [0])
         # Every message was shown to the model once, or taken back; and was answered once, unless its turn did not get to it.
-        said = {r["id"]: json.loads(r["body"]["text"])["id"] for r in rows if r["type"] == "user-message"}
+        said = {r["id"]: said_in(r)["id"] for r in rows if r["type"] == "user-message"}
         taken = collections.Counter(n for r in rows if r["type"] == "model-started" for n in r["body"]["takes"])
-        back = collections.Counter(n for r in rows if r["type"] == "taken-back" for n in r["body"]["messages"])
+        back = collections.Counter(n for r in rows if r["type"] in ("taken-back", "cancel") for n in r["body"]["messages"])
         acked = collections.Counter()
         on_path = {None: (frozenset(), frozenset())}  # what was taken and what was answered up to a record of the tree
         for r in rows:
@@ -458,7 +469,7 @@ class Trial:
                 counts["messages taken back"] += 1
                 if acked[id]:
                     bad("message %s was taken back and answered" % id)
-        calls = {p["id"]: p for r in rows if r["type"] == "message" for p in r["body"]["reply"]["parts"] if p["type"] == "tool-call"}
+        calls = {id: p for r in rows for id, p in calls_of(r).items()}
         results = collections.Counter(r["body"]["call"] for r in rows if r["type"] == "tool-result")
         started = {r["body"]["call"] for r in rows if r["type"] == "tool-started"}
         if set(results) != set(calls) or any(n != 1 for n in results.values()):
@@ -473,7 +484,7 @@ class Trial:
                 ran, ended = lines["start " + t], lines["end " + t]
                 if outcome == "done" and (ran, ended) != (1, 1):
                     bad("%s %s is done and ran %d/%d" % (name, t, ran, ended))
-                if outcome == "done" and "result-of-" + t not in b["text"]:
+                if outcome == "done" and "result-of-" + t not in text_of(b["parts"]):
                     bad("%s lost its output" % t)
                 if (outcome in ("denied", "not-run") or b["call"] not in started) and ran:
                     bad("%s %s is %s and ran" % (name, t, outcome))
@@ -482,7 +493,7 @@ class Trial:
             if name == "edit":
                 there = shared[str(self.edits[t])] == t
                 if outcome not in ("done", "cancelled") or (outcome == "done") > there:
-                    bad("edit %s is %s: %s, and there: %s" % (t, outcome, b["text"][:200], there))
+                    bad("edit %s is %s: %s, and there: %s" % (t, outcome, text_of(b["parts"])[:200], there))
             if outcome == "unknown" and r["n"] > fork:
                 after = next((x for x in rows[r["n"]:] if x["type"] in ("model-started", "continue", "turn-ended")), None)
                 if after is None or after["type"] == "model-started":
@@ -492,7 +503,7 @@ class Trial:
             counts["records: " + r["type"]] += 1
             if r["type"] == "turn-ended" and r["body"]["reason"] == "failed":
                 # The mock's faults, four in a row, or a conversation it calls too long; nothing else.
-                if not re.search("too long|Overloaded|^no$|closed|reset|Recv failure|helper program ended|the summary is not whole", r["body"].get("message", ""), re.I):
+                if not re.search("too long|Overloaded|^no$|closed|reset|Recv failure|transfer closed|Empty reply|the summary was cut", r["body"].get("message", ""), re.I):
                     bad("a turn failed: " + r["body"].get("message", "")[:200])
                 counts["failed: " + re.sub(r"\d+", "#", r["body"].get("message", ""))[:70]] += 1
 
@@ -504,22 +515,16 @@ try:
             print("trial %d, %d kills, %.0f s" % (trials, kills, time.time() - start), flush=True)
             if agent:
                 agent.remove()
-            agent = Agent(faults=FAULTS, init=os.path.join(ROOT, "tests/init-plugins.ss"), SLICE=ROOT, AGENT_CLIENT_MS="1500", AGENT_CLIENT_GONE_MS="1500",
-                          HELPER_PROGRAM=os.path.join(ROOT, "tests/helper.py"))
+            agent = Agent(faults=FAULTS, init="(import (agent client-tools))\n(client-patience '(1500 . 1500))")
         t, before = Trial(agent, trials), len(problems)
         trials += 1
         try:
             for _ in range(random.choice([1, 2, 2, 3, 4])):
-                held, point = agent.environment["AGENT_HELD"], random.choice(POINTS) if random.random() < 0.5 else None
-                if os.path.exists(held):
-                    os.remove(held)
-                agent.serve(**({"AGENT_HOLD": point + ":60"} if point else {}))
+                point = die_at() if random.random() < 0.5 else None
+                agent.serve(die_at=point)
                 t.run(time.time() + random.uniform(0.05, 1.2), True)
-                if point:
-                    end = time.time() + 1
-                    while time.time() < end and not os.path.exists(held):
-                        t.run(time.time() + 0.005, False)
-                    time.sleep(random.uniform(0, 0.05))
+                if agent.process.poll() is not None:
+                    counts["ended at " + point.rsplit(":", 1)[0]] += 1
                 t.kill()
                 kills += 1
             agent.serve()

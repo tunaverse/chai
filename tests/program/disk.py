@@ -1,9 +1,9 @@
-"""Fills the disk under the agent, again and again, and once kills it while the disk is full. disk.py ROUNDS SEED"""
+"""Fills the disk under the program, again and again, and sometimes kills it while the disk is full. disk.py ROUNDS SEED"""
 import random
 from agent import *
 rounds, seed = int(sys.argv[1]), int(sys.argv[2])
 random.seed(seed)
-base = tempfile.mkdtemp(prefix="agent-disk-", dir="/tmp")
+base = tempfile.mkdtemp(prefix="chez-agent-disk-", dir="/tmp")
 disk = os.path.join(base, "disk")
 os.mkdir(disk)
 # A small filesystem that outlives the agent, in a namespace of its own.
@@ -11,12 +11,11 @@ holder = subprocess.Popen(["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs -o siz
                           stdout=subprocess.PIPE)
 assert holder.stdout.readline() == b"ready\n"
 seen = "/proc/%d/root%s" % (holder.pid, disk)
-a = Agent(data=disk + "/data", wrap=["nsenter", "-t", str(holder.pid), "-U", "-m", "--preserve-credentials"])
-view_of_disk = lambda p: seen + p[len(disk):]
+a = Agent(wrap=["nsenter", "-t", str(holder.pid), "-U", "-m", "--preserve-credentials"], XDG_DATA_HOME=disk)
 sent, refused, failed_edits, waits, killed, longest = 0, 0, 0, 0, 0, 0
 try:
     os.mkdir(seen + "/work")
-    a.data = seen + "/data"
+    a.data = seen + "/chez-agent"
     a.serve()
     c = a.client()
     names = ["a", "b", "c", "d"]
@@ -99,12 +98,12 @@ try:
                 continue
             b = r["body"]
             if b["name"] == "bash":
-                assert b["outcome"] in ("done", "failed") and ("exit status" in b["text"] or "xception" in b["text"]), b
+                assert b["outcome"] in ("done", "failed") and ("out-" in text_of(b["parts"]) or "No space" in text_of(b["parts"]) or "no space" in text_of(b["parts"]) or "exit status" in text_of(b["parts"])), b
             if b["name"] == "write":
                 failed_edits += b["outcome"] == "failed"
                 assert b["outcome"] in ("done", "failed"), b
             if b["name"] == "read" and b["outcome"] == "done":
-                body = b["text"].splitlines()
+                body = text_of(b["parts"]).splitlines()
                 assert len(set(body)) == 1 and len(body) in (1, 200), "a file cut short"
     print("ok: %d rounds, %d messages, %d refused while full, %d writes failed and left the file whole, agent killed while full %d times, state said so %d times, slowest refusal %.2f s"
           % (rounds, sent, refused, failed_edits, killed, waits, longest))
@@ -117,4 +116,6 @@ finally:
     holder.kill()
     holder.wait()
     shutil.rmtree(base, ignore_errors=True)
+    if os.path.exists("/tmp/%s-ran" % os.path.basename(base)):
+        os.remove("/tmp/%s-ran" % os.path.basename(base))
     shutil.rmtree(a.base, ignore_errors=True)

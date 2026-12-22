@@ -192,7 +192,7 @@ def shown(turns):
         if text.startswith("<system-update>\n"):
             kind, text = "told", text[len("<system-update>\n"):-len("\n</system-update>")]
         if kind == "told":
-            if not re.match(r"The tool \S+ is no longer available\.$", text) and (kind, text) != ("told", turns[0][1]):
+            if not re.match(r"The tools? \S+ (is|are) no longer available|The tools below are added|These tools are no longer available", text) and (kind, text) != ("told", turns[0][1]):
                 told.append([kind, short(text)])
         else:
             if kind == "assistant":
@@ -207,8 +207,9 @@ LEFT = "The user goes back to an earlier point"
 
 def left_behind(text):
     """The summary of a branch: which messages were in what came to be summarised, and what else was asked."""
-    head, _, rest = text.partition("\n\n")
-    order = head.split("\n")[1] if "\n" in head else ""
+    order, rest = "", text.partition("\n\n")[2]
+    if not rest.startswith("["):
+        order, _, rest = rest.partition("\n\n")
     ids = re.findall(r'^\[User\]: \{"id": "([^"]+)"', rest, re.M)
     return "LEFT[%s] replies:%d results:%d order:%s earlier:%d" % (",".join(ids), rest.count("[Agent]:"), rest.count("[Result of"), order, rest.count("LEFT[")), order
 

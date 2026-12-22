@@ -104,6 +104,11 @@
          (send! agent "s" "f1")
          (send! agent "s" "f2")
          (kill-self!)]
+        [("labelled")
+         (send! agent "s" "reply2")
+         (eventually "it replies" (lambda () (busy? agent "s" "replying")))
+         (label! agent "s" (said-id agent "s" "reply2") "here")
+         (kill-self!)]
         [("cancelled")
          (send! agent "s" "cancelled")
          (eventually "it runs" (lambda () (pair? (bodies agent "s" "tool-started"))))

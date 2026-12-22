@@ -37,8 +37,11 @@
     (write-text (in folder "pid") (make-string 10 #\space))
     (write-text (in folder "status") (make-string 4 #\space)))
 
+  ;; The folder goes once the call has its result, which a cancel may come just
+  ;; after.
   (define (number-in folder name)
-    (string->number (list->string (remv #\space (string->list (read-text (in folder name)))))))
+    (guard (c [(i/o-file-does-not-exist-error? c) #f])
+      (string->number (list->string (remv #\space (string->list (read-text (in folder name))))))))
   (define (exit-code folder) (number-in folder "status"))
 
   (define c-flock
@@ -51,7 +54,8 @@
   ;; A lock belongs to the open file, so it lasts until the last process that
   ;; has the output open has ended, whoever started it.
   (define (ended? folder)
-    (call-with-port (host-open-regular-file (output folder)) lock!))
+    (guard (c [(i/o-file-does-not-exist-error? c) #t])
+      (call-with-port (host-open-regular-file (output folder)) lock!)))
 
   (define (full-environment over)
     (append over (remp (lambda (e) (assoc (car e) over)) (environment-variables))))
@@ -73,6 +77,7 @@
   (define (monotonic-milliseconds)
     (let ([t (current-time 'time-monotonic)])
       (+ (* 1000 (time-second t)) (div (time-nanosecond t) 1000000))))
+  (define (seconds-now) (time-second (current-time 'time-utc)))
   (define (milliseconds ms) (make-time 'time-duration (* 1000000 (mod ms 1000)) (div ms 1000)))
 
   (define kill-patience 1000)
@@ -169,7 +174,10 @@
   ;; when the command never ran, and now cannot.
   (define (wait call folder data own)
     (define limit (cdr (assoc "timeout" data)))
-    (define deadline (cdr (assoc "deadline" data)))
+    ;; Chez's monotonic clock begins with its process, so only the time of day
+    ;; tells how long a command had run under another.
+    (define ran (if own 0 (max 0 (- (seconds-now) (cdr (assoc "began" data))))))
+    (define deadline (+ (monotonic-milliseconds) (* 1000 (max 0 (- limit ran)))))
     (define (stop-and-tell why)
       (stop! folder)
       (failed (output-and folder (format "[The command was stopped: ~a.]" why))
@@ -208,8 +216,7 @@
       [(not (and (real? timeout) (> timeout 0))) (failed "timeout must be a number of seconds")]
       [else
        (let* ([try (new-try call)] [folder (in (call-work-folder call) try)]
-              [deadline (+ (monotonic-milliseconds) (exact (ceiling (* 1000 timeout))))]
-              [data (list (cons "try" try) (cons "timeout" timeout) (cons "deadline" deadline))])
+              [data (list (cons "try" try) (cons "timeout" timeout) (cons "began" (seconds-now)))])
          (prepare! folder)
          (intend! call data)
          (wait call folder data (spawn! call folder command)))]))
