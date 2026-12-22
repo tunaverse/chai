@@ -3,8 +3,8 @@
   (import (chezscheme) (agent json) (agent errors) (agent live) (agent state) (agent storage)
     (agent store) (agent tree) (agent registry) (agent engine) (agent sessions))
 
-  (define (held-text held)
-    (case held
+  (define (stopped-text state)
+    (case (or (state-halted state) (state-held state))
       [(reboot) "the machine restarted"]
       [(crashes) "the agent crashed twice on this session"]
       [(move) "the move failed, and what was sent meanwhile waits"]
@@ -24,7 +24,7 @@
       [trouble (waiting (string-append "nothing can be saved: " trouble))]
       [(and failure (not idle)) (waiting (string-append "the agent failed on this session: " failure))]
       [(state-cancelled? state) (values "working" "stopping")]
-      [(state-held state) (waiting (held-text (state-held state)))]
+      [(state-stopped? state) (waiting (stopped-text state))]
       [(and (state-unknown? state) (null? (next-step state)))
        (waiting "it is not known what became of a tool call")]
       [(pair? (state-requests state)) (waiting (asked-kind (car (state-requests state))))]

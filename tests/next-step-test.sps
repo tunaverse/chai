@@ -107,20 +107,23 @@
   (and (string=? (type r) "turn-ended") (not (member (get r "reason") '("done" "cancelled")))))
 
 ;; What waited when a turn ended badly still waits, and nobody has said since
-;; that it may go on.
-(define (held-by-an-end?)
-  (let loop ([rest records] [later '()])
-    (cond
-      [(null? rest) #f]
-      [(ended-badly? (car rest))
-       (and (pair? (as-of rest (waiting)))
-            (not (exists (lambda (list) (and (string=? (type (car list)) "taken-back") (null? (as-of list (waiting)))))
-                   later)))]
-      [(or (ends-turn? (car rest)) (string=? (type (car rest)) "continue")) #f]
-      [else (loop (cdr rest) (cons rest later))])))
-(define (held-by-a-move?)
-  (and (held-by-an-end?)
-       (as-of (before (latest "turn-ended")) (moving?))))
+;; that it may go on: #f, a-move when it was sent for the place that the move
+;; would have gone to, or a-turn.
+(define (held-by-an-end)
+  (let loop ([rest records])
+    (define (earlier) (loop (cdr rest)))
+    (if (null? rest)
+        #f
+        (case (type (car rest))
+          [("turn-ended")
+           (and (ended-badly? (car rest)) (pair? (as-of rest (waiting)))
+                (if (and (as-of (cdr rest) (moving?)) (not (eq? (earlier) 'a-turn))) 'a-move 'a-turn))]
+          ;; Another move takes the place of one that failed.
+          [("moved" "summary-asked") (and (pair? (as-of rest (waiting))) (eq? (earlier) 'a-turn) 'a-turn)]
+          [("forked" "continue") #f]
+          [("taken-back") (and (pair? (as-of rest (waiting))) (earlier))]
+          [else (earlier)]))))
+(define (held-by-a-move?) (eq? (held-by-an-end) 'a-move))
 
 (define (held-by-the-end-of-an-agent?)
   (let loop ([rest (reverse records)] [crashes 0] [held? #f])
@@ -135,7 +138,8 @@
           [("turn-ended" "moved" "forked") (loop (cdr rest) 0 #f)]
           [("continue") (loop (cdr rest) 0 #f)]
           [else (loop (cdr rest) crashes held?)]))))
-(define (held?) (or (held-by-an-end?) (held-by-the-end-of-an-agent?)))
+(define (held?) (or (held-by-an-end) (held-by-the-end-of-an-agent?)))
+(define (stopped?) (or (held-by-the-end-of-an-agent?) (and (held-by-an-end) (not (moving?)))))
 
 ;; Whether R is a continue that takes up a turn that had ended.
 (define (reopens? r)
@@ -204,7 +208,8 @@
 ;;; ---------------------------------------------------------------- the rules
 
 (define (check-state!)
-  (must 'held (eq? (held?) (and (state-held state) #t)))
+  (must 'held (eq? (and (held?) #t) (and (or (state-held state) (state-halted state)) #t)))
+  (must 'stopped (eq? (and (stopped?) #t) (and (state-stopped? state) #t)))
   (must 'waiting (equal? (map pending-id (state-pending state)) (map saved-id (waiting))))
   (must 'the-model-is-sent-the-branch-and-no-more
     (equal? (sent (end))
@@ -256,7 +261,7 @@
       (when (cancelled?)
         (must 'nothing-starts-in-a-cancelled-turn (memq (car s) '(cancel finish)))))
     steps)
-  (unless (or (held?) (cancelled?))
+  (unless (or (stopped?) (cancelled?))
     (must 'each-call-moves-or-waits-for-an-answer
       (for-all (lambda (id) (or (exists (lambda (s) (equal? (id-of s) id)) steps) (approval-open? id)))
         (unanswered)))))
@@ -291,7 +296,7 @@
   (check-state!)
   (when (pair? (unanswered)) (check-calls! steps names))
   (for-each check-step! steps)
-  (when (and (moving?) (not (held?)))
+  (when (and (moving?) (not (stopped?)))
     (must 'the-move-comes-first
       (for-all (lambda (n) (memq n '(summarize-branch end-turn cut-vendor-data))) names)))
   (let ([unknown (filter
@@ -304,7 +309,7 @@
       (must 'unknown-stops (null? steps))))
   (when (null? steps)
     (must 'whoever-waits-waits-for-somebody
-      (or (held?) (state-unknown? state) (pair? (state-requests state)))))
+      (or (stopped?) (state-unknown? state) (pair? (state-requests state)))))
   steps)
 
 ;;; ---------------------------------------------------------------- what happens
@@ -507,7 +512,7 @@
         [(equal? steps '((idle))) (void)]
         [(> k 3000) (raise '(broken never-rests))]
         [(pair? steps) (act! (pick steps)) (loop (+ k 1))]
-        [(and (pair? (state-requests state)) (not (state-held state)))
+        [(and (pair? (state-requests state)) (not (state-stopped? state)))
          (add! "answer" `(("request" . ,(asked-id (car (state-requests state)))) ("value" . "allow")))
          (loop (+ k 1))]
         [else (add! "continue" `(("turn" . ,(state-turn state)))) (loop (+ k 1))]))))
@@ -515,7 +520,7 @@
 (define (facts s)
   (list (map car (next-step s)) (state-n s) (state-end s) (state-turn s) (state-settings s) (state-labels s)
     (state-offered s) (state-spent s) (state-data s) (state-tools s) (state-changes s) (state-cut s)
-    (state-usage s) (state-effort s) (state-owed-here? s) (map item-id (state-items s))))
+    (state-usage s) (state-effort s) (state-owed-here? s) (state-held s) (state-halted s) (map item-id (state-items s))))
 
 (define checks 0)
 (define seen (make-eq-hashtable))

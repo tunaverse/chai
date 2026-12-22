@@ -134,7 +134,7 @@
   (define (go-on! agent session turn author request)
     (define turn-now (or turn (state-turn (state-of agent session))))
     (cond
-      [(and (session-trouble agent session) (not (state-held (state-of agent session))))
+      [(and (session-trouble agent session) (not (state-stopped? (state-of agent session))))
        (wake-session! agent session)
        #f]
       [else
@@ -196,7 +196,7 @@
         [before (if (string=? (json-ref before "type") "moved") 'now 'after-summary)]
         [(not (equal? (or end (state-end s)) (state-end s)))
          (refuse 'out-of-date "the session has gone on since" end)]
-        [(not (or (idle? s) (memq (state-held s) '(move failed)))) (working)]
+        [(not (or (idle? s) (and (state-held s) (state-stopped? s) (not (state-halted s))))) (working)]
         [(session-busy? agent session)
          (when (> (monotonic-milliseconds) until) (working))
          (pause! 5)

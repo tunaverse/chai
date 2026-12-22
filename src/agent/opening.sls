@@ -47,7 +47,7 @@
   ;; then is not counted.
   (define (note-the-end! agent session after)
     (let ([state (state-of agent session)])
-      (when (and (not (string=? after "stop")) (not (state-held state))
+      (when (and (not (string=? after "stop")) (not (state-stopped? state))
                  (or (string=? after "reboot") (null? (state-requests state))))
         (agent-save! agent session #f (draft "resumed" (object (field "after" after)))))))
 

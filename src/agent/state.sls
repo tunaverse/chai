@@ -13,7 +13,7 @@
     state-labels state-spent state-first state-pending state-turn state-ended
     state-context state-tools state-effort state-changes state-items state-cut state-usage state-data
     state-open? state-cancelled? state-calls state-asking state-asked state-asked-at state-tries
-    state-failure state-retry-at state-requests state-held state-moving state-owed-here?
+    state-failure state-retry-at state-requests state-held state-halted state-stopped? state-moving state-owed-here?
     state-unknown? current-tools find-call same-conversation?
 
     item-kind item-n item-id item-value
@@ -28,7 +28,7 @@
   (import (chezscheme) (ai) (agent json) (agent errors))
 
   ;; A record type whose instances are changed by copying them:
-  ;; (NAME-with object [field value] ...).
+  ;; (NAME-with object [field value] ...). The fields of blank-NAME are #f.
   (define-syntax define-value-type
     (lambda (x)
       (define (name k . parts)
@@ -39,10 +39,12 @@
       (syntax-case x ()
         [(k type field ...)
          (with-syntax ([make (name #'k "make-" #'type)]
+                       [blank (name #'k "blank-" #'type)]
                        [with (name #'k #'type "-with")]
                        [(get ...) (map (lambda (f) (name #'k #'type "-" f)) #'(field ...))])
            #'(begin
                (define-record-type type (nongenerative) (sealed #t) (fields field ...))
+               (define blank (make (begin 'field #f) ...))
                (define-syntax with
                  (lambda (y)
                    (syntax-case y ()
@@ -85,6 +87,9 @@
     ended           ; the last turn-ended
     spent           ; ((provider . model) uncached read written output cost) ...
     spender         ; the provider and model asked last
+    to-move?        ; whether a summary was asked for that is to end in a move
+    held            ; #f, or what the queue was held by until the user says so: a turn that
+                    ; failed, or a move that did
     ;; Of the branch.
     context
     tools effort    ; as the model was last told
@@ -105,7 +110,7 @@
     wanted          ; #f, "summary" or "reload"
     moving          ; the summary-asked that a move waits for, or #f
     requests resumes
-    held)           ; #f, or why nothing goes on until the user says so
+    halted)         ; #f, or why nothing goes on until the user says so: reboot or crashes
 
   (define-record-type context (nongenerative) (sealed #t) (fields n id system tools effort summary))
   (define-record-type pending (nongenerative) (sealed #t) (fields id parts mode author))
@@ -133,9 +138,9 @@
   (define (call-state-done? c) (eq? (call-state-status c) 'done))
 
   (define empty-state
-    (make-state 0 #f #f '() #f '() '() #f '() 1 #f '() #f
-      #f '() #f '() '() 0 #f '()
-      #f #f '() #f #f 0 #f #f #f 0 0 #f #f #f #f #f '() 0 #f))
+    (state-with blank-state [n 0] [settings '()] [offered '()] [labels '()] [pending '()] [turn 1]
+      [spent '()] [tools '()] [changes '()] [items '()] [cut 0] [data '()] [calls '()] [steps 0]
+      [tries 0] [requests '()] [resumes 0]))
 
   (define (state-setting s name) (json-ref (state-settings s) name))
 
@@ -236,8 +241,14 @@
            [pending
             (append (state-pending s)
               (list (make-pending (entry-id e) (get "parts") (get "mode") (get "author"))))])]
-        [("taken-back" "cancel")
+        [("taken-back")
+         (let ([left (split-pending s (items (get "messages")) "is not waiting")])
+           (state-with s [pending left] [held (and (pair? left) (state-held s))]))]
+        [("cancel")
          (state-with s [pending (split-pending s (items (get "messages")) "is not waiting")])]
+        [("continue") (state-with s [held #f])]
+        [("summary-asked")
+         (state-with s [to-move? #t] [held (and (eq? (state-held s) 'failed) 'failed)])]
         [("model-started")
          (state-with s
            [pending (split-pending s (items (get "takes")) "takes a message that is not waiting")]
@@ -247,10 +258,21 @@
         [("tool-result") (add-child-spent s (items (get "spent")))]
         ;; The number is new after a move too, or a cancel of the summary's
         ;; turn that came late would stop the next one.
-        [("moved") (next-turn (add-spent s (get "usage") (get "cost")))]
-        [("turn-ended") (state-with (next-turn s) [ended body])]
-        [("forked") (state-with (next-turn s) [parent #f] [pending '()] [spent '()] [ended #f])]
-        [("continue" "resumed" "context-asked" "summary-asked" "tool-started" "instruction"
+        ;; What a failed turn held was not sent for this place either.
+        [("moved")
+         (state-with (next-turn (add-spent s (get "usage") (get "cost")))
+           [to-move? #f] [held (and (eq? (state-held s) 'failed) (pair? (state-pending s)) 'failed)])]
+        ;; What waits was sent in the belief that this turn would end well, or
+        ;; that the user would be elsewhere by then.
+        [("turn-ended")
+         (state-with (next-turn s) [ended body] [to-move? #f]
+           [held
+            (and (not (member (get "reason") '("done" "cancelled"))) (pair? (state-pending s))
+                 (if (and (state-to-move? s) (not (state-held s))) 'move 'failed))])]
+        [("forked")
+         (state-with (next-turn s)
+           [parent #f] [pending '()] [spent '()] [ended #f] [to-move? #f] [held #f])]
+        [("resumed" "context-asked" "tool-started" "instruction"
           "tools-changed" "effort-changed" "request" "answer" "vendor-data-cut" "plugin-data")
          s]
         [else (misfit "a record of an unknown type" type)])))
@@ -262,11 +284,16 @@
   ;; anything.
   (define (state-owed-here? s) (or (state-left? s) (state-owed? s) (pair? (state-calls s))))
 
+  ;; Whether nothing goes on until the user says so. A summary that he asked
+  ;; for does, while the queue is held.
+  (define (state-stopped? s)
+    (and (or (state-halted s) (and (state-held s) (not (state-moving s)))) #t))
+
   (define (close-turn s)
     (state-with s
       [left? (state-owed-here? s)] [open? #f] [owed? #f] [cancelled? #f] [calls '()] [asking #f]
       [stop #f] [steps 0] [tries 0] [failure #f] [retry-at #f] [wanted #f] [moving #f] [compacted? #f]
-      [requests '()] [resumes 0] [held #f]))
+      [requests '()] [resumes 0] [halted #f]))
 
   (define (reply-calls e reply)
     (define status
@@ -281,8 +308,9 @@
   (define (shown-text? reply)
     (exists (lambda (p) (and (text? p) (not (string=? (text-content p) "")))) (reply-parts reply)))
 
-  ;; TAKEN gives the parts of each of the messages with these ids.
-  (define (advance-branch s e taken)
+  ;; S is what advance-session gave for WAS, and TAKEN gives the parts of each
+  ;; of the messages with these ids.
+  (define (advance-branch was s e taken)
     (define n (entry-n e))
     (define body (entry-body e))
     (define (get . path) (apply json-ref body path))
@@ -324,7 +352,7 @@
       [("model-started")
        (check-settled)
        (unless (state-context s) (misfit "no context is open"))
-       (when (state-held s) (misfit "the session is held"))
+       (when (state-stopped? s) (misfit "the session is held"))
        (let* ([users (map (lambda (parts) (item-of 'user e parts)) (taken (items (get "takes"))))]
               [reply? (equal? (get "purpose") "reply")]
               [s (state-with s
@@ -409,10 +437,10 @@
       [("cancel") (state-with s [cancelled? #t])]
       [("continue")
        (cond
-         [(and (not (state-open? s)) (state-left? s) (memv (state-held s) '(#f failed)))
-          (state-with s
-            [open? #t] [owed? #t] [left? #f] [failure #f] [tries 0] [steps 0] [resumes 0] [held #f])]
-         [(state-held s) (state-with s [held #f] [resumes 0])]
+         [(and (not (state-open? s)) (state-left? s) (not (state-halted s))
+               (not (eq? (state-held was) 'move)))
+          (state-with s [open? #t] [owed? #t] [left? #f] [failure #f] [tries 0] [steps 0] [resumes 0])]
+         [(or (state-halted s) (state-held was)) (state-with s [halted #f] [resumes 0])]
          [(state-unknown? s)
           (state-with s
             [resumes 0]
@@ -428,25 +456,17 @@
       [("resumed")
        (let ([resumes (+ (state-resumes s) (if (equal? (get "after") "crash") 1 0))])
          (state-with s [resumes resumes]
-           [held
+           [halted
             (cond
               [(equal? (get "after") "reboot") 'reboot]
               [(>= resumes 2) 'crashes]
-              [else (state-held s)])]))]
+              [else (state-halted s)])]))]
       [("turn-ended")
        (check-settled)
-       ;; What waits was sent in the belief that this turn would end well, or
-       ;; that the user would be elsewhere by then.
-       (let ([held (and (not (member (get "reason") '("done" "cancelled"))) (pair? (state-pending s))
-                        (if (state-moving s) 'move 'failed))])
-         (state-with (close-turn s) [held held]))]
+       (close-turn s)]
       [("moved" "forked")
        (let ([s (close-turn s)] [told (get "told")])
          (if told (add-items s (item-of (if (get "summary") 'left 'told) e told)) s))]
-      [("taken-back")
-       (if (and (memq (state-held s) '(move failed)) (null? (state-pending s)))
-           (state-with s [held #f])
-           s)]
       [else s]))
 
   (define (parts-of pending ids)
@@ -484,7 +504,7 @@
                  (state-open? s))
          (misfit "the session is working"))])
     (let ([next (advance-session s e)])
-      (advance-branch
+      (advance-branch s
         (if joint?
             (let ([there (branch-at (entry-parent e))])
               (unless (settled? there) (misfit "a call has no result there" (entry-parent e)))
@@ -506,7 +526,7 @@
   (define (branch-state path message-parts)
     (fold-left
       (lambda (s e)
-        (state-with (advance-branch s e (lambda (ids) (map message-parts ids)))
+        (state-with (advance-branch s s e (lambda (ids) (map message-parts ids)))
           [n (entry-n e)] [end (entry-id e)]))
       empty-state path))
 
@@ -624,7 +644,7 @@
     (cond
       [(and (state-cancelled? s) (null? unfinished)) '((end-turn "cancelled" #f))]
       [(state-cancelled? s) (map cancel-step unfinished)]
-      [(state-held s) '()]
+      [(state-stopped? s) '()]
       [(pair? unfinished) (apply append (map call-step unfinished))]
       [(state-unknown? s)
        (if (state-setting s "unattended")
