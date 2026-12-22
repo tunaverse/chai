@@ -364,6 +364,30 @@ def a_kill_at_each_step_of_a_change(a):
 
 
 @case
+def a_kill_at_each_step_of_a_command(a):
+    if not os.path.exists(DIE):
+        return "only on Linux"
+    text = script("m1", [tool("bash", command="echo x >> ran; sleep 0.2; echo out")])
+    spawns = [("posix_spawnattr_init", "before", 1), ("posix_spawnattr_destroy", "before", 1)]
+    died = []
+    for chosen in spawns + [("write", "before", 1), ("write", "after", 2)] + [("mkdir", "after", n) for n in (4, 5, 6, 7)]:
+        for folder in (a.work, a.data):
+            shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(a.work)
+        if dies_at(a, "%s:%s:%d" % chosen, text) is None:
+            continue
+        died.append(chosen)
+        a.serve()
+        c = a.client()
+        v = open_session(a, c)
+        c.call("send", session="s", text=text, request="r")
+        until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+        assert open(a.work + "/ran").read() == "x\n" and results(v.records) == [("bash", "done", "out\n")], (chosen, results(v.records))
+        a.kill()
+    assert len(died) >= 6 and set(spawns) <= set(died), died
+
+
+@case
 def a_file_someone_else_changes(a):
     if not os.path.exists(DIE):
         return "only on Linux"

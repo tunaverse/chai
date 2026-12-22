@@ -9,7 +9,7 @@ FAULTS = float(sys.argv[3]) if len(sys.argv) > 3 else 0.04
 random.seed(SEED)
 # What the program does at these: fdatasync saves records, and the others write files and start commands. Most fall well after
 # the start, which has some of its own.
-POINTS = [("fdatasync", 200)] * 5 + [("fsync", 12), ("rename", 6), ("write", 40), ("mkdir", 40), ("posix_spawn", 8), ("unlink", 30)]
+POINTS = [("fdatasync", 200)] * 5 + [("fsync", 12), ("rename", 6), ("write", 40), ("mkdir", 40), ("posix_spawnattr_init", 8), ("posix_spawnattr_destroy", 8), ("unlink", 30)]
 WHENS = ["before", "after", "half"]
 ACCOUNTS = [{"provider": "claude", "model": "claude-opus-5-6"}, {"provider": "gpt", "model": "gpt-5.6"}, {"provider": "zai", "model": "glm"},
             {"provider": "expiring", "model": "claude-sonnet-5-6"}]

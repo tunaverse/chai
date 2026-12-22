@@ -44,14 +44,9 @@ CALL(int, fdatasync, (int fd), (fd))
 CALL(int, rename, (const char *from, const char *to), (from, to))
 CALL(int, mkdir, (const char *path, mode_t mode), (path, mode))
 CALL(int, unlink, (const char *path), (path))
-CALL(int, posix_spawnp,
-     (pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
-      const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]),
-     (pid, file, actions, attributes, argv, envp))
-CALL(int, posix_spawn,
-     (pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
-      const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]),
-     (pid, file, actions, attributes, argv, envp))
+/* These come just before a command is started, and just after. */
+CALL(int, posix_spawnattr_init, (posix_spawnattr_t *attributes), (attributes))
+CALL(int, posix_spawnattr_destroy, (posix_spawnattr_t *attributes), (attributes))
 
 ssize_t write(int fd, const void *bytes, size_t n) {
   static ssize_t (*real)(int, const void *, size_t);
