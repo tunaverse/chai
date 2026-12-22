@@ -174,6 +174,13 @@ def asked_by_work(turns):
     return [m[1] for t in since if t[0] == "user" and (m := re.match(r"\[(\S+) asks you, and waits for your answer\]", t[1]))]
 
 
+def as_new(call):
+    """A model that is asked twice from one place makes a call twice, and each is a call of its own: what one does must not pass
+    for what the other did."""
+    token = call["args"].get("token")
+    return json.loads(re.sub(r"%s(?!\d)" % token, "%sx%x" % (token, random.getrandbits(40)), json.dumps(call))) if token else call
+
+
 def from_text(text):
     """The turns of a conversation given as text to summarise."""
     turns = []
@@ -397,7 +404,7 @@ def handle(c, path, headers, body):
         steps = (script or {}).get("steps", [])
         delay = (script or {}).get("delay", DELAY)
         if replies < len(steps):
-            calls = steps[replies]
+            calls = [as_new(c) for c in steps[replies]]
         if not (script or {}).get("mute"):
             calls = calls + [{"name": "work", "args": {"action": "message", "work": w, "text": json.dumps({"id": "w%x" % random.getrandbits(48)})}} for w in asked_by_work(turns)]
     with lock:

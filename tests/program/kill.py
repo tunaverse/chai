@@ -1,5 +1,6 @@
 """Kills the program, its commands and a client that has tools at random, during sessions that do everything at once, moves,
-deletes and reboots among them. Half the time the program ends itself, at a system call that writes. kill.py SEED KILLS [FAULTS]"""
+deletes and reboots among them. Half the time the program ends itself, at a system call that writes. It ends at the first
+trial with a problem and keeps its folder, with what the client sent in client.jsonl. kill.py SEED KILLS [FAULTS]"""
 import collections, random, re, sqlite3, traceback
 from chai import *
 from branch import IN_TREE, Tree, against_log, calls_of
@@ -248,12 +249,18 @@ class Trial:
     def forget(self, s):
         """A session that is deleted. What it was running must not go on."""
         lines = open(self.effects).read().splitlines()
-        self.cut_off |= {t for t in re.findall(r"echo start (t\d+) >>", json.dumps(self.views[s].records)) if "start " + t in lines and "end " + t not in lines}
+        said = set(re.findall(r"echo start (t\d+)", json.dumps(self.views[s].records)))
+        begun = {l[6:] for l in lines if l.startswith("start ")}
+        self.cut_off |= {t for t in begun if t.split("x")[0] in said and "end " + t not in lines}
         calls = self.a.data + "/calls"
         if [f for f in (os.listdir(calls) if os.path.isdir(calls) else []) if f.split(".")[0] == s]:
             problem("%s was deleted, and left a folder for its calls" % s)
         of = lambda params: params["session"].split(".")[0] == s
+        # The copies of it that were still to be made will never be there.
+        copies = [p["to"] for m, p in self.outbox[1:] if m == "fork" and of(p)]
         self.outbox[1:] = [(m, p) for m, p in self.outbox[1:] if not of(p)]
+        for copy in copies:
+            self.forget(copy)
         self.accepted = {k: n for k, n in self.accepted.items() if k[0] != s}
         self.forks = [f for f in self.forks if s not in (f[0], f[2])]
         for d in (self.views, self.wants, self.offers, self.told):
@@ -289,11 +296,17 @@ class Trial:
                         r["body"] = json.loads(json.dumps(r["body"]).replace(*ids))
             counts["reboots"] += 1
 
+    def note(self, what, value):
+        with open(self.a.base + "/client.jsonl", "a") as f:
+            f.write(json.dumps([self.number, round(time.time(), 3), what, value]) + "\n")
+
     def flush(self):
         while self.outbox:
             method, params = self.outbox[0]
             try:
+                self.note(method, params)
                 result = self.client.call(method, **params)
+                self.note("->", result)
                 if method == "send":
                     self.accepted[params["session"], params["request"]] = result["n"]
                 if method == "move":
@@ -307,6 +320,7 @@ class Trial:
                 if method == "delete":
                     self.forget(params["session"])
             except Refused as e:
+                self.note("refused", e.args)
                 if method == "move" and e.args[0] in (3, 6):
                     self.wants[params["session"]] = dict(summary="summary" in params)
                 elif e.args[0] not in ((3, 6) if method in ("delete", "hide") else (3,)):
@@ -643,8 +657,11 @@ class Trial:
             if name == "ledger" and ledger.get(t, 0) != (outcome == "done") and outcome != "cancelled":
                 bad("ledger %s is %s, and there %d times" % (t, outcome, ledger.get(t, 0)))
             if name == "edit":
-                there = shared[str(self.edits[t])] == t
-                if outcome not in ("done", "cancelled", "denied", "not-run") or (outcome == "done") > there or (there and outcome in ("denied", "not-run")):
+                now = shared[str(self.edits[t.split("x")[0]])]
+                there = now == t
+                if outcome == "failed" and now.split("x")[0] == t.split("x")[0] and not there:
+                    counts["edit made already by a call before it"] += 1
+                elif outcome not in ("done", "cancelled", "denied", "not-run") or (outcome == "done") > there or (there and outcome in ("denied", "not-run")):
                     bad("edit %s is %s: %s, and there: %s" % (t, outcome, text_of(b["parts"])[:200], there))
             if r["body"]["outcome"] == "unknown" and r["n"] > fork:
                 after = next((x for x in rows[r["n"]:] if x["type"] in ("model-started", "continue", "turn-ended")), None)
@@ -663,16 +680,18 @@ class Trial:
 
 start, kills, trials, agent = time.time(), 0, 0, None
 try:
-    while kills < KILLS and len(problems) < 6:
+    while kills < KILLS and not problems:
         if trials % 25 == 0:
             print("trial %d, %d kills, %.0f s" % (trials, kills, time.time() - start), flush=True)
             if agent:
                 agent.remove()
             agent = Chai(faults=FAULTS, init=INIT)
-        t, before = Trial(agent, trials), len(problems)
+        t = Trial(agent, trials)
         trials += 1
         try:
             for _ in range(random.choice([1, 2, 2, 3, 4])):
+                if problems:  # as it is now tells more than what comes after
+                    break
                 point = die_at() if random.random() < 0.5 else None
                 agent.serve(die_at=point)
                 t.run(time.time() + random.uniform(0.05, 1.2), True)
@@ -684,6 +703,8 @@ try:
                     t.rebooted()
                 if random.random() < 0.2:
                     t.met_later()
+            if problems:
+                break
             agent.serve()
             end = time.time() + 60
             while not t.run(end, False) and time.time() < end:
@@ -693,11 +714,6 @@ try:
             t.tools.kill()
             agent.kill()
             t.check()
-            if len(problems) > before:
-                keep = "/tmp/kept-%d-%d" % (SEED, t.number)
-                os.makedirs(keep + "/data", exist_ok=True)
-                sqlite3.connect(agent.data + "/sessions.db").execute("VACUUM INTO ?", (keep + "/data/sessions.db",))
-                shutil.copy(agent.vendor.log, keep)
         finally:
             t.tools.kill()
             t.tools.wait()
@@ -717,6 +733,7 @@ if agent:
     noise = collections.Counter(re.sub(r"[0-9a-f]{6,}|\d+", "#", l)[:140] for l in agent.logged().splitlines())
     print("log:", noise.most_common(8))
     if problems:
+        agent.end_commands()
         agent.vendor.stop()
         print("kept", agent.base)
     else:

@@ -116,6 +116,17 @@
       (check (member news (last-shown script)))
       (check-equal? 2 (count-of "work-told" engine s)))))
 
+(test "an end that comes after a move back does not go on with what the user left, before he says something"
+  (with-script (script engine s) `(("go" ,(background-call "a") ((call "echo")) "end")) (bash (tool "echo" (lambda (call) (done "x"))))
+    (forget!)
+    (say engine s "go")
+    (move! engine s (get (record-of engine s "tool-result" 0) "id"))
+    (work-ends! engine s "a" (done "built"))
+    (check-equal? 'idle (wait engine s))
+    (check-equal? '(3 2) (list (count-of "message" engine s) (length (results engine s))))
+    (say engine s "else")
+    (check-equal? `(,news "else") (list-tail (last-shown script) 3))))
+
 (define (says-that-it-runs? script name)
   (exists (lambda (m) (and (pair? m) (eq? (car m) 'told) (contains? (cadr m) name))) (last-shown script)))
 

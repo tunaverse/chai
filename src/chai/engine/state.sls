@@ -104,7 +104,7 @@
     works           ; the work that goes on, oldest first
     work-number     ; the highest that a work's name has had
     news            ; what became of work, and what it asked, oldest first
-    quiet           ; news up to this number starts no turn by itself; #t for all, #f for none
+    quiet?          ; whether news waits for the user to say something
     questions       ; requests that belong to no call. No model is asked while one holds
     answers         ; (request . answer) ... to those
     allowed         ; what the user allowed for as long as the session lasts
@@ -152,7 +152,7 @@
   (define-record-type work (nongenerative) (sealed #t) (fields name call tool child))
   ;; about: ended, or the id of what a child asks its parent. wakes?: whether
   ;; it starts a turn.
-  (define-record-type news (nongenerative) (sealed #t) (fields work about wakes? n id))
+  (define-record-type news (nongenerative) (sealed #t) (fields work about wakes? id))
 
   (define (pending-parts p) (json-ref (pending-body p) "parts"))
   (define (pending-mode p) (json-ref (pending-body p) "mode"))
@@ -296,9 +296,7 @@
       (lambda (n) (and (member (news-work n) (state-shown s)) (not (member (news-id n) (state-told s)))))
       (state-news s)))
   (define (waking-news? s)
-    (define quiet (state-quiet s))
-    (and (not (eq? quiet #t))
-         (exists (lambda (n) (and (news-wakes? n) (or (not quiet) (> (news-n n) quiet)))) (untold s))))
+    (and (not (state-quiet? s)) (exists news-wakes? (untold s))))
 
   (define (state-holding? s) (exists (lambda (r) (json-ref (asked-body r) "holds")) (state-questions s)))
 
@@ -365,7 +363,7 @@
     (define (the-work name) (or (find-work s name) (misfit "no such work goes on" name)))
     (define (add-news s about wakes?)
       (state-with s
-        [news (append (state-news s) (list (make-news (get "work") about wakes? (entry-n e) (entry-id e))))]))
+        [news (append (state-news s) (list (make-news (get "work") about wakes? (entry-id e))))]))
     (unless (= (entry-n e) (+ (state-n s) 1)) (misfit "a record is missing before" (entry-n e)))
     (unless (eq? (= (entry-n e) 1) (equal? type "created"))
       (misfit "a session begins with created, and has no other"))
@@ -408,7 +406,7 @@
         [("model-started")
          (state-with s
            [pending (split-pending s (items (get "takes")) "takes a message that is not waiting")]
-           [quiet (if (equal? (get "purpose") "reply") #f (state-quiet s))]
+           [quiet? (and (state-quiet? s) (not (equal? (get "purpose") "reply")))]
            [spender (spender-of body)])]
         [("message" "message-abandoned") (add-spent s (get "reply" "usage") (get "reply" "cost"))]
         [("context-opened") (add-spent s (get "usage") (get "cost"))]
@@ -453,16 +451,17 @@
                s))]
         ;; The number is new after a move too, or a cancel of the summary's
         ;; turn that came late would stop the next one.
-        ;; What a failed turn held was not sent for this place either.
+        ;; What a failed turn held was not sent for this place either. News that
+        ;; started a turn here would go on with what the user left.
         [("moved")
          (state-with (next-turn (add-spent s (get "usage") (get "cost")))
-           [to-move? #f] [quiet (or (eq? (state-quiet s) #t) (entry-n e))]
+           [to-move? #f] [quiet? #t]
            [held (and (eq? (state-held s) 'failed) (starter-waits? s) 'failed)])]
         ;; What waits was sent in the belief that this turn would end well, or
         ;; that the user would be elsewhere by then.
         [("turn-ended")
          (state-with (next-turn s) [ended body] [to-move? #f]
-           [quiet (if (equal? (get "reason") "done") (state-quiet s) #t)]
+           [quiet? (or (state-quiet? s) (not (equal? (get "reason") "done")))]
            [held
             (and (not (member (get "reason") '("done" "cancelled"))) (starter-waits? s)
                  (if (and (state-to-move? s) (not (state-held s))) 'move 'failed))])]
@@ -471,7 +470,7 @@
          (state-with (next-turn s) [forked-from (get "from")]
            [parent (and (get "parent") (cons (get "parent" "session") (get "parent" "call")))]
            [pending '()] [spent '()] [ended #f] [to-move? #f] [held #f] [works '()] [news '()]
-           [quiet #f] [questions '()])]
+           [quiet? #f] [questions '()])]
         [else s])))
 
   (define (item-at kind e value) (make-item kind (entry-n e) (entry-id e) (entry-id e) #f value))

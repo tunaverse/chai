@@ -941,6 +941,16 @@ def work_that_goes_on(a):
     turns = v.state["turn"]
     turn(c, v, "s", script("m3"))
     assert v.state["turn"] == turns + 1 and "has ended: cancelled]" in news(v)[-1]
+    # A stop that was promised holds, though Chai ends just after.
+    turn(c, v, "s", script("m4", [background("trap '' TERM; echo deaf; sleep 40; echo z >> ran")]))
+    turns = v.state["turn"]
+    wait_for(lambda: "deaf" in c.call("read-work", session="s", work=v.state["work"][0]["work"])["text"])
+    c.call("stop-work", session="s")
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and not v.state["work"])
+    assert not a.groups() and v.state["turn"] == turns
     good(a)
 
 

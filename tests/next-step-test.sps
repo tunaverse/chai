@@ -330,18 +330,18 @@
            (or (string=? (type r) "work-ended") (not (member (get r "work") ended)))))
     (reverse (as-of (since-the-fork) (all "work-ended" "work-asked")))))
 (define (news-wakes?)
-  (let loop ([rest records] [moved 0])
-    ;; What the user stopped, or has to look into, waits for him.
-    (define (after n)
-      (exists (lambda (r) (and (> (saved-n r) n) (not (member (get r "outcome") '("cancelled" "unknown"))))) (untold-news)))
+  ;; What the user stopped, or has to look into, waits for him.
+  (define (any?) (exists (lambda (r) (not (member (get r "outcome") '("cancelled" "unknown")))) (untold-news)))
+  (let loop ([rest records])
     (if (null? rest)
-        (after moved)
+        (any?)
         (case (type (car rest))
-          [("forked") (after moved)]
-          [("model-started") (if (equal? (get (car rest) "purpose") "reply") (after moved) (loop (cdr rest) moved))]
-          [("turn-ended") (if (equal? (get (car rest) "reason") "done") (loop (cdr rest) moved) #f)]
-          [("moved") (loop (cdr rest) (max moved (saved-n (car rest))))]
-          [else (loop (cdr rest) moved)]))))
+          [("forked") (any?)]
+          [("model-started") (if (equal? (get (car rest) "purpose") "reply") (any?) (loop (cdr rest)))]
+          [("turn-ended") (and (equal? (get (car rest) "reason") "done") (loop (cdr rest)))]
+          ;; He is where he went to say something.
+          [("moved") #f]
+          [else (loop (cdr rest))]))))
 
 ;; A setting of the session's: what was chosen since the agent was, what the
 ;; agent has, what was chosen before, and what was configured.
