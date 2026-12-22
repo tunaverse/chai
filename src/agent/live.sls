@@ -1,5 +1,3 @@
-;;; Text that is not in a record yet: a reply as it comes, a command's
-;;; output. A client has a place in it, as it has in the records.
 (library (agent live)
   (export make-live live-append! live-remove! live-pieces piece-key piece-kind piece-name
     piece-asked piece-from)

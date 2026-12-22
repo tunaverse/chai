@@ -1,6 +1,4 @@
-;;; Sessions and their records on the disk. How they are kept is known here
-;;; alone, so that it can change: everything else asks these procedures.
-;;;
+;;; Nothing else knows how sessions are kept on the disk, so that it can change.
 ;;; FROM is a storage, to read what was last committed, or the changes that
 ;;; call-with-changes gives, to read what this batch has changed as well.
 (library (agent storage)
@@ -156,10 +154,7 @@
     (let ([connection (storage-writer storage)])
       (sqlite-call-with-transaction connection (lambda () (procedure connection)) 'immediate)))
 
-  ;; Undoes what thunk changed when it raises, and nothing else.
   (define (call-with-one-change changes thunk) (sqlite-call-with-transaction changes thunk))
-
-  ;; ---------------------------------------------------------------- sessions
 
   (define (stored-session-exists? from session)
     (and (first-row from "SELECT 1 FROM session WHERE id = ?" session) #t))
@@ -229,8 +224,6 @@
       '("DELETE FROM file_use WHERE session = ?" "DELETE FROM record WHERE session = ?"
         "DELETE FROM session WHERE id = ?")))
 
-  ;; ---------------------------------------------------------------- records
-
   (define-syntax define-columns
     (syntax-rules ()
       [(_ [name place] ...) (begin (define (name row) (vector-ref row place)) ...)]))
@@ -284,7 +277,6 @@
     (first-row from (string-append "SELECT " columns " FROM record r WHERE session = ? AND request = ?")
       session request))
 
-  ;; Of the last record that did not follow the one before it, or 1.
   (define (last-joint-number from session)
     (or (first-value from
           "SELECT max(n) FROM record WHERE session = ? AND type IN ('moved', 'forked')" session)
@@ -303,8 +295,6 @@
         (sqlite-execute changes "INSERT OR IGNORE INTO file_use VALUES (?, ?, ?)" name session id))
       files))
 
-  ;; ---------------------------------------------------------------- the tree
-
   ;; The first request after record N that showed the model a message.
   (define (request-that-took from session message n)
     (first-row from
@@ -321,7 +311,6 @@
          ORDER BY n LIMIT 1")
       session n call))
 
-  ;; What a cancel of this turn was saved as.
   (define (record-of-turn from session turn)
     (first-row from
       (string-append "SELECT " columns " FROM record r
@@ -329,7 +318,6 @@
          ORDER BY n DESC LIMIT 1")
       session turn))
 
-  ;; Of the last record on the paths to both, or 0.
   (define (shared-number from session a b)
     (or (first-value from
           "WITH RECURSIVE a(n, parent) AS (
@@ -386,8 +374,6 @@
        WHERE session = ? AND n <= ? AND (parent IS NOT NULL OR type IN ('user-message', 'context-opened'))
        ORDER BY n"
       session through))
-
-  ;; ---------------------------------------------------------------- files and space
 
   (define (files-used-only-by from session)
     (map (lambda (row) (vector-ref row 0))

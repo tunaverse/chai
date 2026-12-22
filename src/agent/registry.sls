@@ -1,4 +1,3 @@
-;;; What plugins add to an agent, and what a tool sees of a call.
 (library (agent registry)
   (export
     make-registry call-with-registry find-tool registered-tools find-provider registered-hooks
@@ -22,7 +21,7 @@
   (import (chezscheme) (json) (ai) (agent json) (agent settings))
 
   ;; Filled while the agent opens and only read afterwards, so that no thread
-  ;; needs a lock to look something up. Lists have the latest first.
+  ;; needs a lock to look something up.
   (define-record-type registry (nongenerative) (sealed #t)
     (fields (mutable tools) (mutable providers) (mutable hooks) (mutable sections)
             (mutable defaults))
@@ -45,8 +44,6 @@
 
   (define (replace-named entry entries)
     (cons entry (remp (lambda (e) (string=? (car e) (car entry))) entries)))
-
-  ;; ---------------------------------------------------------------- tools
 
   ;; start: the call to an outcome. settle: the call and what it gave intend!
   ;; to an outcome, or not-started; asked after a crash, and after an error
@@ -79,8 +76,6 @@
     (cond [(assoc name (registry-tools registry)) => cdr] [else #f]))
   (define (registered-tools registry) (reverse (map cdr (registry-tools registry))))
 
-  ;; ---------------------------------------------------------------- the rest
-
   (define (register-provider! name provider)
     (let ([registry (open-registry 'register-provider!)])
       (check-name 'register-provider! name)
@@ -100,7 +95,6 @@
       (registry-hooks-set! registry
         (cons (cons* point name procedure) (registry-hooks registry)))))
 
-  ;; Each (NAME . PROCEDURE), in the order in which they were added.
   (define (registered-hooks registry point)
     (fold-left (lambda (found h) (if (eq? (car h) point) (cons (cdr h) found) found)) '()
       (registry-hooks registry)))
@@ -130,8 +124,6 @@
     (check 'load-plugin "a path" (string? path) path)
     (let ([place (copy-environment (environment '(chezscheme) '(ai) '(agent plugin)) #t)])
       (load path (lambda (form) (eval form place)))))
-
-  ;; ---------------------------------------------------------------- hooks and outcomes
 
   (define-record-type verdict (nongenerative) (sealed #t) (fields kind text))
   (define allow (make-verdict 'allow #f))
@@ -174,8 +166,6 @@
       (if (string? content)
           content
           (apply string-append (map text-content (filter text? content))))))
-
-  ;; ---------------------------------------------------------------- what a plugin sees
 
   (define-record-type session (nongenerative) (sealed #t) (fields agent id folder))
 

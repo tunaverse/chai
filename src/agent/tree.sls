@@ -1,5 +1,3 @@
-;;; The session as a tree: where a move may go, what the model is told of it,
-;;; and what a client draws.
 (library (agent tree)
   (export place-of place-id place-branch place-messages told-at left-since history tree-nodes
     record->json)

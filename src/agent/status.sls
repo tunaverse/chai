@@ -1,4 +1,3 @@
-;;; What a client is told of a session, beside its records.
 (library (agent status)
   (export session-status activity-of make-watch watch-news! watch-due?)
   (import (chezscheme) (agent json) (agent errors) (agent live) (agent state) (agent storage)
@@ -77,7 +76,6 @@
                (object (field "activity" "unreadable") (field "reason" (condition-text c)))])
       (status (state-of agent session))))
 
-  ;; What the subagents of the calls that run are doing.
   (define (children agent session state)
     (define (child c)
       (let ([id (child-id session (call-state-id c))])
@@ -92,8 +90,6 @@
                     status))))
             '())))
     (apply append (map child (state-calls state))))
-
-  ;; ---------------------------------------------------------------- watching
 
   ;; What a client has not been told yet is only a place in the records and
   ;; in the live text, so a slow one costs nothing.

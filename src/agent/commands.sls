@@ -1,5 +1,3 @@
-;;; Everything a client can ask of an agent, whether it is in this process or
-;;; not. What cannot be done raises a session-error that says why.
 (library (agent commands)
   (export
     create! delete! fork! sessions send-message! take-back-messages! end-turn! go-on!
@@ -22,8 +20,6 @@
   (define (earlier agent session request)
     (let ([row (and request (stored-request (from agent) session request))])
       (and row (record->json row))))
-
-  ;; ---------------------------------------------------------------- sessions
 
   (define (create! agent session folder settings environment)
     (unless (stored-session-exists? (from agent) session)
@@ -59,7 +55,6 @@
              (string->json (vector-ref row 4))))
          (stored-session-list (from agent) limit active id)))
 
-  ;; Gives the messages that the user chose to say again, if any.
   (define (fork! agent session at to)
     (define end (state-end (state-of agent session)))
     (define chosen (or at end))
@@ -70,8 +65,6 @@
           (place-messages place))
         (begin (copy-session! (agent-store agent) session #f #f to) '())))
 
-  ;; ---------------------------------------------------------------- the queue and the turn
-
   (define (send-message! agent session content mode author request)
     (let-values ([(parts files) (content->parts content)])
       (save-one! agent session "user-message"
@@ -79,7 +72,6 @@
 
   (define (ids-of pending) (list->vector (map pending-id pending)))
 
-  ;; What records once took back, as it was sent.
   (define (messages-of agent session ids)
     (map (lambda (id)
            (object (field "id" id)
@@ -152,11 +144,8 @@
   (define (change! agent session settings request)
     (save-one! agent session "settings" settings request))
 
-  ;; HOW: summary or reload.
   (define (ask-for-context! agent session how request)
     (save-one! agent session "context-asked" (object (field "how" how)) request))
-
-  ;; ---------------------------------------------------------------- the tree
 
   (define (label-record! agent session id text request)
     (unless (stored-record (from agent) session id)
@@ -224,8 +213,6 @@
 
   (define (history-of agent session end limit)
     (history (agent-store agent) session (or end (state-end (state-of agent session))) limit))
-
-  ;; ---------------------------------------------------------------- watching
 
   ;; A client that has every record through number N, whose id was ID. A copy
   ;; of the database put back can hold other records under those numbers; it

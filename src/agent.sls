@@ -45,8 +45,6 @@
   (define (check-session-id who id)
     (check who "an id for a session: letters, digits, dots, - and _" (session-id? id) id))
 
-  ;; ---------------------------------------------------------------- the agent
-
   ;; ADD-PLUGINS calls register-provider! and its like. When it raises,
   ;; nothing has been opened.
   (define (open-agent folder add-plugins)
@@ -93,12 +91,9 @@
                   (lambda () (not (= version (session-version store session)))) left)
                 (loop)]))))]))
 
-  ;; The text of the conversation's last reply, or #f.
   (define (last-reply agent session)
     (check-both 'last-reply agent session)
     (last-words (state-of agent session)))
-
-  ;; ---------------------------------------------------------------- sessions
 
   ;; Gives the session's id. With an ID that there is already, that session
   ;; stays as it is.
@@ -148,8 +143,6 @@
        (if before
            (sessions agent limit (cdr (assoc "active" before)) (cdr (assoc "session" before)))
            (sessions agent limit #f #f))]))
-
-  ;; ---------------------------------------------------------------- the turn
 
   ;; A REQUEST is an id of the caller's for what it asks. What is asked again
   ;; with the same one is not done twice, and is answered as it was.
@@ -224,13 +217,10 @@
     (ask-for-context! agent session "summary" #f)
     (void))
 
-  ;; Has the prompt sections say again what they say.
   (define (reload! agent session)
     (check-both 'reload! agent session)
     (ask-for-context! agent session "reload" #f)
     (void))
-
-  ;; ---------------------------------------------------------------- the tree
 
   ;; Goes on from the record TO: from just before it when the user said it,
   ;; and from after it otherwise. FROM is the end the caller saw, or #f.

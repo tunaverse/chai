@@ -1,4 +1,3 @@
-;;; One tool call, from the hooks that allow it to its saved result.
 (library (agent calls)
   (export start-call! cancel-call! finish-call! offered-tools)
   (import (chezscheme) (ai) (agent json) (agent errors) (agent system) (agent apart) (agent live)
@@ -31,8 +30,6 @@
                ((agent-client-tool agent) told)
                (find-tool (agent-registry agent) name)))))
 
-  ;; ---------------------------------------------------------------- what a call can ask for
-
   ;; (state . call), or #f once the call has its result.
   (define (current agent session id)
     (let* ([state (state-of agent session)] [c (find-call state id)])
@@ -46,7 +43,6 @@
       (or (tool-call-arguments (call-state-part c)) '())
       (view-of agent session state) (session-environment state) services))
 
-  ;; What a cancel is given needs none of the rest.
   (define (services-to-cancel agent session c)
     (define (none . arguments) (void))
     (make-services none none none none (lambda () #t)
@@ -75,8 +71,6 @@
                  (object (field "call" id) (field "kind" "question") (field "question" question))))
              (loop)])))))
 
-  ;; ---------------------------------------------------------------- running one
-
   ;; HOW: check, start or settle. All of it is on a thread of its own, unless
   ;; one is at it already.
   (define (start-call! agent session state c how)
@@ -90,8 +84,6 @@
           (when (and c (not (session-gone? c))) (report id c))
           (end-call! agent session id)))))
 
-  ;; The outcome, or #f when there is none to save: the user is asked first,
-  ;; or the call has ended.
   (define (outcome-of agent session state c how)
     (define store (agent-store agent))
     (define id (call-state-id c))
@@ -210,8 +202,6 @@
           (registered-hooks (agent-registry agent) 'after-tool))
         outcome))
 
-  ;; ---------------------------------------------------------------- the result
-
   ;; The first result that a call gets is the one it has.
   (define (finish-call! agent session c outcome)
     (define store (agent-store agent))
@@ -255,7 +245,6 @@
           (wait-store! store (lambda () (not (= version (session-version store session)))) left)
           (loop)))))
 
-  ;; Tells a started call to end, and saves a result for one that does not.
   (define (cancel-call! agent session state c)
     (define id (call-state-id c))
     (define tool (tool-of agent state (call-state-name c)))

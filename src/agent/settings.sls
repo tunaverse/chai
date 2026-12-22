@@ -20,8 +20,6 @@
          (for-all (lambda (s) (and (pair? s) (or (symbol? (car s)) (string? (car s))))) settings)
          (map (lambda (s) (cons (text (car s)) (text (cdr s)))) settings)))
 
-  ;; What is wrong with SETTINGS, in words, or #f. FIND-PROVIDER gives #f for
-  ;; a name that is not registered.
   (define (settings-problem settings find-provider)
     (exists
       (lambda (s)

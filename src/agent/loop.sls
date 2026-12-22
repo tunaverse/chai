@@ -1,4 +1,3 @@
-;;; What a session's own thread does: whatever its state says comes next.
 (library (agent loop)
   (export run-session!)
   (import (chezscheme) (json) (ai) (agent json) (agent errors) (agent system) (agent apart)
@@ -77,9 +76,6 @@
              left)
            #t)))
 
-  ;; ---------------------------------------------------------------- contexts
-
-  ;; What the prompt sections say, and what was wrong with the others.
   (define (system-prompt agent session state)
     (let loop ([sections (prompt-sections (agent-registry agent))] [texts '()] [problems '()])
       (if (null? sections)
@@ -124,8 +120,6 @@
                       (map (lambda (t) (json-ref t "name")) now))])
       (and (or (pair? added) (pair? removed))
            (object (field "added" (list->vector added)) (field "removed" (list->vector removed))))))
-
-  ;; ---------------------------------------------------------------- asking the model
 
   ;; What came of a request. failure is a JSON object, or #f for a good reply;
   ;; retry-in is in milliseconds, or #f for no other try.
@@ -239,7 +233,6 @@
   (define (cut-by-leaving? agent answer)
     (and (answer-failure answer) (eq? (agent-stage agent) 'stopped)))
 
-  ;; What the hooks tell the model, or a string that says what was wrong.
   (define (told-by-hooks agent session state)
     (let loop ([hooks (registered-hooks (agent-registry agent) 'before-request)] [told '()])
       (if (null? hooks)
@@ -300,10 +293,6 @@
            (object (field "asked" asked) (field "reply" (message->json (answer-reply answer))))))
        (forget-live! agent session asked)]))
 
-  ;; ---------------------------------------------------------------- summaries
-
-  ;; Asks the model for a summary of TEXT. Calls USE! with the id of the
-  ;; request and the reply, unless there is no summary, which is saved.
   (define (ask-for-summary! agent run state purpose text use!)
     (define session (run-session run))
     (define saved (agent-save! agent session (state-n state) (model-started state purpose '())))
@@ -353,7 +342,6 @@
           (let ([s (state-of agent session)])
             (unless (open-context! agent session s "compaction" added) (loop)))))))
 
-  ;; Ends the move that a summary-asked began.
   (define (summarize-branch! agent run state)
     (define session (run-session run))
     (define store (agent-store agent))

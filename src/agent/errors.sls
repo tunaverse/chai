@@ -21,7 +21,7 @@
         (call-with-string-output-port (lambda (out) (display-condition c out)))
         (format "~s was raised" c)))
 
-  ;; TROUBLE is a condition or a string. The log can be on the disk that has just filled up.
+  ;; The log can be on the disk that has just filled up.
   (define (report who trouble)
     (guard (x [#t (void)])
       (let ([out (console-error-port)])

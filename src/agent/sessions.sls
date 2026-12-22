@@ -1,4 +1,3 @@
-;;; Sessions as a plugin sees them: its own, and those that its calls make.
 (library (agent sessions)
   (export child-session create-child-session! session-present? send-message! cancel-session!
     wait-for-session session-last-reply save-plugin-data! plugin-data
@@ -15,8 +14,6 @@
 
   (define (state-of-session session) (state-of (session-agent session) (session-id session)))
   (define (store-of session) (agent-store (session-agent session)))
-
-  ;; ---------------------------------------------------------------- children
 
   ;; It follows from the call's, so that a call that is run again finds the
   ;; session it made.
@@ -35,7 +32,6 @@
     (let ([parent (state-parent state)])
       (if parent (+ 1 (depth agent (state-of agent (car parent)))) 0)))
 
-  ;; The settings are those of the call's session, but for SETTINGS.
   (define create-child-session!
     (case-lambda
       [(call) (create-child-session! call '())]
@@ -125,8 +121,6 @@
                (map cons '("uncached" "cache-read" "cache-write" "output") (list-head (cdr e) 4))
                (optional "cost" (list-ref e 5))))
            (reverse (state-spent state)))))
-
-  ;; ---------------------------------------------------------------- a plugin's own data
 
   ;; Follows the branch: after a move it is as it was there.
   (define (save-plugin-data! session name value)

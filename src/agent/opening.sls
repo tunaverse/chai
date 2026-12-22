@@ -1,11 +1,8 @@
-;;; Taking up the sessions that the last agent left, and leaving them to the
-;;; next.
 (library (agent opening)
   (export start-agent! stop-agent!)
   (import (chezscheme) (agent json) (agent errors) (agent system) (agent files) (agent state)
     (agent storage) (agent store) (agent registry) (agent engine) (agent loop))
 
-  ;; How the last agent ended: stop, crash or reboot.
   (define (last-end from boot)
     (define last-boot (stored-meta from "boot"))
     (cond
@@ -33,7 +30,6 @@
 
   (define (folder-list path) (if (file-directory? path) (directory-list path) '()))
 
-  ;; What calls kept that have their result, or whose session is gone.
   (define (remove-old-work! agent unfinished)
     (define folder (agent-folder agent))
     (for-each

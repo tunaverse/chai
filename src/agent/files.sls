@@ -8,7 +8,6 @@
   (define (files-folder folder) (path-join folder "files"))
   (define (file-path folder name) (path-join (files-folder folder) name))
 
-  ;; What a call may keep while it runs.
   (define work-folder
     (case-lambda
       [(folder) (path-join folder "calls")]
@@ -84,8 +83,6 @@
              [else (make-text (get "text"))]))
          (items parts)))
 
-  ;; ---------------------------------------------------------------- long text
-
   (define longest-text 40000)
   ;; A cut moves at most this far to fall between two lines.
   (define longest-line 2000)
@@ -104,8 +101,6 @@
           [(char=? (string-ref text (fx- i 1)) #\newline) i]
           [else (loop (fx+ i 1))]))))
 
-  ;; The parts with the middle of a long text left out, and the files that
-  ;; have the whole of each.
   (define (bounded-parts folder parts)
     (let* ([lengths (map (lambda (part) (string-length (or (json-ref part "text") ""))) (items parts))]
            [half (div longest-text (* 2 (max 1 (length (remv 0 lengths)))))])
@@ -130,8 +125,6 @@
                        (field "file" name))
                      done)
                    (cons (cons name bytes) files)))])))))
-
-  ;; ---------------------------------------------------------------- the folder
 
   (define (write-file! folder name bytes)
     (let ([path (file-path folder name)])

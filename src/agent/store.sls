@@ -1,7 +1,6 @@
-;;; Every session's state, and the one thread that saves. It works out a
-;;; session's next state before it saves a record, so that a record that
-;;; cannot follow the others is never saved, and makes the state known only
-;;; once the record is on the disk.
+;;; One thread saves. It works out a session's next state before it saves a
+;;; record, so that a record that cannot follow the others is never saved, and
+;;; makes the state known only once the record is on the disk.
 (library (agent store)
   (export
     open-store close-store! store-trouble storage
@@ -93,8 +92,6 @@
   (define (touch! store session)
     (with-store store (bump! store session) (condition-broadcast (store-changed store))))
 
-  ;; ---------------------------------------------------------------- reading
-
   (define (entry-of row)
     (reading (stored-n row)
       (lambda ()
@@ -118,7 +115,6 @@
   (define (branch-at store session id)
     (if id (read-branch (store-storage store) session id) empty-state))
 
-  ;; The state after all records there are, given that after some of them.
   (define (read-state from session state)
     (define (there id) (if id (read-branch from session id) empty-state))
     (define (after n) (map entry-of (stored-records from session n no-limit)))
@@ -142,7 +138,6 @@
                            (begin (hashtable-set! (store-states store) session state) state))))
                 (loop state))))))
 
-  ;; Of more than COUNT states, those that KEEP? does not name.
   (define (forget-states! store count keep?)
     (with-store store
       (when (> (hashtable-size (store-states store)) count)
@@ -151,9 +146,6 @@
             (unless (keep? session) (hashtable-delete! (store-states store) session)))
           (hashtable-keys (store-states store))))))
 
-  ;; ---------------------------------------------------------------- saving
-
-  ;; What is saved together, apart from the database itself.
   (define-record-type batch (nongenerative) (sealed #t)
     (fields changes
             (mutable states)      ; (session . state) ..., #f for a deleted one
@@ -300,8 +292,6 @@
   (define (set-meta! store key value)
     (order! store #t (lambda (batch) (set-stored-meta! (batch-changes batch) key value))))
 
-  ;; ---------------------------------------------------------------- the thread that saves
-
   (define probe-interval 300)
 
   (define (disk-trouble? c) (or (storage-trouble? c) (i/o-error? c)))
@@ -323,7 +313,6 @@
           [space-left? '()]
           [else (condition-wait (store-work store) (store-mutex store)) (loop)]))))
 
-  ;; Each order's outcome, or the condition when the disk took nothing.
   (define (carry-out orders store batch-made!)
     (guard (c [(disk-trouble? c) c])
       (call-with-changes (store-storage store)

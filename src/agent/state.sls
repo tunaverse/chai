@@ -1,5 +1,4 @@
-;;; What a session is and what it does next, from its records alone. The
-;;; state is a value, and a record gives the next one, so that a running
+;;; The state is a value, and a record gives the next one, so that a running
 ;;; session, a restart and a client's question all use the same procedure.
 ;;;
 ;;; The records are read twice. What belongs to the session, such as its
@@ -172,8 +171,6 @@
   ;; What the model will have been told once the changes that wait are sent.
   (define (current-tools s) (changed-tools (state-tools s) (state-changes s)))
 
-  ;; ---------------------------------------------------------------- the session
-
   (define (split-pending s ids what)
     (for-each
       (lambda (id)
@@ -213,7 +210,6 @@
   (define (replace-entry entries key value)
     (append (remp (lambda (e) (equal? (car e) key)) entries) (if value (list (cons key value)) '())))
 
-  ;; What every record, on whatever branch, says of the session.
   (define (advance-session s e)
     (define body (entry-body e))
     (define type (entry-type e))
@@ -258,8 +254,6 @@
           "tools-changed" "effort-changed" "request" "answer" "vendor-data-cut" "plugin-data")
          s]
         [else (misfit "a record of an unknown type" type)])))
-
-  ;; ---------------------------------------------------------------- the branch and the turn
 
   (define (item-of kind e value) (make-item kind (entry-n e) (entry-id e) value))
   (define (add-items s . new) (state-with s [items (append (reverse new) (state-items s))]))
@@ -455,8 +449,6 @@
            s)]
       [else s]))
 
-  ;; ---------------------------------------------------------------- both together
-
   (define (parts-of pending ids)
     (map (lambda (id) (pending-parts (find (lambda (p) (equal? (pending-id p) id)) pending))) ids))
 
@@ -543,8 +535,6 @@
               (same? (cdr a) (cdr b)))]))
     (and (equal? (context a) (context b)) (= (state-cut a) (state-cut b)) (same? (shown a) (shown b))))
 
-  ;; ---------------------------------------------------------------- compaction
-
   (define image-size 4000)
 
   (define (parts-size parts)
@@ -583,8 +573,6 @@
               (if (and (place? (car rest)) (or (not point) (<= size limit)) (pair? (cdr rest)))
                   (car rest)
                   point))))))
-
-  ;; ---------------------------------------------------------------- what comes next
 
   (define refused-text "The user refused to let this run.")
   (define cancelled-text "The user stopped the turn. This did not run.")

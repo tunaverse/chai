@@ -1,5 +1,3 @@
-;;; What the parts that run sessions share: the agent, the threads at work in
-;;; it, and saving on a session's behalf.
 (library (agent engine)
   (export
     make-agent agent? agent-folder agent-registry agent-store agent-live agent-stage
@@ -52,8 +50,6 @@
   ;; What the loop saves waits for a full disk.
   (define (agent-save! agent session expected . drafts)
     (save! (agent-store agent) session expected #t drafts))
-
-  ;; ---------------------------------------------------------------- threads at work
 
   (define (busy-sessions agent)
     (with-agent agent (vector->list (hashtable-keys (agent-runs agent)))))
@@ -126,16 +122,11 @@
                          (and run (run-canceller run))))])
       (when canceller (cancel! canceller))))
 
-  ;; Ends the turn that is open, if one is, and takes back what waits.
-  ;; DRAFTS-FOR gives what to save for a state, or #f.
   (define (stop-turn! agent session drafts-for)
     (save-when! (agent-store agent) session #f drafts-for)
     (when (state-cancelled? (state-of agent session)) (cancel-model-call! agent session))
     (wake-session! agent session))
 
-  ;; ---------------------------------------------------------------- locks
-
-  ;; Waits until the call has KEY, unless GIVE-UP? says to stop.
   (define (lock-for! agent session call key give-up?)
     (define me (cons session call))
     (define locks (agent-locks agent))
@@ -163,8 +154,6 @@
         (lambda (key) (when (equal? (hashtable-ref locks key #f) me) (hashtable-delete! locks key)))
         (hashtable-keys locks))
       (condition-broadcast (agent-changed agent))))
-
-  ;; ---------------------------------------------------------------- for plugins
 
   (define (session-environment state)
     (replace-fields (or (json-ref (state-created state) "environment") '())
