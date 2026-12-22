@@ -1,15 +1,17 @@
 (library (chez-agent client)
-  (export connect hello call hang-up! next-news refused? refused-message
+  (export connect hello call hang-up! next-news refused? refused-message ended?
     other-protocol? agent-pid agent-problem)
   (import (chezscheme) (json) (net) (net unix) (agent json) (agent errors) (agent rpc))
 
   (define protocol-version 2)
 
-  ;; next: gives the next line as JSON, or #f at the end.
   (define-record-type connection (nongenerative) (sealed #t)
     (fields socket in (mutable last-id) (mutable news) (mutable greeting)))
 
   (define-condition-type &refused &error make-refused refused? (code refused-code))
+  (define-condition-type &ended &error make-ended agent-ended?)
+  ;; What a connection meets when the agent ends or is killed.
+  (define (ended? c) (or (agent-ended? c) (i/o-error? c)))
   (define (refused-message c) (condition-message c))
 
   ;; #f when nobody answers there.
@@ -28,7 +30,8 @@
         (let loop ()
           (let ([b (get-u8 in)])
             (cond
-              [(eof-object? b) (error 'chez-agent "the agent has ended")]
+              [(eof-object? b)
+               (raise (condition (make-ended) (make-message-condition "the agent has ended")))]
               [(fx= b 10) (bytevector->json (take))]
               [else (put-u8 out b) (loop)]))))))
 

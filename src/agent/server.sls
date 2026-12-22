@@ -233,7 +233,9 @@
     (define (new-session name)
       (param params name "an id for a session: letters, digits, dots, - and _" session-id?))
     (define (settings)
-      (let* ([given (name-and-values params "settings")]
+      (let* ([given
+              (map (lambda (s) (if (eq? (cdr s) 'null) (cons (car s) #f) s))
+                   (name-and-values params "settings"))]
              [problem
               (settings-problem given (lambda (name) (find-provider (agent-registry agent) name)))])
         (when problem (wrong-param problem))

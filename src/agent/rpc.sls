@@ -1,4 +1,3 @@
-;;; JSON-RPC 2.0, one message on a line.
 (library (agent rpc)
   (export read-lines! result-line error-line notification-line request-line
     rpc-refuse rpc-refusal? rpc-refusal-code rpc-refusal-data

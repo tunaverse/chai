@@ -1,4 +1,3 @@
-;;; Starting the agent so that it goes on when whoever started it ends.
 (library (chez-agent background)
   (export launch)
   (import (except (chezscheme) process) (process) (host) (chez-agent places))

@@ -1,5 +1,3 @@
-;;; What the model is told at the start of a context: who it is, what the
-;;; user's and the project's AGENTS.md say, and which skills there are.
 (library (chez-agent instructions)
   (export introduction agents-files skills-list read-skill)
   (import (chezscheme) (agent plugin))
@@ -42,8 +40,6 @@
              (filter file-exists?
                (map (lambda (folder) (in folder "AGENTS.md"))
                     (cons settings-folder (folders-to (session-folder session)))))))))
-
-  ;; ---------------------------------------------------------------- skills
 
   (define (lines text)
     (call-with-port (open-input-string text)

@@ -87,15 +87,17 @@
            (if (eq? why 'stop) (close-agent agent) (close-agent agent 0))
            0)])))
 
+  ;; #f also for one that is about to end.
   (define (connected)
     (let ([connection (agent:connect (socket-path))])
-      (when connection
-        (guard (c [(agent:other-protocol? c)
-                   (error 'chez-agent
-                     (string-append (agent:refused-message c)
-                       ", which this program does not. chez-agent restart puts this one in its place"))])
-          (agent:hello connection)))
-      connection))
+      (and connection
+           (guard (c [(agent:other-protocol? c)
+                      (error 'chez-agent
+                        (string-append (agent:refused-message c)
+                          ", which this program does not. chez-agent restart puts this one in its place"))]
+                     [(agent:ended? c) (agent:hang-up! connection) #f])
+             (agent:hello connection)
+             connection))))
 
   (define (start program)
     (or (connected)
@@ -128,7 +130,8 @@
     (let ([connection (agent:connect (socket-path))])
       (and connection
            (begin
-             (agent:call connection "stop" (if now? (object (field "now" #t)) (object)))
+             (guard (c [(agent:ended? c) (void)])
+               (agent:call connection "stop" (if now? (object (field "now" #t)) (object))))
              (agent:hang-up! connection)
              (let loop () (unless (folder-free?) (pause! 20) (loop)))
              #t))))

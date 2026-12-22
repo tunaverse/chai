@@ -46,6 +46,16 @@ jobs:
           path: chez-host
       - uses: actions/checkout@v7
         with:
+          repository: jaybonthius/chez-net
+          ref: c72ab5df0f71de8a6f8c0be08e9fcfe96ac7cb81
+          path: chez-net
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-process
+          ref: 245977997d6b230bb67fe4e01e410cf7ebe7e75d
+          path: chez-process
+      - uses: actions/checkout@v7
+        with:
           repository: jaybonthius/chez-test
           ref: 0b4c95f0722ae00eb52c41c71381aa067e06e546
           path: chez-test
@@ -58,7 +68,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev
+          sudo apt-get install -y cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev libncurses-dev
       - if: runner.os == 'macOS'
         run: brew install cmake pkgconf openssl@3 brotli zstd
       - uses: jaybonthius/setup-chez-scheme@v1
@@ -70,3 +80,6 @@ jobs:
       - run: make -k test LEVEL=3
         working-directory: chez-agent
         timeout-minutes: 10
+      - run: make cases
+        working-directory: chez-agent
+        timeout-minutes: 15

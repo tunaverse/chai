@@ -29,7 +29,7 @@ LIBDIRS := src::$(OBJ)/src:program::$(OBJ)/program:tests/lib::$(OBJ)/tests/lib:$
 TESTS := $(sort $(wildcard tests/*-test.sps))
 RUN = $(CAP) env SCHEME='$(SCHEME)' LIBDIRS='$(LIBDIRS)' OBJ='$(OBJ)' $(SCHEME) --libdirs '$(LIBDIRS)' --program
 
-.PHONY: deps build program test cases clean $(TESTS:%=run/%)
+.PHONY: deps build program test cases kill disk real clean $(TESTS:%=run/%)
 
 deps:
 	$(MAKE) -C $(LIBCURL_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' curl
@@ -88,7 +88,8 @@ $(EXE)/curl/lib/libcurl.a: $(LIBCURL_DIR)/build/curl/options
 
 ARCHIVE_DIRS := $(foreach library,zlib libbrotlidec libbrotlicommon libzstd,$(shell pkg-config --variable=libdir $(library)))
 archive = $(or $(firstword $(wildcard $(ARCHIVE_DIRS:%=%/lib$(1).a))),-l$(1))
-OPENSSL_LIBRARIES = $(shell pkg-config --libs $(if $(DARWIN),$(shell brew --prefix openssl@3)/lib/pkgconfig/libssl.pc $(shell brew --prefix openssl@3)/lib/pkgconfig/libcrypto.pc,libssl libcrypto))
+# Homebrew keeps openssl@3 out of pkg-config's own path.
+OPENSSL_LIBRARIES = $(shell $(if $(DARWIN),PKG_CONFIG_PATH=$$(brew --prefix openssl@3)/lib/pkgconfig )pkg-config --libs libssl libcrypto)
 LINK_CURL := $(if $(DARWIN),-Wl$(comma)-force_load$(comma)$(EXE)/curl/lib/libcurl.a,-Wl$(comma)--whole-archive $(EXE)/curl/lib/libcurl.a -Wl$(comma)--no-whole-archive)
 SYSTEM_LIBRARIES := $(if $(DARWIN),-liconv -lm -lncurses -framework CoreFoundation -framework CoreServices -framework SystemConfiguration -framework Security,-lm -ltinfo -ldl -lpthread)
 
@@ -113,6 +114,17 @@ build/tests/die.so: tests/program/die.c
 # name has it.
 cases: program $(if $(DARWIN),,build/tests/die.so)
 	$(CAP) $(PYTHON) tests/program/cases.py $(if $(ONLY),--only $(ONLY))
+
+# These take long, or cost money, so they are not part of the tests.
+SEED ?= 1
+KILLS ?= 2000
+ROUNDS ?= 40
+kill: program build/tests/die.so
+	$(CAP) $(PYTHON) tests/program/kill.py $(SEED) $(KILLS)
+disk: program
+	$(CAP) $(PYTHON) tests/program/disk.py $(ROUNDS) $(SEED)
+real: program
+	$(CAP) $(PYTHON) tests/program/real.py
 
 # chez-test reports a failure on standard error and still exits 0, so a test
 # file that writes there fails.

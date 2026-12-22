@@ -531,6 +531,8 @@ def what_is_asked_wrongly(a):
     assert "no such folder" in refused(-32603, c, "create", session="s", folder="/no/such")
     refused(-32602, c, "create", session="s", folder=a.work, settings={"provider": "nobody"})
     refused(-32602, c, "create", session="s", folder=a.work, environment={"A": 1})
+    c.call("create", session="t", folder=a.work, settings={"effort": None})
+    c.call("delete", session="t")
     c.call("create", session="s", folder=a.work)
     c.call("create", session="s", folder=a.work)
     refused(7, c, "send", session="none", text="x")

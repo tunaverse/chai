@@ -43,8 +43,6 @@
   (define (hash bytes)
     (if bytes (format "~(~64,'0x~)" (bytevector-uint-ref (digest sha256 bytes) 0 'big 32)) "absent"))
 
-  ;; ---------------------------------------------------------------- text
-
   (define mark '#vu8(#xEF #xBB #xBF))
 
   (define (marked? bytes)
@@ -154,8 +152,6 @@
 
   (define (only-returns? text)
     (let ([lines (count-of text "\n")]) (and (> lines 0) (= lines (count-of text "\r\n")))))
-
-  ;; ---------------------------------------------------------------- changes
 
   (define (file-stat path)
     (let ([bytes (make-immobile-bytevector (ftype-sizeof stat))])
@@ -326,8 +322,6 @@
           (unless before (error 'edit "there is no such file" path))
           (let-values ([(text line) (replaced path (text-of path before) old new)])
             (values (with-mark-of before text) (list (cons "line" line))))))))
-
-  ;; ---------------------------------------------------------------- reading
 
   (define most-lines 2000)
   ;; Less than what cuts the middle out of a result.
