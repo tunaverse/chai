@@ -41,8 +41,8 @@
         [else (loop (cdr rest) (cons (message (car rest)) messages))])))
 
   ;; As the model is told of work: RECORD is the work-ended, or the
-  ;; work-asked.
-  (define (news-parts news record)
+  ;; work-asked. ANSWERED? is whether a question has its answer by now.
+  (define (news-parts news record answered?)
     (define (text->part text) (object (field "type" "text") (field "text" text)))
     (if (eq? (news-about news) 'ended)
         (list->vector
@@ -50,7 +50,9 @@
             (items (json-ref record "parts"))))
         (vector
           (text->part
-            (apply string-append (format "[~a asks you, and waits for your answer]" (news-work news))
+            (apply string-append
+              (format (if answered? "[~a asked, and has its answer by now]" "[~a asks you, and waits for your answer]")
+                (news-work news))
               (map (lambda (q) (string-append "\n" (json-ref q "text"))) (items (json-ref record "questions"))))))))
 
   (define summary-system

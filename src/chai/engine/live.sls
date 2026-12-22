@@ -54,8 +54,9 @@
     (with-live live (hashtable-ref (live-sessions live) session '())))
 
   ;; The text from place AT on, or from the earliest still held, and the
-  ;; place where it begins.
+  ;; place where it begins. A place beyond the end is one of an earlier
+  ;; engine's.
   (define (piece-from live p at)
     (with-live live
-      (let ([start (max at (piece-base p))])
+      (let ([start (if (> at (+ (piece-base p) (piece-size p))) (piece-base p) (max at (piece-base p)))])
         (values (substring (piece-text p) (- start (piece-base p)) (piece-size p)) start)))))

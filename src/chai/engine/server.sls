@@ -4,7 +4,8 @@
     (chai engine system) (chai engine apart) (chai engine rpc) (chai engine files)
     (chai engine settings) (chai engine presence) (chai engine state) (chai engine storage)
     (chai engine store) (chai engine registry) (chai engine core) (chai engine client-tools)
-    (chai engine status) (chai engine commands) (only (chai engine sessions) post-message!))
+    (chai engine status) (chai engine commands) (chai engine models) (only (chai engine sessions) post-message!)
+    (only (chai engine works) read-work end-works! send-call-to-background!))
 
   (define own-pid (foreign-procedure "getpid" () int))
   (define own-user (foreign-procedure "geteuid" () unsigned-32))
@@ -302,7 +303,7 @@
            (field "sessions"
              (list->vector
                (sessions engine (optional-count params "limit") (json-ref before "active")
-                 (json-ref before "session"))))))]
+                 (json-ref before "session") (optional-text params "search"))))))]
       [("create")
        (let ([folder (param params "folder" "an absolute path" absolute-path?)])
          (create! engine (new-session "session") folder (settings (registry-at engine folder)) (given-environment params))
@@ -324,6 +325,7 @@
              (registered-agents (registry-asked)))))]
       [("modes")
        (object (field "modes" (described '("name" "description") (registered-modes (registry-asked)))))]
+      [("models") (object (field "models" (list->vector (known-models (registry-asked)))))]
       [("history")
        (call-with-values
          (lambda ()
@@ -373,6 +375,18 @@
                      (move-to! engine (session) (text params "to") (text params "from")
                        (summary) request)])
          (object (field "moved" (symbol->string moved)) (field "messages" (places->json messages))))]
+      [("read-work")
+       (let-values ([(text at running?)
+                     (read-work engine (session) (text params "work") (or (optional-count params "from") 0))])
+         (object (field "text" text) (field "at" at) (field "running" running?)))]
+      [("message-work")
+       (place->json (message-work! engine (session) (text params "work") (text params "text") (origin) request))]
+      [("stop-work") (end-works! engine (session) (optional-text params "work")) (object)]
+      [("send-to-background")
+       (object (field "work" (send-call-to-background! engine (session) (text params "call"))))]
+      [("import")
+       (import! engine (new-session "session") (vector->list (param params "records" "a list of records" vector?)))
+       (object)]
       [("hide")
        (place->json
          (hide! engine (session)
@@ -432,6 +446,8 @@
           (call-with-values (lambda () (history-of engine session (state-end state) last))
             (lambda (records before) (object from (records->json records before))))
           from))
+    (unless (with-store (engine-store engine) (assoc session (client-watches client)))
+      (announce! engine 'session-opened (view-of engine session state) '()))
     (with-store (engine-store engine) (client-new-watch-set! client (cons session watch)))
     reply)
 
@@ -489,7 +505,7 @@
     (define accepting (make-socket-cancellation))
     (define server (make-server engine accepting '() (monotonic-milliseconds) #f))
     (define (idle?)
-      (and idle-limit (null? (server-clients server)) (null? (busy-sessions engine))
+      (and idle-limit (null? (server-clients server)) (null? (busy-sessions engine)) (not (calls-at-work? engine))
            (not (held-open? engine)) (not (events-left? engine))
            (> (- (monotonic-milliseconds) (server-used-at server)) idle-limit)))
     (define (accept! listener)

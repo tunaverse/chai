@@ -21,7 +21,8 @@
 
     make-call call-with-arguments call-id call-name call-arguments call-argument call-session call-folder
     call-environment call-work-folder call-trait wrapped-command in-environments make-services
-    intend! call-lock! call-progress! ask-user! question-fields call-cancelled?)
+    intend! call-lock! call-progress! ask-user! ask-parent! question-fields call-cancelled? call-background!
+    call-in-background? call-tool!)
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine apart) (chai engine settings))
 
   (define-record-type entry (nongenerative) (sealed #t) (fields kind name value))
@@ -255,7 +256,7 @@
   (define hook-points
     '(message context tools request call-arguments call answer result summary turn-end retry))
   (define events
-    '(started closing session-created session-archived session-deleted settings-changed turn-begun
+    '(started closing session-created session-opened session-archived session-deleted settings-changed turn-begun
       turn-ended call-begun call-ended work-begun work-ended subagent-begun subagent-ended moved forked))
 
   ;; limit is in milliseconds. home is the registry that it is in.
@@ -396,7 +397,7 @@
   (define-record-type session (nongenerative) (sealed #t) (fields engine id folder))
 
   (define-record-type services (nongenerative) (sealed #t)
-    (fields intend lock progress ask cancelled? work-folder wrap))
+    (fields intend lock progress ask cancelled? work-folder wrap background in-background? run))
 
   (define-record-type call (nongenerative) (sealed #t)
     (fields id name arguments session environment traits services))
@@ -421,7 +422,14 @@
   ;; What a tool is to run where it would run WORDS, a program and its
   ;; arguments, once each registered environment has had its say.
   (define (wrapped-command call words) (service call services-wrap call words))
-  (define (intend! call data) (service call services-intend data))
+  ;; CHILD is the session that does the call's work, when it is not that of
+  ;; create-child-session!.
+  (define intend!
+    (case-lambda
+      [(call data) (service call services-intend data #f)]
+      [(call data child)
+       (check 'intend! "a session" (session? child) child)
+       (service call services-intend data (session-id child))]))
   (define (call-lock! call key)
     (check 'call-lock! "a string" (string? key) key)
     (service call services-lock key))
@@ -432,8 +440,26 @@
   ;; an alist of name, text, kind (text, choice or choices) and choices, and
   ;; the answers are an alist by name.
   (define (ask-user! call questions)
-    (let ([answers (service call services-ask (question-fields 'ask-user! questions))])
+    (let ([answers (service call services-ask (question-fields 'ask-user! questions) #f)])
       (if (string? questions) (json-ref answers "answer") answers)))
+  ;; Asks the agent whose call began this session, and gives what it says.
+  ;; That call goes to the background first, or nobody could answer.
+  (define (ask-parent! call question)
+    (check 'ask-parent! "a string" (string? question) question)
+    (json-ref (service call services-ask (question-fields 'ask-parent! question) #t) "answer"))
+  ;; Gives the call its result, which says that its work goes on, and gives
+  ;; the name of that; or #f when it cannot: before intend!, once the turn is
+  ;; cancelled, and for a call that another call made. What the tool gives in
+  ;; the end is told to the model then.
+  (define (call-background! call) (service call services-background))
+  (define (call-in-background? call) (service call services-in-background?))
+  ;; Has another tool of the session run, as if the model had called it, and
+  ;; gives its outcome. ARGUMENTS is an alist.
+  (define (call-tool! call name arguments)
+    (check-name 'call-tool! name)
+    (let ([arguments (json-value arguments)])
+      (check 'call-tool! "a list of arguments with their values" (or (null? arguments) (pair? arguments)) arguments)
+      (service call services-run name arguments)))
   (define (question-fields who questions)
     (let ([fields
            (if (string? questions)

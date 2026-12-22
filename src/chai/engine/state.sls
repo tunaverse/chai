@@ -9,7 +9,7 @@
     make-entry entry-n
     empty-state advance state-from-records branch-state
 
-    state-n state-end state-created state-configured state-folder state-forked-from state-parent state-offered state-labels state-spent
+    state-n state-end state-created state-configured state-chosen state-folder state-forked-from state-parent state-offered state-labels state-spent
     state-first state-pending state-turn state-ended state-works state-work-count state-questions
     state-answers state-allowed state-holding?
 
@@ -21,18 +21,19 @@
     state-open? state-cancelled? state-calls state-asking state-asked state-asked-at state-owed?
     state-stop state-steps state-cost state-finished? state-tries state-failure state-retry-at
     state-crowded? state-wanted state-words state-moving state-requests state-held state-halted
-    state-stopped? state-owed-here? state-unknown? current-tools find-call open-calls
+    state-stopped? state-owed-here? state-unknown? state-cut-off state-deadline state-borrowed?
+    current-tools find-call open-calls nested-calls new-nested-call find-work work-of-call
     same-conversation?
 
     item-kind item-n item-id item-source item-value
     context-n context-id context-system context-tools context-effort context-summary
     pending-id pending-body steer? starts?
     call-state-id call-state-name call-state-arguments
-    call-state-by call-state-status call-state-done? call-state-data call-state-locks
+    call-state-by call-state-child call-state-child-spent call-state-status call-state-done? call-state-data call-state-locks
     call-state-words call-state-answers
     asked-id asked-call asked-kind asked-body
-    work-name work-call work-tool
-    news-work news-about news-id untold waking-news?
+    work-name work-call work-tool work-child
+    news-work news-about news-id state-news untold waking-news? work->json
     tool-named)
   (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine records))
 
@@ -75,8 +76,8 @@
 
   ;; parent is an id, or #f for a record that is not in the tree, and for its
   ;; root. type is #f for a record of a type that is not known here and that
-  ;; may be ignored.
-  (define-record-type entry (nongenerative) (sealed #t) (fields n id parent type body))
+  ;; may be ignored. time is in seconds.
+  (define-record-type entry (nongenerative) (sealed #t) (fields n id parent type body time))
 
   (define-value-type state
     ;; Of the session, from every record.
@@ -121,8 +122,13 @@
     shown           ; the names of works that the model was told are going on
     told            ; ids of the news that the model was told
     own             ; the settings of the message that began the turn
+    borrowed?       ; whether the context is that of the session which this one's was copied
+                    ; from for a call, so that it is sent as it was there
     ;; Of the turn, from the records since the last move.
     open? cancelled? calls
+    began           ; when it began, later by as long as it waited for its user since
+    waiting-since   ; #f, or since when it does
+    cut-off         ; #f, or which limit it was cancelled for
     asking          ; what a request without its outcome is for: "reply", "summary",
                     ; "branch-summary", or #f
     asked asked-at  ; the id and number of the last model-started
@@ -137,14 +143,16 @@
     words           ; what the user said of the summary he asked for
     moving          ; the summary-asked that a move waits for, or #f
     requests resumes
-    halted)         ; #f, or why nothing goes on until the user says so: reboot or crashes
+    halted)         ; #f, or why nothing goes on until the user says so: reboot, import or crashes
 
   (define-record-type context (nongenerative) (sealed #t) (fields n id system tools effort summary))
   (define-record-type pending (nongenerative) (sealed #t) (fields id body))
   (define-record-type asked (nongenerative) (sealed #t) (fields id call kind body))
-  (define-record-type work (nongenerative) (sealed #t) (fields name call tool))
-  ;; about: ended, or the id of what a child asks its parent.
-  (define-record-type news (nongenerative) (sealed #t) (fields work about n id))
+  ;; child: the session that does it, or #f.
+  (define-record-type work (nongenerative) (sealed #t) (fields name call tool child))
+  ;; about: ended, or the id of what a child asks its parent. wakes?: whether
+  ;; it starts a turn.
+  (define-record-type news (nongenerative) (sealed #t) (fields work about wakes? n id))
 
   (define (pending-parts p) (json-ref (pending-body p) "parts"))
   (define (pending-mode p) (json-ref (pending-body p) "mode"))
@@ -170,6 +178,8 @@
     part            ; the tool-call in the reply, or #f when another call made this one
     by              ; the id of that one, or #f
     changed-arguments
+    child           ; the session that does its work, or #f
+    child-spent     ; what that had spent before
     status          ; new, cut, asked, allowed, denied, started or done
     data locks outcome
     words           ; what the user said with a refusal
@@ -239,6 +249,12 @@
 
   (define (open-calls s) (remp call-state-done? (state-calls s)))
   (define (settled? s) (for-all call-state-done? (state-calls s)))
+  ;; Those that the call with this id made and that have not ended.
+  (define (nested-calls s id) (filter (lambda (c) (equal? (call-state-by c) id)) (open-calls s)))
+  ;; One that the call BY makes, as it is before it has a record.
+  (define (new-nested-call id by name arguments)
+    (call-state-with blank-call-state [id id] [name name] [by by] [changed-arguments arguments] [status 'new]
+      [locks '()] [answers '()]))
   (define (state-unknown? s)
     (and (state-open? s) (settled? s)
          (exists (lambda (c) (equal? (call-state-outcome c) "unknown")) (state-calls s))))
@@ -261,6 +277,12 @@
   ;; What the model will have been told once the changes that wait are sent.
   (define (current-tools s) (changed-tools (state-tools s) (state-changes s)))
 
+  (define (work->json w)
+    (object (field "work" (work-name w)) (field "tool" (work-tool w)) (field "call" (work-call w))
+      (optional "session" (work-child w))))
+  (define (find-work s name) (find (lambda (w) (equal? (work-name w) name)) (state-works s)))
+  (define (work-of-call s call) (find (lambda (w) (equal? (work-call w) call)) (state-works s)))
+
   ;; What the model has not been told of the work whose start it was shown.
   (define (untold s)
     (filter
@@ -269,7 +291,7 @@
   (define (waking-news? s)
     (define quiet (state-quiet s))
     (and (not (eq? quiet #t))
-         (exists (lambda (n) (or (not quiet) (> (news-n n) quiet))) (untold s))))
+         (exists (lambda (n) (and (news-wakes? n) (or (not quiet) (> (news-n n) quiet)))) (untold s))))
 
   (define (state-holding? s) (exists (lambda (r) (json-ref (asked-body r) "holds")) (state-questions s)))
 
@@ -333,12 +355,10 @@
     (define (get . path) (apply json-ref body path))
     (define (next-turn s) (state-with s [turn (+ (state-turn s) 1)]))
     (define (starter-waits? s) (exists starts? (state-pending s)))
-    (define (find-work name)
-      (or (find (lambda (w) (equal? (work-name w) name)) (state-works s))
-          (misfit "no such work goes on" name)))
-    (define (add-news s about)
+    (define (the-work name) (or (find-work s name) (misfit "no such work goes on" name)))
+    (define (add-news s about wakes?)
       (state-with s
-        [news (append (state-news s) (list (make-news (get "work") about (entry-n e) (entry-id e))))]))
+        [news (append (state-news s) (list (make-news (get "work") about wakes? (entry-n e) (entry-id e))))]))
     (unless (= (entry-n e) (+ (state-n s) 1)) (misfit "a record is missing before" (entry-n e)))
     (unless (eq? (= (entry-n e) 1) (equal? type "created"))
       (misfit "a session begins with created, and has no other"))
@@ -391,19 +411,22 @@
            (if (equal? (get "outcome") "running")
                (state-with s [work-count (+ (state-work-count s) 1)]
                  [works
-                  (append (state-works s) (list (make-work (get "work") (get "call") (get "name"))))])
+                  (append (state-works s)
+                    (list (make-work (get "work") (get "call") (get "name") (get "child"))))])
                s))]
         [("work-ended")
-         (let ([w (find-work (get "work"))])
+         (let ([w (the-work (get "work"))])
            (add-news
              (state-with (add-spent-elsewhere s (items (get "spent")))
                [works (remq w (state-works s))]
                ;; Nobody waits for the answer to what it asked.
                [news (remp (lambda (n) (equal? (news-work n) (get "work"))) (state-news s))])
-             'ended))]
+             'ended
+             ;; As after calls like these, the user is to say how it goes on.
+             (not (member (get "outcome") '("unknown" "cancelled")))))]
         [("work-asked")
-         (find-work (get "work"))
-         (add-news s (get "request"))]
+         (the-work (get "work"))
+         (add-news s (get "request") #t)]
         [("request")
          (if (get "call")
              s
@@ -460,7 +483,22 @@
     (state-with s
       [left? (state-owed-here? s)] [open? #f] [owed? #f] [cancelled? #f] [calls '()] [asking #f]
       [stop #f] [steps 0] [cost 0] [finished? #f] [tries 0] [failure #f] [retry-at #f] [wanted #f]
-      [words #f] [moving #f] [compacted? #f] [crowded? #f] [requests '()] [resumes 0] [halted #f]))
+      [words #f] [moving #f] [compacted? #f] [crowded? #f] [requests '()] [resumes 0] [halted #f]
+      [began #f] [waiting-since #f] [cut-off #f]))
+
+  (define (with-requests s requests time)
+    (define since (state-waiting-since s))
+    (state-with s [requests requests] [waiting-since (and (pair? requests) (or since time))]
+      [began
+       (let ([began (state-began s)])
+         (if (and began since (null? requests)) (+ began (max 0 (- time since))) began))]))
+
+  ;; When the turn has used up its time, in seconds; #f while it waits for
+  ;; its user, or when it has no limit.
+  (define (state-deadline s)
+    (let ([minutes (state-setting s "minutes")])
+      (and minutes (state-open? s) (not (state-cancelled? s)) (state-began s) (not (state-waiting-since s))
+           (+ (state-began s) (* 60 minutes)))))
 
   (define (reply-calls e reply)
     (define status
@@ -519,11 +557,7 @@
                 (when (call-state-done? by) (misfit "the call that made it has its result" id))
                 (state-with s
                   [calls
-                   (append (state-calls s)
-                     (list
-                       (call-state-with blank-call-state [id id] [name (get "name")]
-                         [by (get "by")] [changed-arguments (get "arguments")]
-                         [status 'new] [locks '()] [answers '()])))]))]
+                   (append (state-calls s) (list (new-nested-call id (get "by") (get "name") (get "arguments"))))]))]
           [else (misfit "no such call" id)])))
     (define (check-settled) (unless (settled? s) (misfit "a call has no result")))
     (define (check-asked)
@@ -546,7 +580,7 @@
                    [context
                     (make-context n (entry-id e) (map cdr sections) tools (get "effort") (get "summary"))]
                    [sections sections]
-                   [agent-told (get "agent")] [stale #f] [usage #f]
+                   [agent-told (get "agent")] [stale #f] [usage #f] [borrowed? #f]
                    [tools tools] [effort (get "effort")] [changes '()] [cut n] [wanted #f]
                    [words #f] [asking #f] [tries 0] [failure #f] [retry-at #f]
                    [compacted? (or (state-compacted? s) (equal? (get "why") "compaction"))]
@@ -582,6 +616,7 @@
               [reply? (equal? (get "purpose") "reply")]
               [s (state-with s
                    [asking (get "purpose")] [asked (entry-id e)] [asked-at n] [open? #t]
+                   [began (or (state-began s) (entry-time e))]
                    [retry-at #f] [owed? (or (state-owed? s) reply?)]
                    [left? (and (state-left? s) (not reply?))])])
          (if reply?
@@ -633,15 +668,17 @@
        (when (state-cancelled? s) (misfit "the turn was cancelled"))
        (change-call (with-call s) (get "call")
          (lambda (c)
-           (call-state-with c [status 'started] [data (get "data")] [locks (items (get "locks"))])))]
+           (call-state-with c [status 'started] [data (get "data")] [locks (items (get "locks"))]
+             [child (get "child")] [child-spent (get "child-spent")])))]
       [("tool-result")
        (let* ([s (with-call s)] [id (get "call")] [c (find-call s id)] [running? (equal? (get "outcome") "running")]
               [s (state-with
-                   (change-call s id (lambda (c) (call-state-with c [status 'done] [outcome (get "outcome")])))
+                   (with-requests
+                     (change-call s id (lambda (c) (call-state-with c [status 'done] [outcome (get "outcome")])))
+                     (remp (lambda (r) (equal? (asked-call r) id)) (state-requests s)) (entry-time e))
                    [resumes 0] [finished? (or (state-finished? s) (get "ends-turn"))]
-                   [shown (if running? (cons (get "work") (state-shown s)) (state-shown s))]
-                   [requests (remp (lambda (r) (equal? (asked-call r) id)) (state-requests s))])])
-         (when (exists (lambda (c) (and (equal? (call-state-by c) id) (not (call-state-done? c)))) (state-calls s))
+                   [shown (if running? (cons (get "work") (state-shown s)) (state-shown s))])])
+         (when (pair? (nested-calls s id))
            (misfit "a call that it made has no result" id))
          (if (call-state-by c)
              s
@@ -653,28 +690,28 @@
            (let* ([s (with-call s)] [approval? (equal? (get "kind") "approval")])
              (when (and approval? (not (eq? (call-state-status (find-call s (get "call"))) 'new)))
                (misfit "asked already" (get "call")))
-             (state-with
+             (with-requests
                (if approval?
                    (change-call s (get "call") (lambda (c) (call-state-with c [status 'asked])))
                    s)
-               [requests
-                (append (state-requests s)
-                  (list (make-asked (entry-id e) (get "call") (get "kind") body)))]))
+               (append (state-requests s) (list (make-asked (entry-id e) (get "call") (get "kind") body)))
+               (entry-time e)))
            s)]
       [("answer")
        (cond
          [(find (lambda (r) (equal? (asked-id r) (get "request"))) (state-requests s))
           => (lambda (r)
                (state-with
-                 (change-call s (asked-call r)
-                   (lambda (c)
-                     (cond
-                       [(not (equal? (asked-kind r) "approval"))
-                        (call-state-with c [answers (append (call-state-answers c) (list (get "answers")))])]
-                       [(equal? (get "value") "allow") (call-state-with c [status 'allowed])]
-                       [else (call-state-with c [status 'denied] [words (get "words")])])))
-                 [cancelled? (or (state-cancelled? s) (equal? (get "value") "stop"))]
-                 [requests (remq r (state-requests s))]))]
+                 (with-requests
+                   (change-call s (asked-call r)
+                     (lambda (c)
+                       (cond
+                         [(not (equal? (asked-kind r) "approval"))
+                          (call-state-with c [answers (append (call-state-answers c) (list (get "answers")))])]
+                         [(equal? (get "value") "allow") (call-state-with c [status 'allowed])]
+                         [else (call-state-with c [status 'denied] [words (get "words")])])))
+                   (remq r (state-requests s)) (entry-time e))
+                 [cancelled? (or (state-cancelled? s) (equal? (get "value") "stop"))]))]
          [else s])]
       [("hidden")
        (let* ([ids (items (get "records"))] [shown (without-hidden (state-items s) ids)])
@@ -696,13 +733,13 @@
          [data
           (cons (cons (get "name") (get "value"))
             (remp (lambda (d) (equal? (car d) (get "name"))) (state-data s)))])]
-      [("cancel") (state-with s [cancelled? #t])]
+      [("cancel") (state-with s [cancelled? #t] [cut-off (get "limit")])]
       [("continue")
        (cond
          [(and (not (state-open? s)) (state-left? s) (not (state-halted s))
                (not (eq? (state-held was) 'move)))
           (state-with s [open? #t] [owed? #t] [left? #f] [failure #f] [tries 0] [steps 0] [cost 0]
-            [resumes 0])]
+            [resumes 0] [began (entry-time e)])]
          [(or (state-halted s) (state-held was)) (state-with s [halted #f] [resumes 0])]
          [(state-unknown? s)
           (state-with s
@@ -715,20 +752,23 @@
                   (state-calls s))])]
          [else (misfit "nothing waits to be continued")])]
       [("context-asked") (state-with s [wanted (get "how")] [words (get "instructions")])]
-      [("summary-asked") (state-with s [moving body] [open? #t])]
+      [("summary-asked") (state-with s [moving body] [open? #t] [began (entry-time e)])]
       [("resumed")
        (let ([resumes (+ (state-resumes s) (if (equal? (get "after") "crash") 1 0))])
          (state-with s [resumes resumes]
            [halted
             (cond
               [(equal? (get "after") "reboot") 'reboot]
+              [(equal? (get "after") "import") 'import]
               [(>= resumes 2) 'crashes]
               [else (state-halted s)])]))]
       [("turn-ended")
        (check-settled)
        (close-turn s)]
       [("moved" "forked")
-       (let ([s (close-turn s)] [told (get "told")])
+       (let ([s (state-with (close-turn s)
+                  [borrowed? (or (state-borrowed? s) (and (get "parent") #t))])]
+             [told (get "told")])
          (if told (add-items s (item-at (if (get "summary") 'left 'told) e told)) s))]
       [else s]))
 
@@ -795,7 +835,7 @@
       [changes (state-changes there)] [commands (state-commands there)] [items (state-items there)]
       [cut (state-cut there)] [stale (state-stale there)] [usage (state-usage there)]
       [window (state-window there)] [data (state-data there)] [shown (state-shown there)]
-      [told (state-told there)] [own (state-own there)]
+      [told (state-told there)] [own (state-own there)] [borrowed? (state-borrowed? there)]
       [owed? (state-owed? there)] [left? (state-left? there)] [calls (state-calls there)]
       [asked (state-asked there)] [asked-at (state-asked-at there)]))
 

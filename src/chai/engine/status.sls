@@ -7,6 +7,7 @@
   (define (stopped-text state)
     (case (or (state-halted state) (state-held state))
       [(reboot) "the machine restarted"]
+      [(import) "it was imported in the middle of a turn"]
       [(crashes) "Chai crashed twice on this session"]
       [(move) "the move failed, and what was sent meanwhile waits"]
       [else "the turn did not end well, and what was sent meanwhile waits"]))
@@ -50,8 +51,6 @@
     (define store (engine-store engine))
     (define (request->json r)
       (object (field "id" (asked-id r)) (asked-body r)))
-    (define (work->json w)
-      (object (field "work" (work-name w)) (field "tool" (work-tool w)) (field "call" (work-call w))))
     (define (call->json c)
       (object (field "id" (call-state-id c)) (field "name" (call-state-name c))
         (field "status" (symbol->string (call-state-status c)))))
@@ -82,19 +81,22 @@
       (status (state-of engine session))))
 
   (define (children engine session state)
-    (define (child c)
-      (let ([id (child-id session (call-state-id c))])
-        (if (and (eq? (call-state-status c) 'started)
-                 (stored-session-exists? (storage (engine-store engine)) id))
-            (let ([status (session-status engine id)])
-              (list
-                (object (field "session" id) (field "call" (call-state-id c))
-                  (filter
-                    (lambda (entry)
-                      (member (car entry) '("activity" "reason" "turn" "requests" "children")))
-                    status))))
-            '())))
-    (apply append (map child (state-calls state))))
+    (define (child id call work)
+      (if (and id (stored-session-exists? (storage (engine-store engine)) id))
+          (list
+            (object (field "session" id) (field "call" call) (optional "work" work)
+              (filter
+                (lambda (entry) (member (car entry) '("activity" "reason" "turn" "requests" "children")))
+                (session-status engine id))))
+          '()))
+    (append
+      (apply append
+        (map (lambda (c)
+               (if (eq? (call-state-status c) 'started)
+                   (child (or (call-state-child c) (child-id session (call-state-id c))) (call-state-id c) #f)
+                   '()))
+             (state-calls state)))
+      (apply append (map (lambda (w) (child (work-child w) (work-call w) (work-name w))) (state-works state)))))
 
   ;; What a client has not been told yet is only a place in the records and
   ;; in the live text, so a slow one costs nothing.

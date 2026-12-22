@@ -148,7 +148,7 @@ FAULTS = [
     ("the agent's settings come before the user's", "state.sls",
      "(only (state-by-hand s) chosen)", "'()", ["next-step", "settings"]),
     ("a record of a later program that may be ignored loses its place", "store.sls",
-     "(make-entry (stored-n row) (stored-id row) (stored-parent row) #f '())", "(make-entry (stored-n row) (stored-id row) #f #f '())",
+     "(make-entry (stored-n row) (stored-id row) (stored-parent row) #f '() (stored-time row))", "(make-entry (stored-n row) (stored-id row) #f #f '() (stored-time row))",
      ["storage"]),
     ("a hidden reply leaves its results", "state.sls",
      "(or (and (item-asked i) (member (item-asked i) replies))", "(or #f", ["next-step", "work"]),

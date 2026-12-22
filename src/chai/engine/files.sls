@@ -1,7 +1,7 @@
 ;;; What is too large for a record is a file beside the database, named by its
 ;;; contents, so that a fork can share it and one sent twice is kept once.
 (library (chai engine files)
-  (export content->parts parts->content given->content bounded-parts files-named
+  (export content->parts parts->content given->content bounded-parts files-named content-name?
     files-folder make-files-folder! write-files! delete-files! kept-files older-file? work-folder remove-work-folder!)
   (import (chezscheme) (digest) (host) (ai) (chai engine json) (chai engine system))
 

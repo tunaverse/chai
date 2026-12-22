@@ -84,6 +84,7 @@
     (remp
       (lambda (name)
         (or (and (string=? name "subagent") starts-none?)
+            (and (string=? name "work") (not (member "bash" offered)) (or starts-none? (not (member "subagent" offered))))
             (and (member name for-want-of-a-shell) (member "bash" offered) (not (asked-for? name)))))
       offered))
 

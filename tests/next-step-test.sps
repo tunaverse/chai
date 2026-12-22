@@ -17,11 +17,12 @@
 
 ;;; ---------------------------------------------------------------- the list
 
-(define-record-type saved (fields n type body id parent))
+(define-record-type saved (fields n type body id parent time))
 
 (define records '())   ; latest first
 (define state empty-state)
 (define serial 0)
+(define clock 0)   ; what each record says of the time, in seconds
 (define by-id (make-hashtable string-hash string=?))
 
 (define (forget!)
@@ -51,13 +52,14 @@
 ;; Of a type that only a later program knows.
 (define (later? r) (string=? (type r) "from-later"))
 (define (entry r)
-  (make-entry (saved-n r) (saved-id r) (saved-parent r) (and (not (later? r)) (saved-type r)) (saved-body r)))
+  (make-entry (saved-n r) (saved-id r) (saved-parent r) (and (not (later? r)) (saved-type r)) (saved-body r) (saved-time r)))
 (define (branch-at id)
   (branch-state (map entry (reverse (path-from id))) (lambda (id) (get (the id) "parts"))))
 
 (define (add-at! type body parent)
+  (set! clock (+ clock (random 100)))
   (let* ([body (string->json (json->string body))]
-         [r (make-saved (+ 1 (length records)) type body (format "r~a" (+ serial 1)) parent)])
+         [r (make-saved (+ 1 (length records)) type body (format "r~a" (+ serial 1)) parent clock)])
     (set! state (advance state (entry r) branch-at))
     (set! serial (+ serial 1))
     (set! records (cons r records))
@@ -109,6 +111,28 @@
       '()))
 (define (result-of id) (find (lambda (r) (equal? (get r "call") id)) (all "tool-result")))
 (define (started? id) (exists (lambda (r) (equal? (get r "call") id)) (all "tool-started")))
+;; Until when this turn may go on, without the time that it waited for its
+;; user; #f while it waits, or has no limit.
+(define (deadline)
+  (define turn (reverse (this-turn)))
+  (define (waits? so-far)
+    (let ([records so-far])
+      (exists
+        (lambda (r)
+          (and (string=? (type r) "request") (get r "call")
+               (not (exists (lambda (x) (or (and (string=? (type x) "answer") (equal? (get x "request") (saved-id r)))
+                                            (and (string=? (type x) "tool-result") (equal? (get x "call") (get r "call")))))
+                      records))))
+        records)))
+  (let loop ([rest turn] [so-far '()] [began #f] [since #f])
+    (if (null? rest)
+        (and began (not since) (open?) (not (cancelled?)) (setting-now "minutes") (+ began (* 60 (setting-now "minutes"))))
+        (let* ([r (car rest)] [so-far (cons r so-far)] [now? (waits? so-far)]
+               [began
+                (if (or (reopens? r) (and (not began) (member (type r) '("model-started" "summary-asked")))) (saved-time r) began)])
+          (loop (cdr rest) so-far (if (and since began (not now?)) (+ began (- (saved-time r) since)) began)
+            (and now? (or since (saved-time r))))))))
+
 (define (unanswered) (remp result-of (calls-of (latest "message"))))
 ;; Those that a call of the last reply made.
 (define (made-by-another? id) (exists (lambda (r) (and (get r "by") (equal? (get r "call") id))) (all "tool-started")))
@@ -175,7 +199,7 @@
           [("resumed")
            (let ([crashes (if (equal? (get (car rest) "after") "crash") (+ crashes 1) crashes)])
              (loop (cdr rest) crashes
-               (or held? (equal? (get (car rest) "after") "reboot") (>= crashes 2))))]
+               (or held? (member (get (car rest) "after") '("reboot" "import")) (>= crashes 2))))]
           [("message" "tool-result") (loop (cdr rest) 0 held?)]
           [("turn-ended" "moved" "forked") (loop (cdr rest) 0 #f)]
           [("continue") (loop (cdr rest) 0 #f)]
@@ -285,6 +309,8 @@
       [(reopens? (car rest)) n]
       [else (loop (cdr rest) n)])))
 
+(define (result-with-work w) (find (lambda (r) (equal? (get r "work") w)) (all "tool-result")))
+
 ;; Work: what goes on, what has become of it that this branch was not told,
 ;; and whether that starts a turn.
 (define (since-the-fork) (let loop ([rest records]) (if (or (null? rest) (string=? (type (car rest)) "forked")) '() (cons (car rest) (loop (cdr rest))))))
@@ -305,7 +331,9 @@
     (reverse (as-of (since-the-fork) (all "work-ended" "work-asked")))))
 (define (news-wakes?)
   (let loop ([rest records] [moved 0])
-    (define (after n) (exists (lambda (r) (> (saved-n r) n)) (untold-news)))
+    ;; What the user stopped, or has to look into, waits for him.
+    (define (after n)
+      (exists (lambda (r) (and (> (saved-n r) n) (not (member (get r "outcome") '("cancelled" "unknown"))))) (untold-news)))
     (if (null? rest)
         (after moved)
         (case (type (car rest))
@@ -366,6 +394,9 @@
   (must 'works (equal? (running) (map work-name (state-works state))))
   (must 'news (equal? (map saved-id (untold-news)) (map news-id (untold state))))
   (must 'wakes (eq? (news-wakes?) (and (waking-news? state) #t)))
+  (must 'deadline (equal? (deadline) (state-deadline state)))
+  (must 'children
+    (equal? (map (lambda (w) (get (result-with-work w) "child")) (running)) (map work-child (state-works state))))
   (must 'questions
     (equal? (map asked-id (state-questions state))
       (map saved-id (unanswered-questions))))
@@ -451,12 +482,14 @@
     [(summarize-branch) (must 'moves-only-when-asked (and (moving?) (not (cancelled?))))]
     [(idle) (must 'idle-with-nothing-left (and (null? (starters)) (not (news-wakes?)) (not (open?))))]
     [(end-turn)
-     (must 'cancelled-when-cancelled (eq? (equal? (cadr s) "cancelled") (cancelled?)))
+     (let ([cancel (find (lambda (r) #t) (in-turn "cancel"))])
+       (must 'cancelled-when-cancelled (eq? (and (or (equal? (cadr s) "cancelled") (equal? (caddr s) "too late")) #t) (cancelled?)))
+       (when (and cancel (get cancel "limit")) (must 'its-time-was-up (equal? (cdr s) '("limit" "too late")))))
      (when (member (cadr s) '("done" "cut"))
        (must 'done-means-answered (or (tool-ended-it?) (not (and (reply-turn?) (owed?)))))
        (must 'no-news-is-left (not (news-wakes?)))
        (must 'no-steer-is-left (null? (filter steer? (waiting)))))
-     (when (equal? (cadr s) "limit") (must 'the-limit (>= (steps-taken) limit)))]
+     (when (and (equal? (cadr s) "limit") (not (cancelled?))) (must 'the-limit (>= (steps-taken) limit)))]
     [else (void)]))
 
 (define (tool-ended-it?)
@@ -532,7 +565,7 @@
     [(3)
      (when (chance 2)
        (try! "cancel"
-         `(("turn" . ,(+ (state-turn state) (pick '(0 0 -1 1))))
+         `(("turn" . ,(+ (state-turn state) (pick '(0 0 -1 1)))) ,@(if (chance 4) '(("limit" . "too late")) '())
            ("messages" . ,(list->vector (map pending-id (state-pending state)))))))]
     [(4)
      (let ([requests (append (state-requests state) (state-questions state))])
@@ -555,7 +588,7 @@
               ,(pick
                  `((("name" . ,(format "n~a" serial))) (("steps" . ,(+ 1 (random 3)))) (("steps" . null)) (("cost" . ,(pick '(2 null))))
                    (("steering" . ,(pick '("all" "one-at-a-time")))) (("follow-ups" . ,(pick '("all" "one-at-a-time"))))
-                   (("model" . ,(format "m~a" serial))))))))
+                   (("model" . ,(format "m~a" serial))) (("minutes" . ,(pick '(1 5 null)))))))))
         (when (chance 3)
           (add! "settings"
             `(("layer" . "chosen")
@@ -572,7 +605,7 @@
     [(7) (when (chance 3) (try! "context-asked" `(("how" . ,(pick '("summary" "reload"))))))]
     [(8)
      (case (random 5)
-       [(0) (add! "resumed" `(("after" . ,(pick '("crash" "crash" "stop" "reboot")))))]
+       [(0) (add! "resumed" `(("after" . ,(pick '("crash" "crash" "stop" "reboot" "import")))))]
        [(1) (ask-parent!)]
        [else (end-work!)])]
     [(9)
@@ -589,7 +622,8 @@
     (add! "work-asked" `(("work" . ,(pick (running))) ("request" . "q") ("questions" . #())))))
 (define (end-work!)
   (when (pair? (running))
-    (add! "work-ended" `(("work" . ,(pick (running))) ("outcome" . "done") ("parts" . ,parts)))))
+    (add! "work-ended"
+      `(("work" . ,(pick (running))) ("outcome" . ,(pick '("done" "failed" "cancelled" "unknown"))) ("parts" . ,parts)))))
 
 (define (moved-body summary)
   `(("from" . ,(end))
@@ -633,14 +667,14 @@
                 (reverse records))]
              [numbered
               (map (lambda (r n)
-                     (make-saved n (type r) (without-fields (saved-body r) '("replaces" "messages")) (saved-id r) (saved-parent r)))
+                     (make-saved n (type r) (without-fields (saved-body r) '("replaces" "messages")) (saved-id r) (saved-parent r) (saved-time r)))
                 copied
                 (map add1 (iota (length copied))))])
         (set! forks (+ forks 1))
         (set! serial (+ serial 1))
         (set! records
           (cons
-            (make-saved (+ 1 (length numbered)) "forked" '(("from" . "s")) (format "r~a" serial) at)
+            (make-saved (+ 1 (length numbered)) "forked" '(("from" . "s")) (format "r~a" serial) at clock)
             (reverse numbered)))
         (hashtable-clear! by-id)
         (for-each (lambda (r) (hashtable-set! by-id (saved-id r) r)) records)
@@ -660,7 +694,9 @@
 (define (result! id kind)
   (try! "tool-result"
     `(("call" . ,id) ("name" . "bash") ("outcome" . ,kind) ("parts" . ,parts)
-      ,@(if (string=? kind "running") `(("work" . ,(format "bash-~a" serial))) '())
+      ,@(if (string=? kind "running")
+            `(("work" . ,(format "bash-~a" serial)) ,@(if (chance 2) `(("child" . ,(format "s~a" serial))) '()))
+            '())
       ,@(if (and (string=? kind "done") (chance 8)) '(("ends-turn" . #t)) '())
       ,@(if (chance 6)
             '(("spent" . #((("provider" . "p") ("model" . "m") ("uncached" . 1) ("output" . 3)))))
@@ -766,7 +802,7 @@
         [else (add! "continue" `(("turn" . ,(state-turn state)))) (loop (+ k 1))]))))
 
 (define (facts s)
-  (list (map work-name (state-works s)) (map news-id (untold s)) (waking-news? s) (state-chosen-facts s) (map entry-of-command (state-commands s))
+  (list (state-deadline s) (map work-child (state-works s)) (state-borrowed? s) (map work-name (state-works s)) (map news-id (untold s)) (waking-news? s) (state-chosen-facts s) (map entry-of-command (state-commands s))
     (map asked-id (state-questions s))
     (map car (next-step s)) (state-n s) (state-end s) (state-turn s) (state-settings s) (state-labels s)
     (state-offered s) (state-spent s) (state-data s) (state-tools s) (state-changes s) (state-cut s)

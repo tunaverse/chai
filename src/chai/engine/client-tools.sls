@@ -41,7 +41,7 @@
             [(returned presence session id) => values]
             [(call-cancelled? call)
              (when now (tell! now "tool-cancel"))
-             (unknown "The user stopped this while a client ran it. It may have done part of its work.")]
+             (unknown "This was stopped while a client ran it. It may have done part of its work.")]
             [(and now run (not (string=? (car now) run)))
              (unknown "The client that ran this was started anew meanwhile. Whether it finished is not known.")]
             [(and now (not (eq? now asked))) (ask! now) (loop now #f)]

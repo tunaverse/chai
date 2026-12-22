@@ -54,7 +54,8 @@
          (make-subject action text #f #f (lambda (pattern folder) (command-matches? pattern text))
            (lambda (pattern folder) (or (string=? pattern "*") (string=? pattern text)))))]))
 
-  (define (path-subject action given session-folder home)
+  ;; OTHERS are the folders that belong to the session's work besides its own.
+  (define (path-subject action given session-folder others home)
     (define path (plain-path (expanded-path given session-folder home)))
     (define real (real-path path))
     (define readings (if (string=? path real) (list path) (list path real)))
@@ -75,7 +76,7 @@
       (lambda (path)
         (exists (lambda (pattern) (or (matches? pattern path) (matches? pattern (string-append path "/")))) patterns)))
     (make-subject action path
-      (in-folder (if (within? path session-folder) session-folder (path-parent path)) "*") #t
+      (in-folder (or (find (lambda (folder) (within? path folder)) (cons session-folder others)) (path-parent path)) "*") #t
       (lambda (pattern folder) (exists (one-of? (forms pattern folder)) readings))
       (lambda (pattern folder) (for-all (one-of? (forms pattern folder)) readings))))
 
@@ -89,6 +90,7 @@
   (define (subjects-of call)
     (define touches (call-trait call 'touches))
     (define home (home-of (call-environment call)))
+    (define others (map plain-path (texts (session-setting (call-session call) 'folders))))
     (define (each kind make)
       (apply append
         (map (lambda (argument) (make (texts (call-argument call argument))))
@@ -100,7 +102,7 @@
         ;; Without a path a tool is about the session's folder.
         (each "paths"
           (lambda (paths)
-            (map (lambda (path) (path-subject action path (call-folder call) home)) (if (null? paths) '("") paths))))
+            (map (lambda (path) (path-subject action path (call-folder call) others home)) (if (null? paths) '("") paths))))
         (each "names" (lambda (names) (map (lambda (name) (name-subject action name)) names)))))
     (if (null? found) (list (make-subject action "" "*" #t (lambda (p f) (matches? p "")) (lambda (p f) (matches? p "")))) found))
 

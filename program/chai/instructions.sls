@@ -1,5 +1,5 @@
 (library (chai instructions)
-  (export identity surroundings context-files skills-list read-skill)
+  (export identity surroundings context-files skills-list read-skill add-skills-method!)
   (import (chezscheme) (chai plugin) (chai front-matter) (chai paths))
 
   ;; An agent's text can stand in the place of this, and of nothing else that
@@ -11,9 +11,13 @@
   (define (surroundings session)
     (let ([now (current-date)])
       (format
-        "The session's folder is ~a, and relative paths start there. When the session began it was ~4,'0d-~2,'0d-~2,'0d. The system is ~a."
+        "The session's folder is ~a, and relative paths start there. When the session began it was ~4,'0d-~2,'0d-~2,'0d. The system is ~a.~a"
         (session-folder session) (date-year now) (date-month now) (date-day now)
-        (if (memq (machine-type) '(ta6osx tarm64osx)) "macOS" "Linux"))))
+        (if (memq (machine-type) '(ta6osx tarm64osx)) "macOS" "Linux")
+        (let ([folders (session-setting session 'folders)])
+          (if (and folders (> (vector-length folders) 0))
+              (format " These folders belong to the work too: ~{~a~^, ~}." (vector->list folders))
+              "")))))
 
   (define (joined texts)
     (and (pair? texts)
@@ -49,28 +53,48 @@
           (map (lambda (name) (in-folder (in-folder folder name) "SKILL.md")) (sort string<? (directory-list folder))))
         '()))
 
-  ;; FOLDERS are the user's own, and PROJECTS gives, for a session's folder,
-  ;; those of projects there, the nearest first. Of two skills with one name,
-  ;; the first counts.
+  ;; Each (NAME DESCRIPTION . PATH) that a session in FOLDER can have. FOLDERS
+  ;; are the user's own, and PROJECTS gives, for a session's folder, those of
+  ;; projects there, the nearest first. Of two skills with one name, the first
+  ;; counts.
+  (define (skills-for folder folders projects)
+    (let loop ([paths
+                (apply append
+                  (map skills-in
+                    (append (map (lambda (folder) (in-folder folder ".agents/skills")) (if folder (projects folder) '()))
+                      folders)))]
+               [found '()])
+      (cond
+        [(null? paths) (reverse found)]
+        [(read-skill (car paths))
+         => (lambda (skill)
+              (loop (cdr paths)
+                (if (assoc (car skill) found) found (cons (cons* (car skill) (cdr skill) (car paths)) found))))]
+        [else (loop (cdr paths) found)])))
+
+  (define (skills-of session folders projects)
+    (filter (lambda (skill) (told? session "skills" (car skill))) (skills-for (session-folder session) folders projects)))
+
   (define (skills-list folders projects)
     (lambda (session)
-      (let loop ([paths
-                  (apply append
-                    (map skills-in
-                      (append
-                        (map (lambda (folder) (in-folder folder ".agents/skills")) (projects (session-folder session)))
-                        folders)))]
-                 [names '()] [told '()])
-        (cond
-          [(null? paths)
-           (and (pair? told)
-                (string-append
-                  "Skills are instructions for particular work. When a task matches the description of one, read its file first. Paths in it start at its folder.\n\n"
-                  (joined (reverse told))))]
-          [(read-skill (car paths))
-           => (lambda (skill)
-                (if (or (member (car skill) names) (not (told? session "skills" (car skill))))
-                    (loop (cdr paths) names told)
-                    (loop (cdr paths) (cons (car skill) names)
-                      (cons (format "~a: ~a\n~a" (car skill) (cdr skill) (car paths)) told))))]
-          [else (loop (cdr paths) names told)])))))
+      (let ([skills (skills-of session folders projects)])
+        (and (pair? skills)
+             (string-append
+               "Skills are instructions for particular work. When a task matches the description of one, read its file first. Paths in it start at its folder.\n\n"
+               (joined (map (lambda (skill) (format "~a: ~a\n~a" (car skill) (cadr skill) (cddr skill))) skills)))))))
+
+  ;; For clients: those of a session, those that one in a folder would have,
+  ;; or the user's own.
+  (define (add-skills-method! folders projects)
+    (register-method! "skills"
+      (lambda (params)
+        (define session (json-ref params "session"))
+        (define skills
+          (if session
+              (skills-of (or (session-named session) (error #f "there is no such session" session)) folders projects)
+              (skills-for (json-ref params "folder") folders projects)))
+        (list
+          (cons "skills"
+            (list->vector
+              (map (lambda (skill) (list (cons "name" (car skill)) (cons "description" (cadr skill)) (cons "path" (cddr skill))))
+                   skills))))))))

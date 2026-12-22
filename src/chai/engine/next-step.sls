@@ -1,5 +1,5 @@
 (library (chai engine next-step)
-  (export next-step idle? work-left? compaction-point)
+  (export next-step idle? work-left? compaction-point refusal-text)
   (import (chezscheme) (ai) (chai engine json) (chai engine state))
 
   (define image-size 4000)
@@ -62,7 +62,10 @@
          #t))
 
   (define refused-text "The user refused to let this run.")
+  (define (refusal-text c)
+    (let ([words (call-state-words c)]) (if words (string-append refused-text " They said: " words) refused-text)))
   (define cancelled-text "The user stopped the turn. This did not run.")
+  (define cut-off-text "The turn was stopped, as its time was up. This did not run.")
   (define cut-text
     "Your reply reached the output limit before it was finished, so this did not run. Make the call again, with less in it.")
 
@@ -121,10 +124,7 @@
         [(new) `((check ,c))]
         [(allowed) `((start ,c))]
         [(cut) `((finish ,c "not-run" ,cut-text))]
-        [(denied)
-         (let ([words (call-state-words c)])
-           `((finish ,c "denied"
-               ,(if words (string-append refused-text " They said: " words) refused-text))))]
+        [(denied) `((finish ,c "denied" ,(refusal-text c)))]
         [(started) `((settle ,c))]
         [else '()]))
     (define (alone? c) (json-ref (tool-named (call-state-name c) (state-tools s)) "alone"))
@@ -140,7 +140,7 @@
     (define (cancel-step c)
       (if (eq? (call-state-status c) 'started)
           `(cancel ,c)
-          `(finish ,c "cancelled" ,cancelled-text)))
+          `(finish ,c "cancelled" ,(if (state-cut-off s) cut-off-text cancelled-text))))
     (define (ask takes when)
       (cond
         [(and (state-holding? s) (not (state-setting s "unattended"))) '()]
@@ -159,7 +159,8 @@
         [else #f]))
     (define failure (state-failure s))
     (cond
-      [(and (state-cancelled? s) (null? unfinished)) '((end-turn "cancelled" #f))]
+      [(and (state-cancelled? s) (null? unfinished))
+       (if (state-cut-off s) `((end-turn "limit" ,(state-cut-off s))) '((end-turn "cancelled" #f)))]
       [(state-cancelled? s) (map cancel-step unfinished)]
       [(state-stopped? s) '()]
       [(pair? unfinished) (call-steps)]

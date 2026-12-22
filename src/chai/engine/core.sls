@@ -3,8 +3,9 @@
     new-engine engine? engine-folder engine-registry engine-store engine-live engine-stage
     engine-stage-set! engine-presence engine-problem engine-problem-set!
 
-    run-session run-failure run-canceller-set! fail-run! begin-call! end-call! begin-cancel!
-    forget-cancel! calls-at-work? leave!
+    run-session run-failure run-timed run-timed-set! run-canceller-set! fail-run! make-under-way under-way-stop!
+    under-way-to-background! begin-call! begin-work! put-in-background! end-call! find-under-way
+    begin-cancel! forget-cancel! calls-at-work? leave!
 
     state-of version-of engine-save! wake-session! busy-sessions session-busy? session-trouble
     cancel-model-call! stop-turn!
@@ -26,8 +27,9 @@
             changed
             runs        ; session -> run, while its thread is alive
             troubles    ; session -> what its thread raised
-            calls       ; session -> (call . what tells its tool to end) ..., of
-                        ; those that threads look after
+            calls       ; session -> (call . under-way) ..., of those that threads
+                        ; look after
+            background  ; the same, of those that have their result and go on
             cancelling  ; session -> (call . #t) ..., of those that were told to end
             locks       ; key -> (session . call)
             (mutable events)         ; what listeners are to hear of, latest first
@@ -39,14 +41,19 @@
       (lambda (new)
         (lambda (folder registry store work)
           (new folder registry store (make-live) (make-presence) work (make-mutex) (make-condition)
-            (string-table) (string-table) (string-table) (string-table) (string-table) '() 0
+            (string-table) (string-table) (string-table) (string-table) (string-table) (string-table) '() 0
             void 'running #f)))))
 
   (define (string-table) (make-hashtable string-hash string=?))
 
   (define-record-type run (nongenerative) (sealed #t)
     (fields session (mutable canceller)
-            (mutable failure)))   ; what a thread of its calls raised, or #f
+            (mutable failure)     ; what a thread of its calls raised, or #f
+            (mutable timed)))     ; the last turn whose time a thread keeps, or #f
+
+  ;; stop!: has the tool end, as work that is stopped does. to-background!:
+  ;; gets why, or #f, and gives the name of the work, or #f when it cannot.
+  (define-record-type under-way (nongenerative) (sealed #t) (fields stop! to-background!))
 
   (define-syntax with-engine
     (syntax-rules () [(_ engine body ...) (undisturbed (with-mutex (engine-mutex engine) body ...))]))
@@ -111,7 +118,7 @@
         (let ([run (with-engine engine
                      (hashtable-delete! (engine-troubles engine) session)
                      (and (not (hashtable-contains? (engine-runs engine) session))
-                          (let ([run (make-run session #f #f)])
+                          (let ([run (make-run session #f #f #f)])
                             (hashtable-set! (engine-runs engine) session run)
                             run)))])
           (when run (run! run))))))
@@ -132,8 +139,26 @@
     (let ([left (remp (lambda (c) (string=? (car c) call)) (hashtable-ref table session '()))])
       (if (null? left) (hashtable-delete! table session) (hashtable-set! table session left))))
 
-  (define (begin-call! engine session call stop!)
-    (with-engine engine (add-call! (engine-calls engine) session call stop!)))
+  (define (begin-call! engine session call under-way)
+    (with-engine engine (add-call! (engine-calls engine) session call under-way)))
+  (define (begin-work! engine session call under-way)
+    (with-engine engine (add-call! (engine-background engine) session call under-way)))
+  ;; Its session need not wait for it any more.
+  (define (put-in-background! engine session call)
+    (with-engine engine
+      (let ([entry (assoc call (hashtable-ref (engine-calls engine) session '()))])
+        (when entry
+          (remove-call! (engine-calls engine) session call)
+          (add-call! (engine-background engine) session call (cdr entry)))))
+    (touch! (engine-store engine) session))
+  ;; #f when no thread looks after it.
+  (define (find-under-way engine session call)
+    (with-engine engine
+      (cond
+        [(or (assoc call (hashtable-ref (engine-calls engine) session '()))
+             (assoc call (hashtable-ref (engine-background engine) session '())))
+         => cdr]
+        [else #f])))
   (define (begin-cancel! engine session call)
     (with-engine engine (add-call! (engine-cancelling engine) session call #t)))
   (define (forget-cancel! engine session call)
@@ -141,11 +166,13 @@
   (define (end-call! engine session call)
     (with-engine engine
       (remove-call! (engine-calls engine) session call)
+      (remove-call! (engine-background engine) session call)
       (remove-call! (engine-cancelling engine) session call))
     (touch! (engine-store engine) session))
 
   (define (calls-at-work? engine)
-    (with-engine engine (> (hashtable-size (engine-calls engine)) 0)))
+    (with-engine engine
+      (or (> (hashtable-size (engine-calls engine)) 0) (> (hashtable-size (engine-background engine)) 0))))
 
   ;; Whether RUN had nothing more to do and has left: no call is under way,
   ;; and NOTHING-NEW?, asked while nobody can wake the session, says so too.
@@ -166,7 +193,9 @@
   (define (stop-turn! engine session drafts-for)
     (guard (c [(disk-trouble? c)
                (cancel-model-call! engine session)
-               (for-each (lambda (call) ((cdr call)))
+               (for-each
+                 (lambda (call)
+                   (start-thread (under-way-stop! (cdr call)) (lambda (c) (when (and c (not (session-gone? c))) (report (car call) c)))))
                  (with-engine engine (hashtable-ref (engine-calls engine) session '())))
                (raise c)])
       (save-when! (engine-store engine) session drafts-for))

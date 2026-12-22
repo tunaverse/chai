@@ -18,8 +18,8 @@
   (define (in folder name) (string-append folder "/" name))
   (define (claim folder) (in folder "claim"))
   (define (output folder) (in folder "output"))
-  ;; There once the user stopped the command, for the thread that waits for
-  ;; it: the command may not have begun yet.
+  ;; There once the command was stopped from outside, for the thread that waits
+  ;; for it: the command may not have begun yet.
   (define (cancelled folder) (in folder "cancelled"))
   ;; What else a command is stopped for, so that the next engine can say it too.
   (define (stopped folder) (in folder "stopped"))
@@ -166,7 +166,7 @@
 
   (define (why-stop folder limit deadline)
     (cond
-      [(> (monotonic-milliseconds) deadline)
+      [(and deadline (> (monotonic-milliseconds) deadline))
        (format "it ran longer than ~a seconds. Give a longer timeout if it needs one" limit)]
       [(> (size-of folder) (most-output)) (format "it wrote more than ~a bytes" (most-output))]
       [else #f]))
@@ -181,6 +181,9 @@
   ;; when the command never ran, and now cannot.
   (define (wait call folder data own)
     (define limit (cdr (assoc "timeout" data)))
+    ;; Whoever waits for this session would otherwise wait for a server too.
+    (define awaited? (or (session-parent (call-session call)) (session-setting (call-session call) 'unattended)))
+    (define (limited?) (or (cdr (assoc "asked" data)) awaited? (not (call-in-background? call))))
     ;; Chez's monotonic clock begins with its process, so only the time of day
     ;; tells how long a command had run under another.
     (define ran (if own 0 (max 0 (- (seconds-now) (cdr (assoc "began" data))))))
@@ -204,9 +207,9 @@
               [(file-exists? (stopped folder)) (stop-and-tell (read-text (stopped folder)))]
               [(file-exists? (cancelled folder))
                (stop! folder)
-               (in-doubt folder "The user stopped the command.")]
+               (in-doubt folder "The command was stopped.")]
               [gone? (in-doubt folder "The command was started and was then killed.")]
-              [(why-stop folder limit deadline)
+              [(why-stop folder limit (and (limited?) deadline))
                => (lambda (why)
                     ;; The disk may be full, of this command's output even.
                     (guard (c [(i/o-error? c) (void)]) (write-text (stopped folder) why))
@@ -217,20 +220,23 @@
 
   (define (start call)
     (define command (call-argument call "command"))
-    (define timeout (or (call-argument call "timeout") (session-setting (call-session call) 'command-time) usual-seconds))
+    (define asked (call-argument call "timeout"))
+    (define timeout (or asked (session-setting (call-session call) 'command-time) usual-seconds))
     (cond
       [(not (string? command)) (failed "command must be a string")]
       [(not (and (real? timeout) (> timeout 0))) (failed "timeout must be a number of seconds")]
       [else
        (let* ([try (new-try call)] [folder (in (call-work-folder call) try)]
               [words (wrapped-command call (list "bash" "-c" command))]
-              [data (list (cons "try" try) (cons "timeout" timeout) (cons "began" (seconds-now))
-                (cons "boot" (boot-id)))])
+              [data (list (cons "try" try) (cons "timeout" timeout) (cons "asked" (and asked #t))
+                (cons "began" (seconds-now)) (cons "boot" (boot-id)))])
          (prepare! folder)
          (intend! call data)
          (if (file-exists? (cancelled folder))
-             (not-run "The user stopped this before it began.")
-             (wait call folder data (spawn! call folder words))))]))
+             (not-run "This was stopped before it began.")
+             (let ([process (spawn! call folder words)])
+               (when (eq? (call-argument call "background") #t) (call-background! call))
+               (wait call folder data process))))]))
 
   (define (try-folder call data) (in (call-work-folder call) (cdr (assoc "try" data))))
 
@@ -260,10 +266,11 @@
 
   (define bash-tool
     (make-agent-tool "bash"
-      "Runs a command with bash in the session's folder, and gives its output and its exit status. A command is stopped after ten minutes unless timeout says otherwise."
+      "Runs a command with bash in the session's folder, and gives its output and its exit status. A command is stopped after ten minutes unless timeout says otherwise. With background you go on while it runs, for as long as it takes, and are told when it ends."
       '(("type" . "object")
         ("properties"
           ("command" ("type" . "string") ("description" . "The command"))
-          ("timeout" ("type" . "number") ("description" . "Seconds after which to stop it")))
+          ("timeout" ("type" . "number") ("description" . "Seconds after which to stop it"))
+          ("background" ("type" . "boolean") ("description" . "Whether to go on while it runs, as for a server")))
         ("required" . #("command")))
       start settle cancel '((touches (action . bash) (commands "command"))))))

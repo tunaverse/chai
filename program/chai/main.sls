@@ -2,13 +2,14 @@
   (export main)
   (import (chezscheme) (json) (ai) (chai engine) (chai plugin) (chai engine json)
     (chai engine apart)
-    (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file!)
+    (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file! random-id)
+    (only (chai engine fetched) update-plugins!)
     (only (chai engine registry) make-registry call-with-registry registry-problem)
     (only (chai engine opening) start-engine!)
     (only (chai engine store) open-store close-store! storage)
     (only (chai engine storage) storage-trouble? stored-session-exists? stored-session-list stored-records)
     (only (chai engine tree) record->json) (chai places) (chai tools bash) (chai tools files) (chai tools search)
-    (chai tools conversing) (chai rules) (chai agents) (chai projects) (chai instructions) (chai launch) (prefix (chai client) engine:))
+    (chai tools conversing) (chai tools work) (chai rules) (chai agents) (chai projects) (chai instructions) (chai launch) (prefix (chai client) engine:))
 
   (define usage
     "usage: chai start          connect to Chai, or start it, and print its socket
@@ -16,6 +17,8 @@
        chai restart [--now]
        chai list            the sessions, the last active first
        chai export SESSION  a session's records, one JSON object on a line
+       chai import FILE     makes a session of what export wrote, and prints its id
+       chai update          fetches what is new of the plugins that init.ss uses
 ")
 
   (define (say text)
@@ -26,14 +29,23 @@
     (register-provider! "anthropic" (anthropic (key-from-variable "ANTHROPIC_API_KEY")))
     (register-provider! "openai" (openai (key-from-variable "OPENAI_API_KEY")))
     (for-each register-tool!
-      (list bash-tool read-tool edit-tool write-tool grep-tool find-tool ls-tool ask-tool subagent-tool))
+      (list bash-tool read-tool edit-tool write-tool grep-tool find-tool ls-tool ask-tool subagent-tool work-tool))
     (add-rules! (path-join (settings-folder) "allowed.rules") (home))
     (register-prompt-section! "identity" identity)
     (register-prompt-section! "environment" surroundings)
     (register-prompt-section! "context-files" (context-files (settings-folder)))
     (add-agents! (path-join (settings-folder) "agents"))
-    (register-prompt-section! "skills" (skills-list (skills-folders) (add-projects! (home))))
+    (let ([projects (add-projects! (home))])
+      (register-prompt-section! "skills" (skills-list (skills-folders) projects))
+      (add-skills-method! (skills-folders) projects))
+    (register-hook! 'request "provider" no-model-chosen)
     (set-default-settings! '((agent . "chai") (mode . "allow"))))
+
+  (define (no-model-chosen session)
+    (and (not (and (session-setting session 'provider) (session-setting session 'model)))
+         (deny
+           (format "No ~a is chosen. Choose one in ~a, such as with (set-default-settings! '((provider . \"anthropic\") (model . \"claude-opus-5-6\"))), and then chai restart."
+             (if (session-setting session 'provider) "model" "provider") (path-join (settings-folder) "init.ss")))))
 
   ;; The engine's own come first, so that init.ss can replace one. Whatever it
   ;; does, clients must be able to see what is wrong with it.
@@ -179,7 +191,7 @@
             (map (lambda (row)
                    (append (list (cons "session" (vector-ref row 0)) (cons "active" (vector-ref row 2)))
                      (string->json (vector-ref row 4))))
-                 (stored-session-list storage all #f #f)))))))
+                 (stored-session-list storage all #f #f #f)))))))
 
   (define (show-record record) (printf "~a\n" (json->string record)))
 
@@ -199,6 +211,38 @@
           (error 'chai "there is no such session" id))
         (for-each (lambda (row) (show-record (record->json row))) (stored-records storage id 0 all)))))
 
+  (define (import-session program path)
+    (define records
+      (call-with-port (open-file-input-port path (file-options) (buffer-mode block) (make-transcoder (utf-8-codec)))
+        (lambda (in)
+          (let loop ([found '()])
+            (let ([line (get-line in)])
+              (cond
+                [(eof-object? line) (list->vector (reverse found))]
+                [(string=? line "") (loop found)]
+                [else (loop (cons (string->json line) found))]))))))
+    (define id (random-id))
+    (let ([connection (start program)])
+      (engine:call connection "import" (object (field "session" id) (field "records" records)))
+      (engine:hang-up! connection)
+      (printf "~a\n" id)))
+
+  (define (update)
+    (define all (update-plugins! (data-folder)))
+    (define (short commit) (substring commit 0 10))
+    (define news (filter (lambda (p) (and (string? (caddr p)) (not (string=? (cadr p) (caddr p))))) all))
+    (for-each
+      (lambda (p)
+        (define-values (url before now) (apply values p))
+        (cond
+          [(condition? now) (say (condition-text now))]
+          [(string=? before now) (printf "~a has nothing new\n" url)]
+          [else (printf "~a: ~a, before ~a\n" url (short now) (short before))]))
+      all)
+    (when (null? all) (printf "init.ss uses no plugins of others.\n"))
+    (when (pair? news) (printf "chai restart begins to use them.\n"))
+    (when (exists (lambda (p) (condition? (caddr p))) all) (exit 1)))
+
   (define (run program arguments)
     (define (is? . words) (equal? arguments words))
     (cond
@@ -209,6 +253,8 @@
       [(is? "restart" "--now") (stop #t) (start-and-tell program)]
       [(is? "list") (show-sessions)]
       [(and (= (length arguments) 2) (string=? (car arguments) "export")) (export-session (cadr arguments))]
+      [(and (= (length arguments) 2) (string=? (car arguments) "import")) (import-session program (cadr arguments))]
+      [(is? "update") (update)]
       [(is? "serve") (exit (serve))]
       [(or (is? "help") (is? "--help")) (display usage)]
       [else (display usage (console-error-port)) (exit 2)]))

@@ -50,9 +50,9 @@
                (cdr s)))
            (remp (lambda (s) (equal? s (assoc (car s) told))) wanted))))
 
-  ;; #f when nothing goes on.
+  ;; #f when nothing goes on that this branch will be told the end of.
   (define (works-text state)
-    (define works (state-works state))
+    (define works (filter (lambda (w) (member (work-name w) (state-shown state))) (state-works state)))
     (and (pair? works)
          (apply string-append "This work goes on, and you will be told when it ends:"
            (map (lambda (w) (format "\n~a (~a)" (work-name w) (work-tool w))) works)))))

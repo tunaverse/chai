@@ -6,17 +6,19 @@
     send! take-back! cancel-turn! continue! answer!
     hide! move! label! session-tree session-history session-state watch-session
     change-settings! compact! reload!
+    read-work send-to-work! end-work! send-to-background! import-session!
 
     session-error? session-error-kind
 
     register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
-    register-listener! register-method! set-default-settings! load-plugin)
+    register-listener! register-method! set-default-settings! load-plugin use-plugin)
   (import (chezscheme) (chai engine errors) (chai engine system) (chai engine files)
     (chai engine settings) (chai engine json) (chai engine state)
     (only (chai engine store) save! with-store wait-store! session-version touch!)
     (chai engine registry) (chai engine core) (chai engine status) (chai engine opening)
-    (rename (chai engine commands) (hide! hide-records!)) (chai engine server)
+    (rename (chai engine commands) (hide! hide-records!)) (chai engine server) (chai engine fetched)
+    (rename (only (chai engine works) read-work end-works! send-call-to-background!) (read-work read-work-of))
     (only (chai engine sessions) last-words post-message!) (only (chai engine apart) start-thread))
 
   (define (check who what valid? value)
@@ -139,18 +141,21 @@
        (check-session-id 'fork-session! id)
        (let ([messages (fork! engine session at id)]) (values id (contents engine messages)))]))
 
-  ;; The last active first. BEFORE is the last entry of the page before.
+  ;; The last active first. BEFORE is the last entry of the page before, and
+  ;; SEARCH a text that their name, folder or messages hold, or #f.
   (define list-sessions
     (case-lambda
       [(engine) (list-sessions engine #f #f)]
       [(engine limit) (list-sessions engine limit #f)]
-      [(engine limit before)
+      [(engine limit before) (list-sessions engine limit before #f)]
+      [(engine limit before search)
        (check-engine 'list-sessions engine)
        (check-or-false 'list-sessions "a number of sessions" count? limit)
        (check-or-false 'list-sessions "an entry of the list" pair? before)
+       (check-or-false 'list-sessions "a string" string? search)
        (if before
-           (sessions engine limit (cdr (assoc "active" before)) (cdr (assoc "session" before)))
-           (sessions engine limit #f #f))]))
+           (sessions engine limit (cdr (assoc "active" before)) (cdr (assoc "session" before)) search)
+           (sessions engine limit #f #f search))]))
 
   ;; A REQUEST is an id of the caller's for what it asks. What is asked again
   ;; with the same one is not done twice, and is answered as it was.
@@ -295,6 +300,47 @@
     (hide-records! engine session ids #f)
     (void))
 
+  ;; Three values: what there is to read of the work NAME from place AT on;
+  ;; where that begins, as the beginning may be gone; and whether it goes on.
+  (define read-work
+    (case-lambda
+      [(engine session name) (read-work engine session name 0)]
+      [(engine session name at)
+       (check-both 'read-work engine session)
+       (check-text 'read-work name)
+       (check 'read-work "a number of characters" (count? at) at)
+       (read-work-of engine session name at)]))
+
+  ;; For work that is another session's, as steer is for this one.
+  (define (send-to-work! engine session name text)
+    (check-both 'send-to-work! engine session)
+    (check-text 'send-to-work! name)
+    (check-text 'send-to-work! text)
+    (message-work! engine session name text user-origin #f)
+    (void))
+
+  ;; All of it when there is no NAME.
+  (define end-work!
+    (case-lambda
+      [(engine session) (check-both 'end-work! engine session) (end-works! engine session #f)]
+      [(engine session name)
+       (check-both 'end-work! engine session)
+       (check-text 'end-work! name)
+       (end-works! engine session name)]))
+
+  ;; Gives the name of the work that CALL, a call's id, goes on as.
+  (define (send-to-background! engine session call)
+    (check-both 'send-to-background! engine session)
+    (check-text 'send-to-background! call)
+    (send-call-to-background! engine session call))
+
+  ;; RECORDS are as session-history gives them, but all of the session's.
+  (define (import-session! engine session records)
+    (check-both 'import-session! engine session)
+    (check-session-id 'import-session! session)
+    (check 'import-session! "a list of records" (list? records) records)
+    (import! engine session records))
+
   ;; ALL? is whether to give also settings, instructions and the like.
   (define session-tree
     (case-lambda
@@ -336,6 +382,7 @@
        (check-or-false 'watch-session "a record's id" string? id)
        (let ([watch (watch-from engine session n id)] [store (engine-store engine)] [ended? #f])
          (define (tell kind value) (unless ended? (procedure kind value)))
+         (announce! engine 'session-opened (view-of engine session (state-of engine session)) '())
          (unless
            (start-thread
              (lambda ()

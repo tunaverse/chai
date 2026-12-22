@@ -1,14 +1,16 @@
 ;;; What a plugin can have done for it outside a call.
 (library (chai engine services)
   (export session-setting session-agent session-agents session-mode session-rules session-parent
-    session-answers session-status session-records start-session! change-session-settings! ask! answer-to answer-approval!
+    session-answers session-status session-records start-session! change-session-settings!
+    (rename (send-to-work! message-work!)) ask! answer-to answer-approval!
     save-shared-data! shared-data ask-model show-notice! tell-clients! keep-running!)
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine files) (chai engine settings)
     (only (chai engine state) state-setting state-agent state-parent state-allowed state-answers state-folder
       turn-settings state-chosen-setting)
     (chai engine storage)
-    (chai engine store) (chai engine registry) (chai engine core) (chai engine commands)
+    (chai engine store) (chai engine registry) (chai engine core) (except (chai engine commands) message-work!)
+    (prefix (only (chai engine commands) message-work!) engine:)
     (prefix (only (chai engine status) session-status) status:))
 
   (define (check who what valid? value)
@@ -112,6 +114,16 @@
     (check-session who session)
     (change! (session-engine session) (session-id session)
       (checked-settings who (registry-of (session-engine session) (state-of-session session)) settings) #f)
+    (void))
+
+  ;; As the agent of SESSION, whose work NAME is another session's. It joins
+  ;; the turn there, or begins one, and answers a question for this agent.
+  (define (send-to-work! session name text)
+    (check-session 'message-work! session)
+    (check-text 'message-work! name)
+    (check-text 'message-work! text)
+    (engine:message-work! (session-engine session) (session-id session) name text
+      (object (field "kind" "session") (field "name" (session-id session))) #f)
     (void))
 
   (define ask-options '(kind holds request))

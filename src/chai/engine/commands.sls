@@ -1,12 +1,13 @@
 (library (chai engine commands)
   (export
+    message-work! import!
     session-id? create! delete! fork! sessions session-entry take-back-messages! end-turn! go-on!
     answer-request! move-to! hide! label-record! tree-of history-of change! ask-for-context!
     watch-from user-origin)
   (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine files) (chai engine state) (chai engine next-step) (chai engine storage)
     (chai engine store) (chai engine tree) (chai engine registry) (chai engine core)
-    (only (chai engine sessions) turn-ending) (chai engine status))
+    (only (chai engine sessions) turn-ending post-message! finished?) (chai engine works) (chai engine status))
 
   ;; REQUEST is a client's id for what it asks, or #f. What is asked again
   ;; with the same one is not done again, and is answered as it was.
@@ -51,17 +52,19 @@
   (define (refuse-working session) (refuse 'working "the session is working; cancel it first" session))
 
   ;; One that waits for its user can have begun what would go on without it: a
-  ;; command, or a change to a file that it has locked.
+  ;; command, or a change to a file that it has locked. So can work.
   (define (end-calls! engine session)
     (define store (engine-store engine))
     (define end (+ (monotonic-milliseconds) hooks-patience))
     (define (begun?)
       (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'unreadable)) #f])
-        (exists (lambda (c) (eq? (call-state-status c) 'started)) (state-calls (state-of engine session)))))
+        (let ([state (state-of engine session)])
+          (or (pair? (state-works state)) (exists (lambda (c) (eq? (call-state-status c) 'started)) (state-calls state))))))
     (when (begun?)
       (when (engine-problem engine)
         (refuse 'working (string-append "what the session began cannot be ended: " (engine-problem engine)) session))
       (end-turn! engine session #f #f)
+      (end-works! engine session #f)
       (let loop ()
         (let ([version (version-of engine session)] [left (- end (monotonic-milliseconds))])
           (when (or (begun?) (session-busy? engine session))
@@ -69,7 +72,8 @@
             (wait-store! store (lambda () (not (= version (session-version store session)))) left)
             (loop))))))
 
-  ;; The children go too, so none of them may be at work either.
+  ;; The children go too. Those that its own work goes on in are ended with
+  ;; that.
   (define (delete! engine session)
     (define (family session)
       (cons session (apply append (map family (stored-children (from engine) session)))))
@@ -77,7 +81,7 @@
       (for-each (lambda (session) (when (session-busy? engine session) (refuse-working session))) sessions))
     (when (stored-session-exists? (from engine) session)
       (let ([sessions (family session)])
-        (check-at-rest sessions)
+        (check-at-rest (list session))
         (for-each (lambda (session) (end-calls! engine session)) sessions)
         (check-at-rest sessions)
         (for-each
@@ -100,14 +104,31 @@
       (optional "parent" (vector-ref row 3)) (field "activity" activity) (optional "reason" why)
       (string->json (vector-ref row 4))))
 
-  ;; No more than LIMIT, unless it is #f.
-  (define (sessions engine limit active id)
+  ;; No more than LIMIT, unless it is #f, and only those that hold the text
+  ;; SEARCH, unless that is.
+  (define (sessions engine limit active id search)
     (define unfinished (unfinished-sessions (from engine)))
     (map (lambda (row) (row->entry engine row unfinished))
-         (stored-session-list (from engine) (or limit all) active id)))
+         (stored-session-list (from engine) (or limit all) active id (and search (not (string=? search "")) search))))
   ;; #f when it is gone.
   (define (session-entry engine session)
     (let ([row (stored-session (from engine) session)]) (and row (row->entry engine row (list session)))))
+
+  ;; As export gives them. A turn that they leave open waits for the user.
+  (define (import! engine session records)
+    (define (text? x) (and (string? x) (not (string=? x ""))))
+    (define (part-is-safe? part) (let ([name (json-ref part "file")]) (or (not name) (content-name? name))))
+    (define (record? r)
+      (and (pair? r) (list? r) (for-all pair? r) (text? (json-ref r "id")) (text? (json-ref r "type"))
+           (or (not (json-ref r "parent")) (text? (json-ref r "parent")))
+           (member (json-ref r "unknown") '("ignore" "stop")) (fixnum? (json-ref r "version")) (fixnum? (json-ref r "time"))
+           (let ([body (json-ref r "body")])
+             (and (or (null? body) (pair? body)) (for-all part-is-safe? (items (json-ref body "parts")))))))
+    (unless (and (pair? records) (for-all record? records)) (refuse 'refused "these are not the records of a session"))
+    (import-session! (engine-store engine) session records
+      (lambda (state) (if (idle? state) '() (list (draft "resumed" (object (field "after" "import")))))))
+    (go-on-with-works! engine session)
+    (wake-session! engine session))
 
   (define (fork! engine session at to)
     (define store (engine-store engine))
@@ -116,7 +137,7 @@
     (define files (told-at store session (place-branch place) #f))
     (define works (works-elsewhere (place-branch place) state))
     (define told (if (and files works) (string-append files "\n\n" works) (or files works)))
-    (copy-session! store session (place-id place) to (optional "told" told))
+    (copy-session! store session (place-id place) to (optional "told" told) '())
     (place-messages place))
 
   (define (ids-of pending) (list->vector (map pending-id pending)))
@@ -238,6 +259,18 @@
         (if stop? (field "messages" (ids-of (state-pending state))) '())
         (field "origin" (or (get "origin") user-origin)))
       request))
+
+  ;; Of a user, or of the agent whose work it is: ORIGIN says. A question that
+  ;; the work has for that agent is answered with it.
+  (define (message-work! engine session name text origin request)
+    (define w (or (find-work (state-of engine session) name) (refuse 'out-of-date "no such work goes on" name)))
+    (define child (or (work-child w) (refuse 'out-of-date "this work takes no messages" name)))
+    (define question
+      (find (lambda (r) (equal? (json-ref (asked-body r) "to") "parent")) (state-requests (state-of engine child))))
+    (if question
+        (answer-request! engine child (asked-id question)
+          (object (field "answers" (object (field "answer" text))) (field "origin" origin)) request)
+        (post-message! save! engine child text origin (object (field "mode" "steer")) request)))
 
   (define (change! engine session settings request)
     (define state (state-of engine session))

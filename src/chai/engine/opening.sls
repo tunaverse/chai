@@ -3,7 +3,7 @@
   (import (chezscheme) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine files) (chai engine state) (chai engine next-step) (chai engine events)
     (chai engine storage) (chai engine store) (chai engine registry) (chai engine core)
-    (chai engine loop))
+    (chai engine loop) (chai engine works))
 
   (define (last-end from boot)
     (define last-boot (stored-meta from "boot"))
@@ -54,7 +54,8 @@
                  (or (string=? after "reboot") (null? (append (state-questions state) (state-requests state)))))
         (engine-save! engine session #f (draft "resumed" (object (field "after" after)))))))
 
-  ;; Gives the sessions to go on with. What this engine finds of the one before
+  ;; Gives the sessions to go on with, among them those at rest whose work
+  ;; goes on. What this engine finds of the one before
   ;; is overwritten last, or a kill among these saves would have the next one
   ;; take a reboot for a crash.
   (define (take-over! engine)
@@ -64,13 +65,14 @@
     (let*-values ([(readable unreadable)
                    (partition (lambda (session) (readable? engine session))
                      (unfinished-sessions (storage store)))]
-                  [(sessions) (remp (lambda (session) (idle? (state-of engine session))) readable)])
+                  [(resting sessions) (partition (lambda (session) (idle? (state-of engine session))) readable)]
+                  [(all) (append (filter (lambda (session) (works-left? engine session)) resting) sessions)])
       (for-each (lambda (session) (take-locks! engine session)) sessions)
-      (remove-old-work! engine sessions unreadable)
+      (remove-old-work! engine all unreadable)
       (for-each (lambda (session) (note-the-end! engine session after)) sessions)
       (set-meta-patiently! store "boot" boot)
       (set-meta-patiently! store "ended" "no")
-      sessions))
+      all))
 
   ;; #f when another engine has the folder. LOAD! fills the registry once this
   ;; one has it, and gives why no turn may run, or #f.
@@ -80,11 +82,15 @@
            (let ([engine (new-engine folder registry store run-session!)])
              (registry-owner-set! registry engine)
              (keep-folder-while! store (lambda () (calls-at-work? engine)))
-             (for-each (lambda (session) (wake-session! engine session))
-               (guard (c [#t (close-store! store) (raise c)])
-                 (engine-problem-set! engine (load!))
-                 (start-listening! engine)
-                 (take-over! engine)))
+             (let ([sessions
+                    (guard (c [#t (close-store! store) (raise c)])
+                      (engine-problem-set! engine (load!))
+                      (start-listening! engine)
+                      (take-over! engine))])
+               ;; Work has its locks before anything begins that could want
+               ;; them.
+               (for-each (lambda (session) (go-on-with-works! engine session)) sessions)
+               (for-each (lambda (session) (wake-session! engine session)) sessions))
              engine))))
 
   (define cancel-patience 3000)

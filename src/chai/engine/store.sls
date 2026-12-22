@@ -4,7 +4,8 @@
 (library (chai engine store)
   (export
     open-store close-store! keep-folder-while! tell-of-saves! store-trouble disk-trouble? storage
-    draft save! save-patiently! save-when! save-when-patiently! copy-session! delete-session!
+    draft save! save-patiently! save-when! save-when-patiently! copy-session! copy-session-patiently!
+    import-session! delete-session!
     set-meta! set-meta-patiently!
     session-state branch-at forget-states!
     session-version session-versions touch! wake-waiters! wait-store! with-store)
@@ -126,9 +127,9 @@
         (cond
           [(known? (stored-type row) (stored-version row))
            (make-entry (stored-n row) (stored-id row) (stored-parent row) (stored-type row)
-             (string->json (stored-body row)))]
+             (string->json (stored-body row)) (stored-time row))]
           [(string=? (stored-mark row) "ignore")
-           (make-entry (stored-n row) (stored-id row) (stored-parent row) #f '())]
+           (make-entry (stored-n row) (stored-id row) (stored-parent row) #f '() (stored-time row))]
           [else (error #f "it was written by a newer program")]))))
 
   (define (reading n read)
@@ -226,6 +227,7 @@
     (json->string
       (object (field "folder" (state-folder state))
         (optional "forked-from" (state-forked-from state))
+        (optional "work" (and (pair? (state-works state)) (length (state-works state))))
         (optional "name" (session-setting state "name"))
         (optional "archived" (session-setting state "archived"))
         (optional "agent" (json-ref (or (state-agent state) '()) "name"))
@@ -257,6 +259,29 @@
       [(store session expected drafts) (save-patiently! store session expected drafts #f)]
       [(store session expected drafts there) (save-as #t store session expected drafts there)]))
 
+  ;; In a batch, after the records that STATE is of. Gives what save! gives.
+  (define (save-drafts! store batch session state drafts there time)
+    (define changes (batch-changes batch))
+    (define (parent-of type state)
+      (cond
+        [(not (in-tree? type)) #f]
+        [(and there (string=? type "moved")) (state-end there)]
+        [else (state-end state)]))
+    (let loop ([rest drafts] [state state] [saved '()])
+      (if (null? rest)
+          (begin
+            (batch-state-set! batch session state)
+            (describe! changes session time state)
+            (reverse saved))
+          (let* ([d (car rest)] [type (draft-type d)] [n (+ (state-n state) 1)] [id (random-id)]
+                 [parent (parent-of type state)]
+                 [next (advance state (make-entry n id parent type (draft-body d) time) (lambda (id) there))])
+            (write-files! (store-folder store) (draft-files d))
+            (insert-record! changes session n id parent type (record-mark type (draft-body d)) time
+              (draft-request d) (draft-text d) (map car (draft-files d)))
+            (note-saved! batch session type (draft-body d) state next)
+            (loop (cdr rest) next (cons (cons n id) saved))))))
+
   (define (save-as patient? store session expected drafts there)
     (order! store patient?
       (lambda (batch)
@@ -266,35 +291,13 @@
         (define (saved-before d)
           (let ([row (and (draft-request d) (stored-request changes session (draft-request d)))])
             (and row (cons (stored-n row) (stored-id row)))))
-        (define (parent-of type state)
-          (cond
-            [(not (in-tree? type)) #f]
-            [(and there (string=? type "moved")) (state-end there)]
-            [else (state-end state)]))
-        (define (save-each)
-          (let loop ([rest drafts] [state state] [saved '()])
-            (if (null? rest)
-                (begin
-                  (batch-state-set! batch session state)
-                  (describe! changes session time state)
-                  (reverse saved))
-                (let* ([d (car rest)] [type (draft-type d)] [n (+ (state-n state) 1)]
-                       [id (random-id)] [parent (parent-of type state)]
-                       [next (advance state (make-entry n id parent type (draft-body d))
-                               (lambda (id) there))])
-                  (write-files! (store-folder store) (draft-files d))
-                  (insert-record! changes session n id parent type (record-mark type (draft-body d)) time
-                    (draft-request d)
-                    (draft-text d) (map car (draft-files d)))
-                  (note-saved! batch session type (draft-body d) state next)
-                  (loop (cdr rest) next (cons (cons n id) saved))))))
         (cond
           [(exists saved-before drafts) => list]
           [(and expected (not (= expected (state-n state)))) #f]
-          [(> (state-n state) 0) (save-each)]
+          [(> (state-n state) 0) (save-drafts! store batch session state drafts there time)]
           [(string=? (draft-type (car drafts)) "created")
            (insert-session! changes session time)
-           (save-each)]
+           (save-drafts! store batch session state drafts there time)]
           [else (refuse 'no-session "there is no such session" session)]))))
 
   ;; Saves what (DECIDE state) returns, asking again whenever a record came
@@ -311,9 +314,11 @@
         (and drafts (or (save! store session (state-n state) drafts there) (loop))))))
 
   ;; Nothing when the session TO is there already. MORE is what else its first
-  ;; record of its own says.
-  (define (copy-session! store from at to more)
-    (order! store #f
+  ;; record of its own says, after which come DRAFTS.
+  (define (copy-session! store from at to more drafts) (copy-as #f store from at to more drafts))
+  (define (copy-session-patiently! store from at to more drafts) (copy-as #t store from at to more drafts))
+  (define (copy-as patient? store from at to more drafts)
+    (order! store patient?
       (lambda (batch)
         (define changes (batch-changes batch))
         (unless (stored-session-exists? changes to)
@@ -324,10 +329,30 @@
                           (field "running" '#()) more)])
               (insert-record! changes to (+ 1 (stored-last-number changes to)) (random-id) at "forked"
                 (record-mark "forked" body) time #f (json->string body) '())
-              (note-saved! batch to "forked" body #f (batch-state store batch from)))
-            (let ([state (read-state changes to empty-state)])
-              (batch-state-set! batch to state)
-              (describe! changes to time state)))))))
+              (let ([state (read-state changes to empty-state)])
+                (note-saved! batch to "forked" body #f state)
+                (save-drafts! store batch to state drafts #f time))))))))
+
+  ;; RECORDS are as record->json gives them. What SETTLE gives of the state
+  ;; after them is saved with them.
+  (define (import-session! store session records settle)
+    (order! store #f
+      (lambda (batch)
+        (define changes (batch-changes batch))
+        (when (stored-session-exists? changes session) (refuse 'refused "there is already a session of this name" session))
+        (insert-session! changes session (json-ref (car records) "time"))
+        (for-each
+          (lambda (r n)
+            (define (get name) (json-ref r name))
+            (unless (eqv? (get "n") n) (refuse 'refused "a record is missing" n))
+            (insert-imported-record! changes session n (get "id") (get "parent") (get "type") (get "version") (get "unknown")
+              (get "time") (json->string (get "body"))
+              (filter (lambda (name) (file-exists? (path-join (files-folder (store-folder store)) name)))
+                (map car (files-named (json-ref r "body" "parts"))))))
+          records (map add1 (iota (length records))))
+        (let ([state (read-state changes session empty-state)] [time (json-ref (car (last-pair records)) "time")])
+          (note-saved! batch session "created" (state-created state) #f state)
+          (save-drafts! store batch session state (settle state) #f time)))))
 
   (define (delete-session! store session)
     (order! store #f

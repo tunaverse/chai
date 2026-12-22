@@ -1,13 +1,27 @@
 (library (chai engine sessions)
-  (export child-session create-child-session! session-present? send-message! cancel-session!
+  (export child-session create-child-session! session-named session-children session-present? send-message!
+    cancel-session!
     wait-for-session session-last-reply
     save-branch-data! branch-data save-session-data! session-data
-    post-message! child-id spent->json last-words turn-ending)
+    post-message! child-id spent->json last-words turn-ending finished?)
   (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine files)
     (chai engine settings) (chai engine state) (chai engine next-step) (chai engine storage)
-    (chai engine store) (chai engine registry) (chai engine core))
+    (chai engine store) (chai engine tree) (chai engine registry) (chai engine core))
 
   (define most-depth 3)
+
+  ;; The session with this id, or #f.
+  (define (session-named id)
+    (define engine (engine-here 'session-named))
+    (check-text 'session-named id)
+    (and (stored-session-exists? (storage (engine-store engine)) id) (view-of engine id (state-of engine id))))
+
+  ;; Those that its calls began.
+  (define (session-children session)
+    (check-session 'session-children session)
+    (let ([engine (session-engine session)])
+      (map (lambda (id) (make-session engine id (session-folder session)))
+           (stored-children (storage (engine-store engine)) (session-id session)))))
 
   (define (check-session who session)
     (unless (session? session) (assertion-violationf who "~s is not a session" session)))
@@ -32,8 +46,12 @@
 
   (define (depth engine state)
     (let ([parent (state-parent state)])
-      (if parent (+ 1 (depth engine (state-of engine (car parent)))) 0)))
+      (if (and parent (stored-session-exists? (storage (engine-store engine)) (car parent)))
+          (+ 1 (depth engine (state-of engine (car parent))))
+          0)))
 
+  ;; An agent whose context is parent goes on with a copy of the conversation
+  ;; of the call's session, as it was before the reply that made the call.
   (define create-child-session!
     (case-lambda
       [(call) (create-child-session! call '())]
@@ -49,21 +67,29 @@
            (when problem (error who problem))
            (when (>= (depth engine parent) most-depth)
              (errorf who "sessions can be nested no deeper than ~a" most-depth))
-           (engine-save! engine (session-id child) 0
-             (draft "created"
-               (object (field "folder" (call-folder call)) (field "environment" (session-environment parent))
-                 (field "parent"
-                   (object (field "session" (session-id (call-session call))) (field "call" (call-id call))))))
-             ;; What its parent runs with, over which its own agent goes.
-             (draft "settings"
-               (object (field "layer" "configured")
-                 (field "settings"
-                   (without-fields (merge-settings (state-settings parent) (turn-settings parent))
-                     not-inherited))))
-             (draft "settings"
-               (object (field "layer" "chosen")
-                 (field "settings"
-                   (settings-to-save registry given (state-setting parent "provider"))))))))
+           (let* ([from (field "parent"
+                          (object (field "session" (session-id (call-session call))) (field "call" (call-id call))))]
+                  [chosen (settings-to-save registry given (state-setting parent "provider"))]
+                  [layer
+                   (lambda (name settings)
+                     (draft "settings" (object (field "layer" name) (field "settings" settings))))]
+                  ;; What its parent runs with, over which its own agent goes.
+                  [inherited
+                   (layer "configured"
+                     (without-fields (merge-settings (state-settings parent) (turn-settings parent)) not-inherited))])
+             (if (equal? (json-ref chosen "agent" "context") "parent")
+                 (copy-session-patiently! (engine-store engine) (session-id (call-session call)) (state-asked parent)
+                   (session-id child)
+                   (object from (optional "told" (works-elsewhere parent parent)))
+                   (list inherited
+                     (layer "chosen"
+                       (append chosen
+                         (map (lambda (s) (cons (car s) 'null))
+                              (without-fields (state-chosen parent) (cons "environment" (map car chosen))))))))
+                 (engine-save! engine (session-id child) 0
+                   (draft "created"
+                     (object (field "folder" (call-folder call)) (field "environment" (session-environment parent)) from))
+                   inherited (layer "chosen" chosen))))))
        child]))
 
   (define not-inherited
@@ -147,7 +173,8 @@
             [(pair? (state-pending s)) (list (turn-ending "taken-back" s #f))]
             [else #f])))))
 
-  ;; Waits until the session has nothing to do, and gives why its last turn
+  ;; Waits until the session has nothing to do and no work of it goes on,
+  ;; and gives why its last turn
   ;; ended: done, cancelled, failed, refused, cut or limit; and what it
   ;; says of that, or #f.
   (define (wait-for-session session)
@@ -156,13 +183,15 @@
       (let loop ()
         (let ([version (version-of engine id)] [state (state-of engine id)])
           (cond
-            [(not (idle? state))
+            [(not (finished? state))
              (wait-store! store (lambda () (not (= version (session-version store id)))))
              (loop)]
             [(state-ended state)
              => (lambda (ended)
                   (values (string->symbol (json-ref ended "reason")) (json-ref ended "message")))]
             [else (values 'cancelled #f)])))))
+
+  (define (finished? state) (and (idle? state) (null? (state-works state))))
 
   (define (last-words state)
     (let ([reply (find (lambda (i) (eq? (item-kind i) 'reply)) (state-items state))])

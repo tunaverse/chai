@@ -14,6 +14,7 @@
       (let* ([version (version-of engine session)] [state (state-of engine session)])
         (define (nothing-new?) (= version (version-of engine session)))
         (when (run-failure run) (raise (run-failure run)))
+        (keep-time! engine run state)
         (unless (leaving?)
           (cond
             [(take-steps! engine run state (next-step state)) (loop)]
@@ -22,6 +23,36 @@
              (wait-store! store
                (lambda () (or (leaving?) (not (= version (session-version store session))))))
              (loop)])))))
+
+  ;; Has the turn end when its time is up, whatever it does then.
+  (define (keep-time! engine run state)
+    (define session (run-session run))
+    (define store (engine-store engine))
+    (define turn (state-turn state))
+    (define (over? s)
+      (or (not (eq? (engine-stage engine) 'running)) (not (= (state-turn s) turn)) (not (state-open? s))
+          (state-cancelled? s)))
+    (define (left s) (let ([deadline (state-deadline s)]) (and deadline (- (* 1000 deadline) (milliseconds-now)))))
+    (define (cut-off s)
+      (and (not (over? s)) (left s) (<= (left s) 0)
+           (list
+             (draft "cancel"
+               (object (field "turn" turn) (field "messages" '#())
+                 (field "limit" (format "the turn reached its limit of ~a minutes" (state-setting s "minutes"))))))))
+    (define (keep)
+      (let ([version (version-of engine session)] [s (state-of engine session)])
+        (unless (over? s)
+          (let ([ms (left s)])
+            (if (and ms (<= ms 0))
+                (guard (c [(disk-trouble? c) (pause! 1000)]) (stop-turn! engine session cut-off))
+                (wait-store! store
+                  (lambda ()
+                    (or (not (eq? (engine-stage engine) 'running)) (not (= version (session-version store session)))))
+                  ms)))
+          (keep))))
+    (when (and (state-setting state "minutes") (state-open? state) (not (eqv? (run-timed run) turn)))
+      (run-timed-set! run turn)
+      (start-thread keep (lambda (c) (when (and c (not (session-gone? c))) (report session c))))))
 
   ;; True when something was done, so that there may be more to do.
   (define (take-steps! engine run state steps)
@@ -101,17 +132,25 @@
              left)
            #t)))
 
+  ;; A session keeps the configuration that it first asked a model with, but
+  ;; one that had no model yet takes the one that has. False when there is
+  ;; nothing to take.
+  (define (take-configuration! engine session state)
+    (define registry (registry-of engine state))
+    (define configured (default-settings registry))
+    (define (new? name) (and (not (state-setting state name)) (json-ref configured name)))
+    (and (if (null? (state-configured state)) (pair? configured) (or (new? "provider") (new? "model")))
+         (begin
+           (engine-save! engine session (state-n state)
+             (draft "settings"
+               (object (field "layer" "configured") (field "settings" (settings-to-save registry configured #f)))))
+           #t)))
+
   ;; SUMMARY is what a compaction adds to the record, or #f. False when
   ;; something came between.
   (define (open-context! engine session state why summary)
     (define old (state-context state))
-    ;; A session keeps the configuration that it first asked a model with.
-    (define registry (registry-of engine state))
-    (define configured (default-settings registry))
-    (if (and (not old) (null? (state-configured state)) (pair? configured))
-        (engine-save! engine session (state-n state)
-          (draft "settings"
-            (object (field "layer" "configured") (field "settings" (settings-to-save registry configured #f)))))
+    (or (and (not old) (take-configuration! engine session state))
         (let-values ([(sections problems) (prompt-sections engine session state)])
           (engine-save! engine session (state-n state)
             (draft "context-opened"
@@ -151,7 +190,7 @@
     (cond
       [(eq? (reply-stop reply) 'cancelled)
        (make-answer reply
-         (object (field "kind" "cancelled") (field "message" "the user stopped the turn")) #f)]
+         (object (field "kind" "cancelled") (field "message" "the turn was stopped")) #f)]
       [(or failure (memq (reply-stop reply) '(failed refusal)))
        (make-answer reply
          (or failure
@@ -226,6 +265,7 @@
          (if name (format "there is no provider named ~s" name) "no provider is set"))]
       [(not model) (failed-answer "provider" "no model is set")]
       [else
+       (keep-time! engine run (state-of engine session))
        (run-canceller-set! run canceller)
        ;; It may have come before there was a canceller to tell.
        (when (or (cancelled?) (eq? (engine-stage engine) 'stopped)) (cancel! canceller))
@@ -234,7 +274,7 @@
          (case (car result)
            [(returned) (judged (cadr result) (+ 1 (state-tries state)))]
            [(raised) (failed-answer "provider" (condition-text (cadr result)))]
-           [else (failed-answer "cancelled" "the user stopped the turn")]))]))
+           [else (failed-answer "cancelled" "the turn was stopped")]))]))
 
   (define (cache-of name)
     (cond [(equal? name "off") #f] [(equal? name "long") 'long] [else #t]))
@@ -293,7 +333,7 @@
     (and (answer-failure answer) (eq? (engine-stage engine) 'stopped)))
 
   ;; What the hooks add to a request: an alist of tell, a text for the model,
-  ;; max-output, cache and extra; or, when one goes wrong, why.
+  ;; max-output, cache and extra; or, when one goes wrong or denies it, why.
   (define (added-by-hooks engine session state)
     (define names '(tell max-output cache extra))
     (define (addition? x)
@@ -310,17 +350,20 @@
             (cond
               [(string? said) (loop (cdr hooks) (cons (cons 'tell said) added))]
               [(and (not said) (eq? (car result) 'returned)) (loop (cdr hooks) added)]
+              [(and (verdict? said) (eq? (verdict-kind said) 'deny)) (verdict-text said)]
               [(addition? said) (loop (cdr hooks) (append (reverse said) added))]
               [else (hook-trouble (car hooks) result)])))))
 
   ;; What the model is to be told since the session has another agent than the
-  ;; one it knows, or other words of its own: drafts; or #f when only a new context can say it, as an
-  ;; agent whose text stands in place of the prompt takes away what was sent.
+  ;; one it knows, or other words of its own: drafts; or #f when only a new
+  ;; context can say it, as an agent whose text stands in place of the prompt
+  ;; takes away what was sent.
   (define (told-of-agent engine session s)
     (define (replaces? agent) (equal? (json-ref (or agent '()) "prompt") "replace"))
     (define (agent-of mark)
       (and mark (json-ref (record-body (engine-store engine) session (json-ref mark "set")) "settings" "agent")))
     (cond
+      [(state-borrowed? s) '()]
       [(equal? (state-agent-told s) (state-agent-mark s))
        (let ([added (setting s "prompt")])
          (changes->drafts
@@ -334,7 +377,13 @@
     (map (lambda (body) (draft "instruction" body)) (section-changes told wanted)))
 
   (define (news->draft engine session news)
-    (define parts (news-parts news (record-body (engine-store engine) session (news-id news))))
+    (define record (record-body (engine-store engine) session (news-id news)))
+    (define (still-asked?)
+      (let ([w (find-work (state-of engine session) (news-work news))])
+        (and w (work-child w)
+             (exists (lambda (r) (equal? (asked-id r) (json-ref record "request")))
+               (state-requests (state-of engine (work-child w)))))))
+    (define parts (news-parts news record (and (not (eq? (news-about news) 'ended)) (not (still-asked?)))))
     (draft "work-told"
       (object (field "work" (news-work news)) (field "news" (news-id news)) (field "parts" parts)) #f
       (files-named parts)))
@@ -347,10 +396,12 @@
     ;; to ask is worked out again.
     (let loop ()
       (let* ([s (state-of engine session)] [step (assq 'ask (next-step s))]
-             [effort (setting s "effort")] [difference (tool-difference engine session s)]
+             [effort (setting s "effort")]
+             [difference (and (not (state-borrowed? s)) (tool-difference engine session s))]
              [told (and step (told-of-agent engine session s))])
         (cond
           [(not step) (void)]
+          [(take-configuration! engine session s) (loop)]
           [(not told) (open-context! engine session s "agent" #f)]
           ;; A model can be told of another effort, but not of none.
           [(and (state-effort s) (not effort))

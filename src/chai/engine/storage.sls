@@ -12,7 +12,7 @@
     stored-n stored-id stored-parent stored-type stored-version stored-time stored-body
     stored-mark
     stored-records stored-session-facts stored-path stored-record stored-record-at stored-request
-    last-joint-number stored-last-number insert-record!
+    last-joint-number stored-last-number insert-record! insert-imported-record!
 
     request-that-took result-of-call record-of-turn shared-number changed-after? tree-rows
 
@@ -169,12 +169,44 @@
     (and (first-row from "SELECT 1 FROM session WHERE id = ?" session) #t))
 
   ;; Each #(ID CREATED ACTIVE PARENT ABOUT), the last active first, after the one
-  ;; that was active at ACTIVE and has the id ID, unless ACTIVE is #f.
-  (define (stored-session-list from limit active id)
+  ;; that was active at ACTIVE and has the id ID, unless ACTIVE is #f; and only
+  ;; those that have the text SEARCH in their name, their folder or what was
+  ;; said, unless it is #f. Its parts are read only where the record's text,
+  ;; in which JSON writes some characters otherwise, has its longest plain part.
+  (define (stored-session-list from limit active id search)
     (rows from
-      "SELECT id, created, active, parent, about FROM session
-       WHERE ?2 IS NULL OR (active, id) < (?2, ?3) ORDER BY active DESC, id DESC LIMIT ?1"
-      limit active id))
+      "SELECT id, created, active, parent, about FROM session s
+       WHERE (?2 IS NULL OR (active, id) < (?2, ?3))
+         AND (?4 IS NULL OR json_extract(about, '$.name') LIKE ?4 ESCAPE '\\'
+           OR json_extract(about, '$.folder') LIKE ?4 ESCAPE '\\'
+           OR EXISTS (SELECT 1 FROM record r
+                JOIN json_each(CASE WHEN r.body LIKE ?5 ESCAPE '\\' AND json_valid(r.body) THEN r.body ELSE '{}' END,
+                  CASE r.type WHEN 'message' THEN '$.reply.parts' ELSE '$.parts' END) p
+                WHERE r.session = s.id AND r.type IN ('user-message', 'message')
+                  AND json_extract(p.value, '$.text') LIKE ?4 ESCAPE '\\'))
+       ORDER BY active DESC, id DESC LIMIT ?1"
+      limit active id (and search (like search)) (and search (like (longest-plain search)))))
+
+  (define (like text)
+    (call-with-string-output-port
+      (lambda (out)
+        (put-char out #\%)
+        (string-for-each
+          (lambda (c)
+            (when (memv c '(#\% #\_ #\\)) (put-char out #\\))
+            (put-char out c))
+          text)
+        (put-char out #\%))))
+
+  (define (longest-plain text)
+    (define n (string-length text))
+    (define (plain? c) (or (char-alphabetic? c) (char-numeric? c) (char=? c #\space)))
+    (let loop ([i 0] [from 0] [best ""])
+      (define (better) (if (> (- i from) (string-length best)) (substring text from i) best))
+      (cond
+        [(= i n) (better)]
+        [(plain? (string-ref text i)) (loop (+ i 1) from best)]
+        [else (loop (+ i 1) (+ i 1) (better))])))
 
   (define (stored-session from session)
     (first-row from "SELECT id, created, active, parent, about FROM session WHERE id = ?" session))
@@ -274,9 +306,11 @@
               WHEN type = 'tool-result'
                 THEN json_object('call', json_extract(body, '$.call'), 'name', json_extract(body, '$.name'),
                                  'outcome', json_extract(body, '$.outcome'),
-                                 'work', json_extract(body, '$.work'), 'spent', json_extract(body, '$.spent'))
+                                 'work', json_extract(body, '$.work'), 'child', json_extract(body, '$.child'),
+                                 'spent', json_extract(body, '$.spent'))
               WHEN type = 'work-ended'
-                THEN json_object('work', json_extract(body, '$.work'), 'spent', json_extract(body, '$.spent'))
+                THEN json_object('work', json_extract(body, '$.work'), 'outcome', json_extract(body, '$.outcome'),
+                                 'spent', json_extract(body, '$.spent'))
               ELSE body END,
          unknown
        FROM record WHERE session = ? AND n < ? ORDER BY n"
@@ -314,10 +348,15 @@
     (or (first-value from "SELECT max(n) FROM record WHERE session = ?" session) 0))
 
   (define (insert-record! changes session n id parent type mark time request body files)
+    (insert-row! changes session n id parent type (type-version type) mark time request body files))
+  ;; Its type can be one that only a later program knows.
+  (define (insert-imported-record! changes session n id parent type version mark time body files)
+    (insert-row! changes session n id parent type version mark time #f body files))
+  (define (insert-row! changes session n id parent type version mark time request body files)
     (sqlite-execute changes
       "INSERT INTO record(session, n, id, parent, type, version, unknown, time, request, body)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-      session n id parent type (type-version type) mark time request body)
+      session n id parent type version mark time request body)
     (for-each
       (lambda (name)
         (sqlite-execute changes "INSERT OR IGNORE INTO file_use VALUES (?, ?, ?)" name session id))

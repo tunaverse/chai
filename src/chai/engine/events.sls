@@ -5,7 +5,7 @@
   (export start-listening! stop-listening!)
   (import (chezscheme) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine apart) (chai engine state) (chai engine store) (chai engine registry)
-    (chai engine core))
+    (chai engine core) (only (chai engine sessions) finished?))
 
   ;; BEFORE and AFTER are the states around the record, #f for a session that
   ;; is not there.
@@ -13,22 +13,24 @@
     (define view (make-session engine session (state-folder (or after before))))
     (define (tell event) (announce! engine event view body))
     (define child? (and (state-parent (or after before)) #t))
+    (define (done? state) (or (not state) (finished? state)))
     (when (and after (state-open? after) (not (and before (state-open? before)))) (tell 'turn-begun))
     (case type
       [("created") (tell 'session-created) (when child? (tell 'subagent-begun))]
-      [("forked") (tell 'forked)]
+      [("forked") (tell 'forked) (when child? (tell 'subagent-begun))]
       [("deleted") (tell 'session-deleted)]
       [("moved") (tell 'moved)]
       [("settings")
        (tell 'settings-changed)
        (when (eq? (json-ref body "settings" "archived") #t) (tell 'session-archived))]
-      [("turn-ended") (tell 'turn-ended) (when child? (tell 'subagent-ended))]
+      [("turn-ended") (tell 'turn-ended)]
       [("tool-started") (tell 'call-begun)]
       [("tool-result")
        (tell 'call-ended)
        (when (equal? (json-ref body "outcome") "running") (tell 'work-begun))]
       [("work-ended") (tell 'work-ended)]
-      [else (void)]))
+      [else (void)])
+    (when (and child? after (done? after) (not (done? before))) (tell 'subagent-ended)))
 
   (define (hear! engine event)
     (for-each
