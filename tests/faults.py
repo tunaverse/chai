@@ -1,10 +1,13 @@
-"""Puts each of these faults into a copy of the library and checks that a test fails.
+"""Puts each of these faults into a copy of the sources and checks that a test fails. A test named case:NAME is one of the
+program's.
 
 tests/faults.py MAKE-ARGUMENT... [--only NAME]
 """
 import os, shutil, subprocess, sys
 
 # name, file, what stands there, what the fault puts in its place, tests to run until one fails
+PROGRAM = "../../program/chez-agent/"
+
 FAULTS = [
     ("a decision is saved though another record came first", "store.sls",
      "[(and expected (not (= expected (state-n state)))) #f]", "", ["turn", "tree"]),
@@ -62,6 +65,38 @@ FAULTS = [
      ["tree"]),
     ("a crash looks like a clean stop", "opening.sls",
      '[else "crash"]', '[else "stop"]', ["recovery"]),
+    ("a session whose last record is a label is taken for finished", "storage.sls",
+     "AND type <> 'label' ORDER BY n DESC LIMIT 1)\n         WHERE NOT (r.type = 'created'",
+     "ORDER BY n DESC LIMIT 1)\n         WHERE NOT (r.type IN ('created', 'label')", ["recovery"]),
+    ("a client's old connection takes the new one's place away", "presence.sls",
+     "(when (and now (eq? (cdr now) send))", "(when now", ["case:a_client_that_has_tools"]),
+    ("a client's new process is taken for the old one", "client-tools.sls",
+     "[(and now run (not (string=? (car now) run)))", "[(and #f now run (not (string=? (car now) run)))", ["case:a_client_that_has_tools"]),
+    ("a client that has a tool is not told that its result is saved", "calls.sls",
+     "(tell-result-saved! agent session id)", "(void)", ["case:a_client_that_has_tools"]),
+    ("a part can name any file", "files.sls",
+     "[(and (content-name? name) (file-exists? (file-path folder name)))", "[(file-exists? (file-path folder name))",
+     ["case:what_is_asked_wrongly"]),
+    ("half an init.ss is enough", PROGRAM + "main.sls",
+     "(when problem (say problem))\n                 problem)", "(when problem (say problem))\n                 #f)", ["case:an_init_that_does_not_load"]),
+    ("a command's missing folder means that it never ran", PROGRAM + "bash.sls",
+     """(unknown
+           "The folder that held this command's state is gone, so it is not known whether it ran.")""", "'not-started",
+     ["case:a_missing_command_folder"]),
+    ("a command that is found running is started again", PROGRAM + "bash.sls",
+     "(guard (c [(i/o-error? c) #f]) (mkdir (claim folder)) #t)", "#t", ["case:commands_outlive_the_agent"]),
+    ("a command that was killed is taken to have failed", PROGRAM + "bash.sls",
+     "[gone?\n               (unknown", "[gone?\n               (failed", ["case:a_command_killed_with_the_agent"]),
+    ("files are written over in place", PROGRAM + "files.sls",
+     "[over? (and stat (> (car stat) 1))]", "[over? (and stat #t)]", ["case:a_kill_at_each_step_of_a_change"]),
+    ("a file with other names is replaced", PROGRAM + "files.sls",
+     "[over? (and stat (> (car stat) 1))]", "[over? #f]", ["files"]),
+    ("a half-written file is left so", PROGRAM + "files.sls",
+     "(and (get \"over\") now", "(and #f now", ["case:a_kill_at_each_step_of_a_change"]),
+    ("what is no UTF-8 is written back as something else", PROGRAM + "files.sls",
+     "(unless (bytevector=? rest (string->utf8 text))\n        (error 'path \"this file is not", "(unless #t\n        (error 'path \"this file is not", ["files"]),
+    ("line endings are lost", PROGRAM + "files.sls",
+     "(if (eq? ending 'return) (with-returns new) new)", "new", ["files"]),
 ]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,11 +104,13 @@ COPY = os.path.join(ROOT, "build", "faults")
 
 
 def run(arguments, test):
-    made = subprocess.run(["make", "-s", *arguments, "run/tests/%s-test.sps" % test], cwd=COPY,
-                          capture_output=True, text=True)
+    what = ["cases", "ONLY=" + test[5:]] if test.startswith("case:") else ["run/tests/%s-test.sps" % test]
+    made = subprocess.run(["make", "-s", *arguments, *what], cwd=COPY, capture_output=True, text=True)
+    if test.startswith("case:") and "FAIL " not in made.stdout and made.returncode != 0:
+        sys.exit("the case did not run:\n" + made.stdout[-2000:] + made.stderr[-2000:])
     if "problems" in made.stdout and " 0 problems" not in made.stdout:
         sys.exit("the fault does not compile:\n" + made.stdout[-3000:] + made.stderr[-3000:])
-    return made.returncode == 0, made.stderr
+    return made.returncode == 0, made.stderr + made.stdout
 
 
 def main(arguments):
@@ -84,10 +121,10 @@ def main(arguments):
         del arguments[at:at + 2]
     shutil.rmtree(COPY, ignore_errors=True)
     os.makedirs(COPY)
-    for name in ("src", "tests", "Makefile", "build.ss"):
+    for name in ("src", "program", "tests", "Makefile", "build.ss"):
         path = os.path.join(ROOT, name)
         (shutil.copytree if os.path.isdir(path) else shutil.copy2)(path, os.path.join(COPY, name))
-    for name in ("host", "o2"):
+    for name in ("host", "net", "o2", "exe", "tests", "process"):
         shutil.copytree(os.path.join(ROOT, "build", name), os.path.join(COPY, "build", name))
     missed = 0
     for name, file, old, new, tests in FAULTS:
@@ -102,7 +139,7 @@ def main(arguments):
         for test in tests:
             passed, said = run(arguments, test)
             if not passed:
-                caught = (test, next((line for line in said.splitlines() if "FAIL in" in line or "ERROR in" in line), ""))
+                caught = (test, next((line for line in said.splitlines() if "FAIL in" in line or "ERROR in" in line or "FAIL  " in line), ""))
                 break
         print("%-60s %s" % (name, "caught by %s: %s" % caught if caught else "NOT CAUGHT"), flush=True)
         missed += not caught

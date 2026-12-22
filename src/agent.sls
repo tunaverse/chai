@@ -61,7 +61,8 @@
       [(agent patience)
        (check-agent 'close-agent agent)
        (check 'close-agent "a number of milliseconds" (count? patience) patience)
-       (stop-agent! agent patience)]))
+       (when (eq? (agent-stage agent) 'running) (stop-agent! agent patience))
+       (void)]))
 
   ;; Answers clients at the Unix socket PATH until one of them asks it to
   ;; stop, and gives stop, or stop-now when replies are not to be waited for;

@@ -326,7 +326,7 @@ def dies_at(a, die_at, text):
 def a_kill_at_each_step_of_a_change(a):
     if not os.path.exists(DIE):
         return "only on Linux"
-    moments = [("write", "before", 1), ("write", "half", 1), ("write", "after", 1), ("fsync", "before", 1), ("fsync", "after", 1),
+    moments = [("write", "half", 3), ("write", "before", 1), ("write", "half", 1), ("write", "after", 1), ("fsync", "before", 1), ("fsync", "after", 1),
                ("rename", "before", 1), ("rename", "after", 1), ("fsync", "after", 2), ("mkdir", "before", 8), ("mkdir", "after", 9)]
     linked = [("write", w, n) for n in (1, 2, 3) for w in ("half", "after")] + [("fsync", "after", 3)]
     text = script("m1", [tool("edit", path="f", old="one", new="1"), tool("edit", path="real/f", old="two", new="two and more")],
@@ -434,7 +434,10 @@ def a_client_that_has_tools(a):
     assert sorted(r[:2] for r in results(v.records)[1:]) == [("eval", "unknown"), ("look", "done")]
     w.go_on("s")
     until(w, v, lambda v: idle(v) and v.state["turn"] == 3)
-    # A cancel reaches it, and what it gives then has no effect.
+    # A cancel reaches it, on the newer of two connections, and what it gives then has no effect.
+    old, c = c, a.client(instance="editor", run="2")
+    old.close()
+    time.sleep(0.2)
     w.call("send", session="s", text=script("m3", [tool("eval", x=3), tool("look", x=3)]))
     ids = {called(c)["call"], called(c)["call"]}
     w.call("cancel", session="s", turn=3)
@@ -535,7 +538,9 @@ def what_is_asked_wrongly(a):
     refused(-32602, c, "send", session="s", text="x", mode="later")
     refused(-32602, c, "send", session="s", parts=[{"type": "image", "media-type": "image/png", "data": "!!!!"}])
     refused(-32602, c, "send", session="s", parts=[{"type": "image", "media-type": "image/png", "data": "AAAA"}])
-    refused(-32602, c, "send", session="s", parts=[{"type": "image", "media-type": "image/png", "file": "../sessions.db"}])
+    open(a.work + "/p.png", "wb").write(picture(7))
+    outside = os.path.relpath(a.work + "/p.png", c.hello["files"])
+    refused(-32602, c, "send", session="s", parts=[{"type": "image", "media-type": "image/png", "file": outside}])
     refused(3, c, "answer", session="s", id="x", value="allow")
     refused(3, c, "move", session="s", to="x", **{"from": "y"})
     refused(3, c, "label", session="s", id="x", text="y")
