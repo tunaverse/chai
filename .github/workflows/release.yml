@@ -1,0 +1,77 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+  # Builds and checks each program without publishing it.
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    # An old system, so that the program runs on any glibc from 2.34 on.
+    container: ${{ matrix.container }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - {name: linux-x86-64, runner: ubuntu-24.04, container: 'almalinux:9'}
+          - {name: linux-arm64, runner: ubuntu-24.04-arm, container: 'almalinux:9'}
+          - {name: macos-arm64, runner: macos-26}
+          - {name: macos-x86-64, runner: macos-26-intel}
+    steps:
+      # Without git, checkout gives no submodules.
+      - if: runner.os == 'Linux'
+        run: |
+          dnf -y install epel-release
+          dnf -y --enablerepo=crb install git gcc make binutils cmake pkgconf-pkg-config perl unzip openssl-devel zlib-devel brotli-devel libzstd-devel ncurses-devel
+      - if: runner.os == 'macOS'
+        run: brew install pkgconf openssl@3 brotli zstd
+      - uses: actions/checkout@v7
+        with:
+          path: chai
+      - uses: ./chai/.github/actions/libraries
+      # setup-chez-scheme's build is made for the runner's own system.
+      - name: Chez
+        run: |
+          curl -fsSL https://github.com/cisco/ChezScheme/releases/download/v10.4.1/csv10.4.1.tar.gz | tar xz
+          cd csv10.4.1
+          ./configure --threads --installprefix="$HOME/chez" --disable-x11
+          ZUO_JOBS=$(getconf _NPROCESSORS_ONLN) make
+          make install
+      - run: make deps program SCHEME="$HOME/chez/bin/scheme"
+        working-directory: chai
+      # A tag names the version that the program says it has.
+      - name: Check
+        run: |
+          version=$(chai/build/bin/chai version)
+          echo "$version"
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$version" = "chai ${GITHUB_REF_NAME#v}" ]
+      - run: tar czf "chai-${{ matrix.name }}.tar.gz" -C chai/build/bin chai
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chai-${{ matrix.name }}
+          path: chai-${{ matrix.name }}.tar.gz
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd assets
+          sha256sum chai-*.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Chai $GITHUB_REF_NAME" --notes "" chai-*.tar.gz SHA256SUMS

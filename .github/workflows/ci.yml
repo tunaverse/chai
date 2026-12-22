@@ -18,53 +18,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           path: chai
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-ai
-          ref: 9d6c968ea5705580d1e61e13cbf0ed3e9fd36d10
-          path: chez-ai
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-json
-          ref: b88db9123ec1eb03fe6af34d08113b532605a074
-          path: chez-json
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-sqlite
-          ref: c5ee17958d4e4f8447495032afb49a6f419c308a
-          path: chez-sqlite
-          submodules: recursive
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-digest
-          ref: e013f7438de39679dffd3fca2e344b9e22ae3b5a
-          path: chez-digest
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-host
-          ref: ead147b259339a2652c8be69e8106c33d3f6b0e9
-          path: chez-host
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-net
-          ref: c72ab5df0f71de8a6f8c0be08e9fcfe96ac7cb81
-          path: chez-net
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-process
-          ref: 245977997d6b230bb67fe4e01e410cf7ebe7e75d
-          path: chez-process
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-test
-          ref: 0b4c95f0722ae00eb52c41c71381aa067e06e546
-          path: chez-test
-      - uses: actions/checkout@v7
-        with:
-          repository: jaybonthius/chez-libcurl
-          ref: eb996d483c1da68de97d544a99c25cd7004afbf8
-          path: chez-libcurl
-          submodules: recursive
+      - uses: ./chai/.github/actions/libraries
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update

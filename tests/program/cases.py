@@ -92,6 +92,7 @@ def starting_and_stopping(a):
     assert r.returncode == 2 and "no such session: none" in r.stderr, r
     assert not a.answers()
     assert a.command("nonsense").returncode == 2
+    assert a.command("--version").stdout == "chai %s\n" % c.hello["version"]
 
 
 @case

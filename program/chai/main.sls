@@ -3,7 +3,7 @@
   (import (chezscheme) (json) (ai) (chai engine) (chai plugin) (chai engine json)
     (chai engine apart)
     (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file! random-id)
-    (only (chai engine fetched) update-plugins!)
+    (only (chai engine fetched) update-plugins!) (only (chai engine rpc) program-version)
     (only (chai engine registry) make-registry call-with-registry registry-problem)
     (only (chai engine opening) start-engine!)
     (only (chai engine store) open-store close-store! storage)
@@ -19,6 +19,7 @@
        chai export SESSION  a session's records, one JSON object on a line
        chai import FILE     makes a session of what export wrote, and prints its id
        chai update          fetches what is new of the plugins that init.ss uses
+       chai version
 ")
 
   (define (say text)
@@ -256,6 +257,7 @@
       [(and (= (length arguments) 2) (string=? (car arguments) "import")) (import-session program (cadr arguments))]
       [(is? "update") (update)]
       [(is? "serve") (exit (serve))]
+      [(or (is? "version") (is? "--version")) (printf "chai ~a\n" program-version)]
       [(or (is? "help") (is? "--help")) (display usage)]
       [else (display usage (console-error-port)) (exit 2)]))
 
