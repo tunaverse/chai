@@ -215,9 +215,13 @@ class Agent:
         """The process groups of the commands that have not ended."""
         found = []
         for folder, _, files in os.walk(os.path.join(self.data, "calls")):
-            if "pid" in files and not open(os.path.join(folder, "status")).read().strip():
-                pid = open(os.path.join(folder, "pid")).read().strip()
-                if pid:
+            # The agent can have died while it made this folder, or took it away.
+            if {"pid", "status"} <= set(files):
+                try:
+                    pid, status = (open(os.path.join(folder, name)).read().strip() for name in ("pid", "status"))
+                except FileNotFoundError:
+                    continue
+                if pid and not status:
                     found.append(int(pid))
         return found
 
