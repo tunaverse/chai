@@ -1,0 +1,151 @@
+(import (chezscheme) (test) (support) (scripted) (ai) (agent) (agent plugin)
+  (only (ai format) request-messages request-tools))
+
+(define long (make-string 3000 #\a))
+(define echo (tool "echo" (lambda (call) (done long))))
+
+(define-syntax with-script
+  (syntax-rules ()
+    [(_ (script agent session) (lines summary ...) (add ...) body ...)
+     (let ([script (make-script lines summary ...)])
+       (call-with-test-agent (scripted-plugins script add ...)
+         (lambda (agent session) body ...)))]))
+
+(define (contexts agent s) (map (lambda (b) (get b "why")) (bodies agent s "context-opened")))
+(define (last-reason agent s) (get (last-body agent s "turn-ended") "reason"))
+
+(define history
+  '(("one" ((call "echo")) "first") ("two" ((call "echo")) "second") ("three" "third")))
+
+(define (summary-text script)
+  (exists
+    (lambda (r)
+      (let ([said (car (shown r))]) (and (string? said) (contains? said "Summarise the conversation") said)))
+    (script-requests script)))
+
+(test "compacting sends the older part as text, without tools, and keeps the rest"
+  (with-script (script agent s) (history) (echo)
+    (say agent s "one" "two" "three")
+    (compact! agent s)
+    (wait agent s)
+    (check-equal? '("start" "compaction") (contexts agent s))
+    (let ([asked (car (script-requests script))] [text (summary-text script)])
+      (check-equal? '() (request-tools asked))
+      (check-equal? 1 (length (request-messages asked)))
+      (check (contains? text "[User]: one\n\n[Agent calls echo]: {}\n\n[Result of echo]: aaa"))
+      (check (contains? text "[1000 characters left out]"))
+      (check (not (contains? text "third"))))
+    (say agent s "four")
+    (let ([sent (shown (car (script-requests script)))])
+      (check-equal? "Summary of the conversation so far:\nSUMMARY" (car sent))
+      (check (not (member "one" sent)))
+      (check (member '(reply "third") sent))
+      ;; A result never comes without its call.
+      (let loop ([before #f] [rest sent])
+        (when (pair? rest)
+          (when (and (pair? (car rest)) (eq? (caar rest) 'result))
+            (check (and (pair? before) (member "echo" before))))
+          (loop (car rest) (cdr rest)))))))
+
+(test "a second compaction covers the first one's summary and not what that had covered"
+  (with-script (script agent s) (history) (echo)
+    (say agent s "one" "two" "three")
+    (compact! agent s)
+    (wait agent s)
+    (say agent s "four" "five")
+    (forget-requests! script)
+    (compact! agent s)
+    (wait agent s)
+    (let ([text (summary-text script)])
+      (check (contains? text "SUMMARY"))
+      (check (not (contains? text "[User]: one"))))))
+
+(test "a conversation too long is compacted once, and then the turn goes on"
+  (with-script (script agent s)
+    ((append history '(("big" ((tries ((fail too-long "too long" #f)) "it fits"))))))
+    (echo)
+    (say agent s "one" "two" "three" "big")
+    (check-equal? "it fits" (last-reply agent s))
+    (check-equal? "done" (last-reason agent s))
+    (check-equal? '("start" "compaction") (contexts agent s))
+    (say agent s "one more")
+    (check-equal? "ok one more" (last-reply agent s))))
+
+(test "when compacting does not help, the turn fails"
+  (with-script (script agent s) ((append history '(("big" ((fail too-long "too long" #f)))))) (echo)
+    (say agent s "one" "two" "three" "big")
+    (check-equal? "failed" (last-reason agent s))
+    (check-equal? '("start" "compaction") (contexts agent s))))
+
+(define (check-nothing-changed how summary tries)
+  (test (string-append "a summary that " how " changes nothing")
+    (with-script (script agent s) (history summary) (echo)
+      (say agent s "one" "two" "three")
+      (compact! agent s)
+      (wait agent s)
+      (check-equal? "failed" (last-reason agent s))
+      (check-equal? '("start") (contexts agent s))
+      (check-equal? tries
+        (length (filter (lambda (b) (equal? (get b "purpose") "summary")) (bodies agent s "model-started"))))
+      (say agent s "four")
+      (check-equal? "one" (car (shown (car (script-requests script))))))))
+
+(check-nothing-changed "is cut" '("half" (stop length)) 1)
+(check-nothing-changed "is empty" '("") 4)
+(check-nothing-changed "fails" '((fail bad-request "no" #f)) 1)
+(check-nothing-changed "calls a tool" '((call "echo")) 1)
+
+(test "what a summary used is counted, even one that was cut"
+  (with-script (script agent s) (history '("half" (stop length))) (echo)
+    (say agent s "one" "two" "three")
+    (let ([before (get (vector-ref (get (session-state agent s) "spent") 0) "output")])
+      (compact! agent s)
+      (wait agent s)
+      (check-equal? (+ before 5) (get (vector-ref (get (session-state agent s) "spent") 0) "output")))))
+
+(test "a cancel stops the compacting, and a message sent meanwhile comes after it"
+  (with-script (script agent s) (history '((slowly 200 5))) (echo)
+    (say agent s "one" "two" "three")
+    (compact! agent s)
+    (eventually "it compacts" (lambda () (equal? "compacting" (get (session-state agent s) "reason"))))
+    (cancel-turn! agent s)
+    (wait agent s)
+    (check-equal? "cancelled" (last-reason agent s))
+    (check-equal? '("start") (contexts agent s))
+    (compact! agent s)
+    (eventually "it compacts" (lambda () (equal? "compacting" (get (session-state agent s) "reason"))))
+    (send! agent s "four")
+    (wait agent s)
+    (check-equal? '("start" "compaction") (contexts agent s))
+    (check-equal? "ok four" (last-reply agent s))))
+
+(test "compacting after a failed turn does not ask for the reply, which can still be asked for"
+  (with-script (script agent s)
+    ((append history '(("bad" ((tries ((fail quota "no money" #f)) "paid")))))) (echo)
+    (say agent s "one" "two" "three" "bad")
+    (compact! agent s)
+    (wait agent s)
+    (check-equal? "third" (last-reply agent s))
+    (continue! agent s)
+    (wait agent s)
+    (check-equal? "paid" (last-reply agent s))))
+
+(test "the prompt's sections are read when a context opens, and one that goes wrong is left out"
+  (let ([what "first"])
+    (with-script (script agent s) (history)
+      (echo
+       (lambda ()
+         (register-prompt-section! "what" (lambda (session) what))
+         (register-prompt-section! "none" (lambda (session) #f))
+         (register-prompt-section! "bad" (lambda (session) (car 1)))))
+      (say agent s "one")
+      (check-equal? '#("first") (get (last-body agent s "context-opened") "system"))
+      (check (contains? (vector-ref (get (last-body agent s "context-opened") "problems") 0) "\"bad\""))
+      (set! what "second")
+      (say agent s "two")
+      (check-equal? '#("first") (get (last-body agent s "context-opened") "system"))
+      (reload! agent s)
+      (say agent s "three")
+      (check-equal? '("start" "reload") (contexts agent s))
+      (check-equal? '#("second") (get (last-body agent s "context-opened") "system"))
+      (check-equal? "one" (car (shown (car (script-requests script))))))))

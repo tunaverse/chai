@@ -1,0 +1,487 @@
+(import (chezscheme) (test) (support) (scripted) (ai) (agent) (agent plugin)
+  (only (ai format) request-system) (only (agent system) pause! path-join) (only (agent json) items))
+
+(define gone-back "were not changed back")
+
+(define (sent script) (shown (car (script-requests script))))
+;; Without what the model was told of moves.
+(define (said script)
+  (map (lambda (m) (if (and (pair? m) (eq? (car m) 'told)) 'told m)) (sent script)))
+
+(define act (tool "act" (lambda (call) (intend! call '()) (done "acted"))))
+(define look (tool "look" (lambda (call) (done "looked"))))
+
+(define-syntax with-script
+  (syntax-rules ()
+    [(_ (script agent session) (lines summary ...) (add ...) body ...)
+     (let ([script (make-script lines summary ...)])
+       (call-with-test-agent (scripted-plugins script add ...)
+         (lambda (agent session) body ...)))]))
+
+(define (end agent s) (get (session-state agent s) "end"))
+(define (turn agent s) (get (session-state agent s) "turn"))
+(define (reason agent s) (get (session-state agent s) "last-turn" "reason"))
+(define (words messages) (map (lambda (m) (apply string-append (map text-content (filter text? m)))) messages))
+
+;; Moves, waits, and gives how it moved and what the user is to say again.
+(define (go agent s to . more)
+  (let-values ([(moved messages) (apply move! agent s to more)])
+    (wait agent s)
+    (cons moved (words messages))))
+
+(test "choosing what the user said goes to just before it, and gives it back to edit"
+  (let ([agent-box #f])
+    (with-script (script agent s) (`(("m1" ((call "queue")) "one")))
+      ((tool "queue"
+         (lambda (call)
+           (send! agent-box "s" "m2" 'steer)
+           (send! agent-box "s" (list (make-text "m3") (make-image "image/png" (tiny-png 3))) 'steer)
+           (done "x")))
+       (hook 'before-request "day" (lambda (session) "It is Monday.")))
+      (set! agent-box agent)
+      (say agent s "m0" "m1")
+      ;; Those taken together come back together, images included.
+      (let-values ([(moved messages) (move! agent s (said-id agent s "m3"))])
+        (check-equal? 'now moved)
+        (check-equal? '("m2" "m3") (words messages))
+        (check (image? (cadr (cadr messages)))))
+      ;; What the program told the model stays before the place.
+      (check-equal? "instruction"
+        (get (find (lambda (r) (equal? (get r "id") (get (record-of agent s "moved") "parent"))) (records agent s))
+          "type"))
+      (say agent s "n")
+      (check-equal? '(told "m0" (reply "ok m0") told "m1" (reply "" "queue") (result "x" #f) told told "n")
+        (said script))
+      (check-equal? '(now "m1") (go agent s (said-id agent s "m1")))
+      (check-equal? 'out-of-date (call-refused (lambda () (move! agent s "no such")))))))
+
+(test "choosing the first message gives an empty conversation in the context there was"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1")
+    (check-equal? '(now "m0") (go agent s (said-id agent s "m0")))
+    (check-equal? (get (record-of agent s "context-opened") "id") (get (record-of agent s "moved") "parent"))
+    (say agent s "n")
+    (check-equal? '("n") (sent script))
+    (check-equal? 1 (count-of "context-opened" agent s))))
+
+(test "choosing a reply or a result continues after it, and never between a call and its result"
+  (with-script (script agent s) ('(("m0" ((call "act") (call "act")) ((call "act")) "end"))) (act)
+    (say agent s "m0" "m1")
+    (let ([second (get (record-of agent s "tool-result" 1) "id")])
+      (for-each
+        (lambda (chosen)
+          (check (memq (car (go agent s chosen)) '(now nowhere)))
+          (check-equal? second (get (record-of agent s "moved") "parent")))
+        (list (get (record-of agent s "message" 0) "id") (get (record-of agent s "tool-result" 0) "id") second
+          (get (record-of agent s "tool-started" 0) "id"))))
+    (go agent s (get (record-of agent s "message" 2) "id"))
+    (say agent s "n")
+    (check-equal?
+      '("m0" (reply "" "act" "act") (result "acted" #f) (result "acted" #f) (reply "" "act") (result "acted" #f)
+        (reply "end") "n")
+      (sent script))))
+
+(test "a question can be asked again for another answer"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1")
+    (go agent s (get (record-of agent s "model-started" 0) "id"))
+    (continue! agent s)
+    (wait agent s)
+    (check-equal? '("m0") (sent script))
+    (check-equal? 3 (count-of "message" agent s))))
+
+(test "choosing where one is does nothing"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1")
+    (let ([n (length (records agent s))])
+      (check-equal? '(nowhere) (go agent s (end agent s)))
+      (check-equal? '(nowhere) (go agent s (get (record-of agent s "message") "id")))
+      (go agent s (said-id agent s "m1"))
+      (check-equal? '(nowhere "m1") (go agent s (said-id agent s "m1")))
+      (check-equal? (+ n 1) (length (records agent s))))))
+
+(test "a move can be undone, and nothing is rewritten"
+  (with-script (script agent s) ('(("m1" ((call "act")) "one"))) (act)
+    (say agent s "m0" "m1" "m2" "m3")
+    (let ([before (records agent s)] [old-end (end agent s)] [old (sent script)])
+      (go agent s (said-id agent s "m3"))
+      (go agent s (said-id agent s "m1"))
+      (say agent s "n")
+      (let ([other-end (end agent s)])
+        (go agent s old-end)
+        (check-equal? before (list-head (records agent s) (length before)))
+        (say agent s "m4")
+        (check-equal? (append old '((reply "ok m3") "m4")) (sent script))
+        (go agent s other-end)
+        (say agent s "n2")
+        (check-equal? '("m0" (reply "ok m0") told "n" (reply "ok n") "n2") (said script))))))
+
+(test "a summary of the branch left is put where the conversation goes on, and paid for"
+  (with-script (script agent s) ('(("m1" ((call "act")) "one"))) (act)
+    (say agent s "m0" "m1")
+    (let ([before (get (vector-ref (get (session-state agent s) "spent") 0) "output")])
+      (check-equal? '(after-summary "m1") (go agent s (said-id agent s "m1") #f #t))
+      (check-equal? "SUMMARY" (get (last-body agent s "moved") "summary"))
+      (check-equal? 5 (get (last-body agent s "moved") "usage" "output"))
+      (check-equal? (+ before 5) (get (vector-ref (get (session-state agent s) "spent") 0) "output")))
+    (say agent s "n")
+    (let ([told (cadr (caddr (sent script)))])
+      (check (contains? told gone-back))
+      (check (contains? told "SUMMARY")))
+    (check-equal? '("m0" (reply "ok m0") told "n") (said script))))
+
+(define (left script) (car (sent script)))
+
+(test "a summary covers what is left back to where the branches part, and no further"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1" "m2")
+    (let ([first (end agent s)])
+      (go agent s (said-id agent s "m2") #f #t)
+      (check (contains? (left script) "[User]: m2"))
+      (check (not (contains? (left script) "[User]: m1")))
+      (say agent s "n")
+      (go agent s (said-id agent s "m1") #f "Only the names of files.")
+      (check (contains? (left script) "Only the names of files."))
+      (check (contains? (left script) "[User]: n"))
+      ;; What had been summarised goes on in the next summary.
+      (check (contains? (left script) "SUMMARY"))
+      (say agent s "p")
+      (go agent s first #f #t)
+      (check (contains? (left script) "[User]: p"))
+      (check (not (contains? (left script) "[User]: m1"))))))
+
+(define (check-moves-nothing how summary)
+  (test (string-append "a summary that " how " moves nothing")
+    (with-script (script agent s) ('() summary) ()
+      (say agent s "m0" "m1")
+      (let ([here (end agent s)])
+        (check-equal? 'after-summary (car (go agent s (said-id agent s "m1") #f #t)))
+        (check-equal? "failed" (reason agent s))
+        (check-equal? 0 (count-of "moved" agent s))
+        (say agent s "m2")
+        (check-equal? '("m0" (reply "ok m0") "m1" (reply "ok m1") "m2") (sent script))))))
+(check-moves-nothing "fails" '((fail bad-request "no" #f)))
+(check-moves-nothing "is cut" '("half" (stop length)))
+(check-moves-nothing "is empty" '(""))
+(check-moves-nothing "calls a tool" '((call "act")))
+
+(define (moving? agent s) (equal? "moving" (get (session-state agent s) "reason")))
+
+(test "a cancelled summary moves nothing"
+  (with-script (script agent s) ('() '((slowly 500 5))) ()
+    (say agent s "m0" "m1")
+    (move! agent s (said-id agent s "m1") #f #t)
+    (eventually "it moves" (lambda () (moving? agent s)))
+    (cancel-turn! agent s)
+    (wait agent s)
+    (check-equal? "cancelled" (reason agent s))
+    (check-equal? 0 (count-of "moved" agent s))))
+
+(test "nobody moves while the session works, or from an end that is no longer the end"
+  (with-script (script agent s) ('(("m2" ((slowly 200 5)))) '((slowly 40 5))) ()
+    (say agent s "m0" "m1")
+    (let ([to (said-id agent s "m1")] [old (end agent s)])
+      (send! agent s "m2")
+      (eventually "it replies" (lambda () (equal? "replying" (get (session-state agent s) "reason"))))
+      (check-equal? 'working (call-refused (lambda () (move! agent s to))))
+      (cancel-turn! agent s)
+      (wait agent s)
+      (check-equal? 'out-of-date (call-refused (lambda () (move! agent s to old))))
+      (move! agent s to #f #t)
+      (eventually "it moves" (lambda () (moving? agent s)))
+      (check-equal? 'working (call-refused (lambda () (move! agent s to))))
+      (check-equal? 'out-of-date (call-refused (lambda () (compact! agent s))))
+      (wait agent s)
+      (check-equal? 1 (count-of "moved" agent s)))))
+
+(test "a message sent during a summary goes to the new place"
+  (with-script (script agent s) ('() '((slowly 60 5))) ()
+    (say agent s "m0" "m1")
+    (move! agent s (said-id agent s "m1") #f #t)
+    (send! agent s "n")
+    (send! agent s "n2" 'steer)
+    (wait agent s)
+    (check-equal? '("m0" (reply "ok m0") told "n" "n2") (said script))))
+
+(test "when the move fails such a message waits, for the user to go on or to move again"
+  (for-each
+    (lambda (go-on)
+      (with-script (script agent s) ('() '((slowly 20 5) (fail bad-request "no" #f))) ()
+        (say agent s "m0" "m1")
+        (move! agent s (said-id agent s "m1") #f #t)
+        (send! agent s "n")
+        (check-equal? 'waiting (wait agent s))
+        (check (contains? (get (session-state agent s) "reason") "the move failed"))
+        (case go-on
+          [(continue) (continue! agent s)]
+          [(move) (move! agent s (said-id agent s "m1"))]
+          [else (take-back! agent s)])
+        (check-equal? 'idle (wait agent s))
+        (check-equal?
+          (case go-on
+            [(continue) '("m0" (reply "ok m0") "m1" (reply "ok m1") "n")]
+            [(move) '("m0" (reply "ok m0") "n")]
+            [else #f])
+          (and (not (eq? go-on 'take-back)) (sent script)))))
+    '(continue move take-back)))
+
+(test "a cancel first, and then a move, whatever the turn waited for"
+  (with-script (script agent s) ('(("m1" ((call "look")) "one"))) (look (hook 'before-tool "asks" (lambda (call) (ask "?"))))
+    (say agent s "m0")
+    (send! agent s "m1")
+    (wait agent s)
+    (check-equal? 'working (call-refused (lambda () (move! agent s (said-id agent s "m0")))))
+    (send! agent s "m2")
+    (check-equal? '("m2") (words (cancel-turn! agent s)))
+    (wait agent s)
+    (check-equal? '(now "m1") (go agent s (said-id agent s "m1")))
+    ;; It was taken back, so it was never part of the conversation.
+    (check-equal? 'out-of-date (call-refused (lambda () (move! agent s (said-id agent s "m2")))))
+    (say agent s "n")
+    ;; Nothing ran, so there is nothing to tell.
+    (check-equal? '("m0" (reply "ok m0") "n") (sent script))))
+
+(test "a move asks the model nothing, and only a continue goes on from inside a turn"
+  (with-script (script agent s) ('(("m0" ((call "look")) ((call "look")) "end"))) (look)
+    (say agent s "m0" "m1")
+    (let ([asked (length (script-requests script))])
+      (go agent s (get (record-of agent s "tool-result" 0) "id"))
+      (pause! 50)
+      (check-equal? asked (length (script-requests script)))
+      (check (not (get (session-state agent s) "open"))))
+    (continue! agent s)
+    (wait agent s)
+    (check-equal? "end" (last-reply agent s))
+    (go agent s (said-id agent s "m1"))
+    (check-equal? 'out-of-date (call-refused (lambda () (continue! agent s))))))
+
+(test "settings, the name and the queue's turn number stay as they are now"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1")
+    (change-settings! agent s '((model . "m2") (effort . high) (name . "One")))
+    (say agent s "m2")
+    (let ([turns (turn agent s)])
+      (go agent s (said-id agent s "m1"))
+      (check-equal? (+ turns 1) (turn agent s)))
+    (check-equal? '("m2" "high" "One")
+      (map (lambda (name) (get (session-state agent s) "settings" name)) '("model" "effort" "name")))
+    (say agent s "n")
+    ;; On this branch the model was not told of the effort yet.
+    (check-equal? '("m0" (reply "ok m0") (effort high) "n") (sent script))))
+
+(test "a compaction belongs to its branch"
+  (let ([long (make-string 2000 #\b)])
+    (with-script (script agent s) (`(("m0" ,long) ("m1" ,long) ("m2" ,long))) ()
+      (say agent s "m0" "m1" "m2")
+      (compact! agent s)
+      (wait agent s)
+      (say agent s "m3")
+      (let ([after (sent script)] [here (end agent s)])
+        (check-equal? "Summary of the conversation so far:\nSUMMARY" (car after))
+        (go agent s (said-id agent s "m2"))
+        (say agent s "n")
+        (check-equal? `("m0" (reply ,long) "m1" (reply ,long) "n") (sent script))
+        (go agent s here)
+        (say agent s "m4")
+        (check-equal? (append after '((reply "ok m3") "m4")) (sent script))))))
+
+(define (labels agent s)
+  (filter cdr (map (lambda (n) (cons (get n "id") (get n "label"))) (vector->list (get (session-tree agent s) "nodes")))))
+
+(test "labels are set, changed and taken away, stay on every branch, and are not sent"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1")
+    (let ([m0 (said-id agent s "m0")] [m1 (said-id agent s "m1")])
+      (label! agent s m0 "LABEL a")
+      (label! agent s m0 "LABEL b")
+      (label! agent s m1 "LABEL c")
+      (label! agent s m1 #f)
+      (check-equal? (list (cons m0 "LABEL b")) (labels agent s))
+      (check-equal? 'out-of-date (call-refused (lambda () (label! agent s "none" "x"))))
+      (label! agent s m1 "LABEL d")
+      (go agent s m1)
+      (say agent s "n")
+      (check-equal? (list (cons m0 "LABEL b") (cons m1 "LABEL d")) (labels agent s))
+      (check (not (exists (lambda (m) (and (string? m) (contains? m "LABEL"))) (sent script)))))))
+
+(test "a client can draw the whole tree, and choose any part of it"
+  (with-script (script agent s) ('(("m0" ((call "look")) "zero"))) (look)
+    (say agent s "m0" "m1")
+    (for-each (lambda (text) (go agent s (said-id agent s "m1")) (say agent s text)) '("n0" "n1" "n2"))
+    (let* ([tree (session-tree agent s)] [nodes (vector->list (get tree "nodes"))])
+      (define (children id) (filter (lambda (n) (equal? (get n "parent") id)) nodes))
+      (check-equal? '("m0") (map (lambda (n) (get n "text")) (children #f)))
+      (check-equal? '("user-message" "message" "tool-result" "message")
+        (map (lambda (n) (get n "type")) (list-head nodes 4)))
+      (check-equal? '#("look") (get (cadr nodes) "calls"))
+      (check-equal? '("m1" "n0" "n1" "n2")
+        (map (lambda (n) (get n "text")) (children (get (cadddr nodes) "id"))))
+      (check-equal? (get (record-of agent s "message") "id") (get tree "at"))
+      (for-each (lambda (n) (go agent s (get n "id"))) nodes))))
+
+(define (texts records)
+  (fold-right
+    (lambda (r rest)
+      (if (equal? (get r "type") "user-message")
+          (cons (get (vector-ref (get r "body" "parts") 0) "text") rest)
+          rest))
+    '() records))
+
+(test "history follows the branch, page by page"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1" "m2" "m3")
+    (let ([old (end agent s)])
+      (define (whole from limit)
+        (let loop ([end from] [found '()])
+          (let-values ([(records before) (session-history agent s end limit)])
+            (check (<= (length records) (* 2 limit)))
+            (if before (loop before (append records found)) (append records found)))))
+      (go agent s (said-id agent s "m2"))
+      (say agent s "n0" "n1")
+      (for-each
+        (lambda (limit)
+          (check-equal? '("m0" "m1" "n0" "n1") (texts (whole #f limit)))
+          (check-equal? '("m0" "m1" "m2" "m3") (texts (whole old limit))))
+        '(1 3 7 1000)))))
+
+(test "a plugin's data follows the branch, in a fork too"
+  (let ([note (tool "note"
+                (lambda (call)
+                  (let* ([session (call-session call)] [old (or (plugin-data session "notes") "")])
+                    (save-plugin-data! session "notes" (string-append old (call-argument call "text")))
+                    (done (plugin-data session "notes")))))])
+    (with-script (script agent s)
+      ('(("a" ((call "note" ("text" . "a")))) ("b" ((call "note" ("text" . "b"))))
+         ("c" ((call "note" ("text" . "c")))) ("d" ((call "note" ("text" . "d"))))))
+      (note)
+      (say agent s "a" "b")
+      (go agent s (said-id agent s "b"))
+      (say agent s "c")
+      (check-equal? '("a" "ab" "ac") (map caddr (results agent s)))
+      (let-values ([(fork messages) (fork-session! agent s (said-id agent s "b"))])
+        (check-equal? '("b") (words messages))
+        (say agent fork "d")
+        (check-equal? "ad" (caddr (car (reverse (results agent fork)))))))))
+
+(test "files stay as they are, and the model is told so once on each branch"
+  (with-script (script agent s) ('(("m1" ((call "act")) "one"))) (act)
+    (say agent s "m0" "m1" "m2")
+    ;; Nothing was changed after this place.
+    (go agent s (said-id agent s "m2"))
+    (check (not (get (last-body agent s "moved") "told")))
+    (go agent s (said-id agent s "m1"))
+    (check (contains? (get (last-body agent s "moved") "told") gone-back))
+    (say agent s "n" "n2")
+    (check-equal? '("m0" (reply "ok m0") told "n" (reply "ok n") "n2") (said script))
+    ;; Before the place where it was told, it must be told again.
+    (go agent s (said-id agent s "m0"))
+    (say agent s "o")
+    (check-equal? '(told "o") (said script))
+    ;; So must a fork from there, and a move in the fork, which has not the
+    ;; change itself.
+    (let-values ([(fork messages) (fork-session! agent s (said-id agent s "m1"))])
+      (say agent fork "p")
+      (check-equal? '("m0" (reply "ok m0") told "p") (said script))
+      (go agent fork (said-id agent fork "m0"))
+      (say agent fork "q")
+      (check-equal? '(told "q") (said script)))))
+
+(define (path-records agent s id)
+  (let ([all (records agent s)])
+    (let loop ([id id] [path '()])
+      (if id
+          (let ([r (find (lambda (r) (equal? (get r "id") id)) all)]) (loop (get r "parent") (cons r path)))
+          path))))
+(define (without-n records) (map (lambda (r) (remp (lambda (f) (equal? (car f) "n")) r)) records))
+
+(test "a fork copies one branch, with its labels, settings and compaction, and spends for itself"
+  (let ([long (make-string 2000 #\b)])
+    (with-script (script agent s) (`(("m0" ,long) ("m1" ((call "act")) ,long) ("m2" ,long) ("n1" ((call "act")) "n"))) (act)
+      (say agent s "m0" "m1" "m2")
+      (compact! agent s)
+      (wait agent s)
+      (say agent s "m3")
+      (let ([old (end agent s)])
+        (label! agent s (said-id agent s "m3") "here")
+        (label! agent s (said-id agent s "m0") "start")
+        (go agent s (said-id agent s "m1") #f #t)
+        (say agent s "n1" "n2")
+        (label! agent s (said-id agent s "n2") "other")
+        (change-settings! agent s '((name . "N")))
+        (for-each
+          (lambda (at labels text)
+            (define id (string-append "f" (car labels) (number->string (length text))))
+            (let-values ([(fork messages) (fork-session! agent s at id)])
+              (check-equal? text (words messages))
+              (let* ([copy (records agent fork)] [forked (car (reverse copy))] [place (get forked "parent")])
+                (check-equal? "forked" (get forked "type"))
+                (check-equal? (iota (length copy)) (map (lambda (r) (- (get r "n") 1)) copy))
+                (check-equal? (without-n (path-records agent s place)) (without-n (path-records agent fork place)))
+                (check-equal? labels
+                  (sort string<? (map (lambda (b) (get b "text")) (bodies agent fork "label"))))
+                (check-equal? "N" (get (session-state agent fork) "settings" "name"))
+                (check-equal? '#() (get (session-state agent fork) "spent")))
+              (say agent fork "p")
+              (check-equal? "ok p" (last-reply agent fork))
+              (go agent fork (said-id agent fork "m0"))
+              (say agent fork "q")
+              (let-values ([(again messages) (fork-session! agent fork)])
+                (say agent again "r")
+                (check-equal? '(told "q" (reply "ok q") "r") (said script)))))
+          (list #f old (said-id agent s "n2")) '(("other" "start") ("here" "start") ("start")) '(() () ("n2")))
+        (delete-session! agent s)
+        (say agent "fother0" "alone")
+        (check-equal? "ok alone" (last-reply agent "fother0"))))))
+
+(test "a session can be forked at a place behind it while it works, and not inside a call"
+  (define-gate open! wait-at)
+  (with-script (script agent s) ('(("m1" ((call "waits")) "one"))) ((tool "waits" (lambda (call) (wait-at) (done "x"))))
+    (say agent s "m0")
+    (let ([behind (end agent s)])
+      (send! agent s "m1")
+      (eventually "it runs" (lambda () (equal? "tools" (get (session-state agent s) "reason"))))
+      (check-equal? 'out-of-date (call-refused (lambda () (fork-session! agent s))))
+      (let-values ([(fork messages) (fork-session! agent s behind)])
+        (say agent fork "p")
+        (check-equal? '("m0" (reply "ok m0") "p") (sent script))))
+    (open!)
+    (wait agent s)))
+
+(test "a session without a word can be forked"
+  (with-script (script agent s) ('()) ()
+    (let-values ([(fork messages) (fork-session! agent s)])
+      (say agent fork "p")
+      (check-equal? '("p") (sent script)))))
+
+(test "the prompt stays the same across moves, in the one context"
+  (with-script (script agent s) ('()) ((lambda () (register-prompt-section! "time" (lambda (session) (gensym->unique-string (gensym))))))
+    (say agent s "m0" "m1" "m2")
+    (for-each (lambda (m) (go agent s (said-id agent s m)) (say agent s "n")) '("m2" "m1" "m0"))
+    (check-equal? 1 (count-of "context-opened" agent s))
+    (let ([systems (map request-system (script-requests script))])
+      (check (for-all (lambda (system) (equal? system (car systems))) systems)))))
+
+(test "a move asked for twice is made once"
+  (with-script (script agent s) ('()) ()
+    (say agent s "m0" "m1" "m2")
+    (let ([old (end agent s)] [m0 (said-id agent s "m0")] [m1 (said-id agent s "m1")])
+      (check-equal? '(now "m1") (go agent s m1 old #f "r1"))
+      (say agent s "n")
+      (check-equal? '(now "m1") (go agent s m1 old #f "r1"))
+      (let ([here (end agent s)])
+        (check-equal? '(after-summary "m0") (go agent s m0 here #t "r2"))
+        (check-equal? '(after-summary "m0") (go agent s m0 here #t "r2")))
+      (check-equal? 2 (count-of "moved" agent s))
+      (check-equal? 1 (count-of "summary-asked" agent s)))))
+
+(test "a cancel or a continue that comes after a move stops and starts nothing"
+  (with-script (script agent s) ('(("m0" ((fail quota "no" #f))) ("n" ((slowly 20 5))))) ()
+    (say agent s "m0" "m1")
+    (let ([failed (get (record-of agent s "turn-ended" 0) "id")] [turns (turn agent s)])
+      (go agent s failed)
+      (check-equal? 'out-of-date (call-refused (lambda () (continue! agent s turns))))
+      (send! agent s "n")
+      (eventually "it replies" (lambda () (equal? "replying" (get (session-state agent s) "reason"))))
+      (cancel-turn! agent s turns)
+      (wait agent s)
+      (check-equal? "done" (reason agent s)))))
