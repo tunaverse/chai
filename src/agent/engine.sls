@@ -4,15 +4,16 @@
     agent-stage-set! agent-presence agent-problem agent-problem-set!
 
     run-session run-failure run-canceller-set! fail-run! begin-call! end-call! begin-cancel!
-    forget-cancel!     calls-at-work? leave!
+    forget-cancel! calls-at-work? leave!
 
     state-of version-of agent-save! wake-session! busy-sessions session-busy? session-trouble
     cancel-model-call! stop-turn!
     lock-for! unlock-for! hold-lock!
 
     settings-to-save session-environment command-environment hook-limit hook-trouble view-of)
-  (import (chezscheme) (only (process) environment-variables) (ai) (agent json) (agent errors) (agent system) (agent apart) (agent live) (agent presence)
-    (agent state) (agent store) (agent registry))
+  (import (chezscheme) (only (process) environment-variables) (ai) (agent json) (agent errors)
+    (agent system) (agent apart) (agent live) (agent presence) (agent state) (agent store)
+    (agent registry))
 
   (define-record-type agent (nongenerative) (sealed #t)
     (fields folder registry store live presence

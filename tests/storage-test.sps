@@ -298,8 +298,13 @@
     (move-database! (database folder) (aside))
     ;; Times are in seconds.
     (pause! 1100)
-    (call-with-agent folder plugins (lambda (agent) (create-session! agent folder '() "new")))
-    (check-equal? 1 (kept))
+    (call-with-agent folder plugins
+      (lambda (agent)
+        (create-session! agent folder '() "new")
+        (check-equal? 1 (kept))
+        (create-session! agent folder '() "same")
+        (say agent "same" (list (make-image "image/png" (tiny-png 9))))
+        (delete-session! agent "same")))
     (call-with-agent folder plugins (lambda (agent) (void)))
     (check-equal? 1 (kept))
     (delete-file (database folder))

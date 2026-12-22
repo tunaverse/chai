@@ -204,6 +204,12 @@
       (check (contains? (text (car all)) "[Line 1 goes on."))
       (for-each (lambda (r) (check (contains? (text r) "larger than 8 MB"))) (cdr all)))))
 
+(test "a change that would make a file too large for the next one is refused"
+  (with-folder (folder path)
+    (put! path (make-string 8388600 #\a))
+    (check-equal? '("failed") (map outcome (results-of folder (edit (make-string 8388600 #\a) (make-string 8388609 #\b)))))
+    (check-equal? 8388600 (bytevector-length (bytes-in path)))))
+
 (test "a part deep in a long file is found, whatever its lines end with"
   (with-folder (folder path)
     (let* ([line (string->utf8 "0123456é\r\n")] [n (bytevector-length line)] [count 400000] [all (make-bytevector (+ 3 (* n count)))])

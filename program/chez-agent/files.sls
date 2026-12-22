@@ -259,6 +259,8 @@
     (let*-values ([(before) (file-bytes path)] [(after details) (compute path before)])
       (cond
         [(equal? before after) (done (format "~a has this content already." path))]
+        [(> (bytevector-length after) most-changed)
+         (failed (format "~a would be larger than 8 MB, so only bash can change it so." path))]
         ;; A new file in its place needs only the folder's permission.
         [(and before (not (writable? path))) (failed (format "~a may not be written by you." path))]
         [else

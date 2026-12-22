@@ -42,17 +42,19 @@
              (let ([storage (open-database (path-join folder "sessions.db"))])
                (guard (c [#t (close-storage! storage) (raise c)])
                  (make-files-folder! folder)
-                 ;; What was written for a record that was then not saved. Files
-                 ;; older than the database are those of another that was put
-                 ;; aside.
-                 (delete-files! folder
-                   (remp (lambda (name) (file-used? storage name))
-                     (files-since folder (string->number (stored-meta storage "made")))))
+                 ;; What was written for a record that was then not saved.
+                 (delete-unused-files! folder storage (kept-files folder))
                  (let ([store
                         (make-store folder storage lock (make-mutex) (make-condition) (make-condition) '()
                           (string-table) (string-table) (string-table) #f 'open (lambda () #f))])
                    (fork-thread (lambda () (write-loop store)))
                    store)))))))
+
+  ;; Files older than the database can be those of another that was put aside.
+  (define (delete-unused-files! folder storage names)
+    (let ([made (string->number (stored-meta storage "made"))])
+      (delete-files! folder
+        (remp (lambda (name) (or (file-used? storage name) (older-file? folder name made))) names))))
 
   ;; What was ordered before is saved, unless the disk takes nothing.
   (define (close-store! store)
@@ -384,8 +386,7 @@
         [(list? outcomes)
          ;; Before the next batch, which could save one of these names again.
          (guard (c [(i/o-error? c) (report 'chez-agent c)])
-           (delete-files! (store-folder store)
-             (remp (lambda (name) (file-used? (store-storage store) name)) (batch-unused batch))))
+           (delete-unused-files! (store-folder store) (store-storage store) (batch-unused batch)))
          (with-store store
            (for-each order-outcome-set! orders outcomes)
            (publish! store batch)

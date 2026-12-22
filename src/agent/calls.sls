@@ -38,6 +38,9 @@
     (let* ([state (state-of agent session)] [c (find-call state id)])
       (and c (not (call-state-done? c)) (cons state c))))
 
+  (define (unfinished? agent session id)
+    (guard (c [(session-error? c) #f]) (and (current agent session id) #t)))
+
   (define (as-it-was? agent session c)
     (let ([now (current agent session (call-state-id c))])
       (and now (eq? (call-state-status (cdr now)) (call-state-status c)))))
@@ -220,7 +223,7 @@
         (lambda (x)
           ;; The loop would find the call without a result, and start it again.
           (when (trouble? x)
-            (unless (and (current agent session id) (fail-run! agent session x)) (report id x)))
+            (unless (and (unfinished? agent session id) (fail-run! agent session x)) (report id x)))
           (end-call! agent session id)))))
 
   (define (verdict-of agent call cancelled?)
