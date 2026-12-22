@@ -142,14 +142,14 @@
     '((1 2 1 1 1 1) (1 2 2 1 1) (1 1 1 1 1 1 1))))
 
 (test "a session has the tools that its patterns name"
-  (with-script (script engine s) '() (echo (tool "edit" done) (tool "tuna_read" done) (tool "tuna_write" done))
+  (with-script (script engine s) '() (echo (tool "edit" done) (tool "editor_read" done) (tool "editor_write" done))
     (define (names) (map tool-name (request-tools (last-request script))))
-    (change-settings! engine s '((tools "tuna_*" "echo") (without-tools "*_write")))
+    (change-settings! engine s '((tools "editor_*" "echo") (without-tools "*_write")))
     (say engine s "a")
-    (check-equal? '("echo" "tuna_read") (names))
+    (check-equal? '("echo" "editor_read") (names))
     (change-settings! engine s '((tools . ()) (without-tools . #f)))
     (say engine s "b")
-    (check (member '(tools () ("echo" "tuna_read")) (shown (last-request script))))))
+    (check (member '(tools () ("echo" "editor_read")) (shown (last-request script))))))
 
 (test "the folder, the cache and a branch's summary are as the session has them set"
   (with-script (script engine s) '(("go" ((call "where")) "end")) ((tool "where" (lambda (call) (done (call-folder call)))))
