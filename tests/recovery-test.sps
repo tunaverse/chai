@@ -86,7 +86,7 @@
   (send! agent "t" "waits")
   (check-equal? 'idle (wait agent "s"))
   (check-equal? 'idle (wait agent "t"))
-  (check-equal? '("a" "b") (without-ends folder)))
+  (check-equal? '("a" "settled" "b") (without-ends folder)))
 
 (after-dying (agent folder "parent")
   (check-equal? 'idle (wait agent "s"))

@@ -416,10 +416,12 @@
       [("continue")
        (cond
          [(and (not (state-open? s)) (state-left? s) (memv (state-held s) '(#f failed)))
-          (state-with s [open? #t] [owed? #t] [left? #f] [failure #f] [tries 0] [steps 0] [held #f])]
+          (state-with s
+            [open? #t] [owed? #t] [left? #f] [failure #f] [tries 0] [steps 0] [resumes 0] [held #f])]
          [(state-held s) (state-with s [held #f] [resumes 0])]
          [(state-unknown? s)
           (state-with s
+            [resumes 0]
             [calls
              (map (lambda (c)
                     (if (equal? (call-state-outcome c) "unknown")

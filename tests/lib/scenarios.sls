@@ -38,6 +38,9 @@
       (kill-at "ran" call)
       (done (call-argument call "text")))
     (define (settle call data)
+      (when (call-argument call "lock")
+        (pause! 300)
+        (note! folder "settled"))
       (cond
         [(member (call-argument call "text") (ran folder)) (done "settled")]
         [else 'not-started]))

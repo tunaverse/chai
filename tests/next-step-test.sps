@@ -133,8 +133,7 @@
                (or held? (equal? (get (car rest) "after") "reboot") (>= crashes 2))))]
           [("message" "tool-result") (loop (cdr rest) 0 held?)]
           [("turn-ended" "moved" "forked") (loop (cdr rest) 0 #f)]
-          [("continue")
-           (loop (cdr rest) (if (or held? (as-of (before (car rest)) (held-by-an-end?))) 0 crashes) #f)]
+          [("continue") (loop (cdr rest) 0 #f)]
           [else (loop (cdr rest) crashes held?)]))))
 (define (held?) (or (held-by-an-end?) (held-by-the-end-of-an-agent?)))
 
