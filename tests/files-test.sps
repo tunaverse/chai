@@ -136,7 +136,8 @@
   (with-folder (folder path)
     (put! path (string-append (make-string 50000 #\a) "\nb\n"))
     (let ([texts (map text (results-of folder (read) (read '("from" . 2))))])
-      (check (contains? (car texts) "Line 1 goes on for 14001 characters more"))
+      (check (contains? (car texts) "\n[Line 1 goes on."))
+      (check (contains? (car texts) "from = 2.]"))
       (check-equal? "b\n" (cadr texts)))
     (put! path #vu8(#x63 #x61 #x66 #xE9 #x0A))
     (check (contains? (text (car (results-of folder (read)))) "not UTF-8"))
@@ -166,3 +167,73 @@
             (say agent s "go")
             (check-equal? (make-list 20 "done") (outcomes agent s))))))
     (check-equal? (apply string-append (map (lambda (i) (format "done ~a\n" i)) (iota 20))) (text-in path))))
+
+(define (call-with-home home thunk)
+  (let ([old (getenv "HOME")])
+    (dynamic-wind (lambda () (putenv "HOME" home)) thunk (lambda () (putenv "HOME" old)))))
+
+(test "a path that begins with ~ is in the user's home, and any other name with one is a file's own"
+  (with-folder (folder path)
+    (let ([notes (path-join folder "notes")])
+      (put! notes "one\n")
+      (call-with-home folder
+        (lambda ()
+          (check-equal? '("one\n" "done" "done" "failed")
+            (let ([all
+                   (results-of folder '(call "read" ("path" . "~/notes"))
+                     '(call "edit" ("path" . "~/notes") ("old" . "one") ("new" . "two"))
+                     '(call "write" ("path" . "~/new/f") ("content" . "x"))
+                     '(call "write" ("path" . "~") ("content" . "x")))])
+              (cons (text (car all)) (map outcome (cdr all)))))))
+      (check-equal? "two\n" (text-in notes))
+      (check-equal? "x" (text-in (path-join folder "new/f")))
+      (check-equal? '("done") (map outcome (results-of folder '(call "write" ("path" . "~f") ("content" . "y")))))
+      (check-equal? "y" (text-in (path-join (work-folder-of folder) "~f"))))))
+
+(define (put-zeros! path size)
+  (call-with-port (open-file-output-port path (file-options no-fail))
+    (lambda (out)
+      (set-port-position! out (- size 1))
+      (put-u8 out 0))))
+
+(test "of a file larger than the memory only what is asked for is read, and it is not changed"
+  (with-folder (folder path)
+    (put-zeros! path 20000000000)
+    (let ([all (results-of folder (read '("lines" . 1)) (edit "a" "b") (write "x"))])
+      (check-equal? '("done" "failed" "failed") (map outcome all))
+      (check (contains? (text (car all)) "[Line 1 goes on."))
+      (for-each (lambda (r) (check (contains? (text r) "larger than 8 MB"))) (cdr all)))))
+
+(test "a part deep in a long file is found, whatever its lines end with"
+  (with-folder (folder path)
+    (let* ([line (string->utf8 "0123456é\r\n")] [n (bytevector-length line)] [count 400000] [all (make-bytevector (+ 3 (* n count)))])
+      (bytevector-copy! (u8-list->bytevector mark) 0 all 0 3)
+      (do ([i 0 (+ i 1)]) ((= i count)) (bytevector-copy! line 0 all (+ 3 (* n i)) n))
+      (put! path all)
+      (let ([texts
+             (map text
+               (results-of folder (read '("from" . 399999)) (read '("lines" . 1)) (read '("from" . 200000) '("lines" . 1))
+                 (read '("from" . 400001))))])
+        (check-equal? "0123456é\r\n0123456é\r\n" (car texts))
+        (check-equal? "0123456é\r\n[There is more. Read on with from = 2.]" (cadr texts))
+        (check-equal? "0123456é\r\n[There is more. Read on with from = 200001.]" (caddr texts))
+        (check (contains? (cadddr texts) "only 400000 lines"))))
+    (put! path "a\nb")
+    (let ([texts (map text (results-of folder (read '("from" . 2)) (read '("from" . 3))))])
+      (check-equal? "b" (car texts))
+      (check (contains? (cadr texts) "only 2 lines")))
+    ;; Characters of four bytes, more of them than are shown at once.
+    (put! path (make-string 36001 #\x1D11E))
+    (check (contains? (text (car (results-of folder (read)))) "\x1D11E;\n[Line 1 goes on."))
+    (put! path (make-string 36000 #\x1D11E))
+    (check-equal? (make-string 36000 #\x1D11E) (text (car (results-of folder (read)))))))
+
+(test "a file that its user made read-only is left as it is"
+  (with-folder (folder path)
+    (put! path "one\n")
+    (chmod path #o444)
+    (let ([all (results-of folder (edit "one" "two") (write "two\n"))])
+      (check-equal? '("failed" "failed") (map outcome all))
+      (for-each (lambda (r) (check (contains? (text r) "may not be written"))) all))
+    (check-equal? "one\n" (text-in path))
+    (check-equal? '("f") (directory-list (work-folder-of folder)))))

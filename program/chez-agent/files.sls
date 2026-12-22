@@ -6,8 +6,20 @@
   (export read-tool write-tool edit-tool)
   (import (chezscheme) (digest) (host) (agent plugin))
 
+  ;; As the session's commands would find it.
+  (define (home call)
+    (cond
+      [(assoc "HOME" (call-environment call)) => cdr]
+      [else (or (getenv "HOME") (host-user-home) (error 'path "you have no home folder"))]))
+
+  ;; Chez's path-absolute? is true of "~/x", which nothing below it expands.
   (define (absolute call path)
-    (if (path-absolute? path) path (string-append (call-folder call) "/" path)))
+    (define n (string-length path))
+    (cond
+      [(char=? (string-ref path 0) #\/) path]
+      [(and (char=? (string-ref path 0) #\~) (or (= n 1) (char=? (string-ref path 1) #\/)))
+       (string-append (home call) (substring path 1 n))]
+      [else (string-append (call-folder call) "/" path)]))
 
   (define (given-path call)
     (let ([path (call-argument call "path")])
@@ -31,13 +43,23 @@
           (loop (- end 1))
           (substring path 0 end))))
 
-  (define (file-bytes path)
+  ;; #f when there is none.
+  (define (open-file path)
     (and (file-exists? path)
-         (let ([in (or (host-open-regular-file path)
-                       (error 'path (if (file-directory? path) "this is a folder" "this is not a regular file")
-                         path))])
+         (or (host-open-regular-file path)
+             (error 'path (if (file-directory? path) "this is a folder" "this is not a regular file")
+               path))))
+
+  ;; A change takes some twenty times the memory of the file.
+  (define most-changed (* 8 1024 1024))
+
+  (define (file-bytes path)
+    (let ([in (open-file path)])
+      (and in
            (call-with-port in
              (lambda (in)
+               (when (> (port-length in) most-changed)
+                 (error 'path "this file is larger than 8 MB, so only bash can change it" path))
                (let ([bytes (get-bytevector-all in)]) (if (eof-object? bytes) (bytevector) bytes)))))))
 
   (define (hash bytes)
@@ -166,6 +188,9 @@
       (load-shared-object #f)
       (foreign-procedure lstat-entry (string uptr) int)))
   (define c-chown (foreign-procedure "chown" (string unsigned-32 unsigned-32) int))
+  (define c-access (foreign-procedure "access" (string int) int))
+  (define may-write 2)
+  (define (writable? path) (fx= 0 (c-access path may-write)))
   (define c-open (foreign-procedure (__varargs_after 2) "open" (string int) int))
   (define c-close (foreign-procedure "close" (int) int))
 
@@ -234,6 +259,8 @@
     (let*-values ([(before) (file-bytes path)] [(after details) (compute path before)])
       (cond
         [(equal? before after) (done (format "~a has this content already." path))]
+        ;; A new file in its place needs only the folder's permission.
+        [(and before (not (writable? path))) (failed (format "~a may not be written by you." path))]
         [else
          (let* ([stat (and before (file-stat path))] [temporary (free-name path)]
                 [over? (and stat (> (car stat) 1))])
@@ -333,39 +360,76 @@
       [(and (fixnum? value) (fx> value 0)) value]
       [else (error 'read (string-append name " must be a whole number above 0"))]))
 
+  ;; Enough for more than most-characters, however long each is. The last one
+  ;; may be cut, but is then not among those shown.
+  (define most-bytes (+ (bytevector-length mark) (* 4 (+ most-characters 2))))
+
+  (define (too-few-lines count path) (error 'read (format "the file has only ~a lines" count) path))
+
+  ;; The place of the first byte of line FROM, or the file's end when it only
+  ;; ends the line before.
+  (define (line-place call in from path)
+    (define chunk (make-bytevector 65536))
+    (let next-chunk ([line 1] [at 0] [ended? #t])
+      (define n (if (= line from) 0 (get-bytevector-n! in chunk 0 (bytevector-length chunk))))
+      (cond
+        [(= line from) at]
+        [(eof-object? n) (too-few-lines (if ended? (- line 1) line) path)]
+        [(call-cancelled? call) (error 'read "it was stopped" path)]
+        [else
+         (let loop ([i 0] [line line])
+           (cond
+             [(= line from) (+ at i)]
+             [(fx= i n) (next-chunk line (+ at n) (fx= (bytevector-u8-ref chunk (fx- n 1)) 10))]
+             [else (loop (fx+ i 1) (if (fx= (bytevector-u8-ref chunk i) 10) (+ line 1) line))]))])))
+
+  ;; The beginning of what FROM and the lines after it hold.
+  (define (bytes-from call path from)
+    (call-with-port (or (open-file path) (error 'read "there is no such file" path))
+      (lambda (in)
+        (let ([place (line-place call in from path)])
+          (set-port-position! in place)
+          (let ([bytes (get-bytevector-n in most-bytes)])
+            (cond
+              [(not (eof-object? bytes)) (if (= place 0) (without-mark bytes) bytes)]
+              [(= from 1) (bytevector)]
+              [else (too-few-lines (- from 1) path)]))))))
+
+  (define (begins-with? bytes part)
+    (let ([n (bytevector-length part)])
+      (and (fx<= n (bytevector-length bytes))
+           (let loop ([i 0])
+             (or (fx= i n)
+                 (and (fx= (bytevector-u8-ref bytes i) (bytevector-u8-ref part i)) (loop (fx+ i 1))))))))
+
   (define (read-file call)
     (define path (given-path call))
     (define from (whole-number "from" (call-argument call "from") 1))
     (define limit (whole-number "lines" (call-argument call "lines") most-lines))
-    (define bytes (or (file-bytes path) (error 'read "there is no such file" path)))
-    (define rest (without-mark bytes))
+    (define bytes (bytes-from call path from))
     (define text
-      (bytevector->string rest
+      (bytevector->string bytes
         (make-transcoder (utf-8-codec) (eol-style none) (error-handling-mode replace))))
     (define n (string-length text))
     (define (line-after i) (let ([at (find-from text "\n" i)]) (if at (fx+ at 1) n)))
-    (define (skip i lines) (if (or (= lines 0) (fx= i n)) (values i lines) (skip (line-after i) (- lines 1))))
-    (define notes
-      (if (bytevector=? rest (string->utf8 text))
-          ""
-          "\n[This file is not UTF-8 text; what could not be read is shown as \xFFFD;.]"))
-    (let-values ([(start missing) (skip 0 (- from 1))])
-      (when (and (fx= start n) (> from 1))
-        (error 'read (format "the file has only ~a lines" (- from 1 missing)) path))
-      (let loop ([end start] [lines 0])
-        (let ([next (line-after end)])
-          (cond
-            [(fx= end n) (done (string-append (substring text start end) notes))]
-            [(and (= lines 0) (> (- next start) most-characters))
-             (done
-               (format "~a\n[Line ~a goes on for ~a characters more. Use bash to see them. Read on with from = ~a.]~a"
-                 (substring text start (+ start most-characters)) from (- next start most-characters)
-                 (+ from 1) notes))]
-            [(or (= lines limit) (> (- next start) most-characters))
-             (done
-               (format "~a[There is more. Read on with from = ~a.]~a" (substring text start end)
-                 (+ from lines) notes))]
-            [else (loop next (+ lines 1))])))))
+    (define (shown end more)
+      (let ([part (substring text 0 end)])
+        (done
+          (string-append part more
+            (if (begins-with? bytes (string->utf8 part))
+                ""
+                "\n[This file is not UTF-8 text; what could not be read is shown as \xFFFD;.]")))))
+    (let loop ([end 0] [lines 0])
+      (let ([next (line-after end)])
+        (cond
+          [(fx= end n) (shown end "")]
+          [(and (= lines 0) (> next most-characters))
+           (shown most-characters
+             (format "\n[Line ~a goes on. Use bash to see the rest of it. Read on with from = ~a.]" from
+               (+ from 1)))]
+          [(or (= lines limit) (> next most-characters))
+           (shown end (format "[There is more. Read on with from = ~a.]" (+ from lines)))]
+          [else (loop next (+ lines 1))]))))
 
   (define (schema required . properties)
     (list '("type" . "object")
@@ -373,7 +437,7 @@
         (map (lambda (p) (list (car p) (cons "type" (cadr p)) (cons "description" (caddr p)))) properties))
       (cons "required" (list->vector required))))
 
-  (define path-property '("path" "string" "The file, absolute or from the session's folder"))
+  (define path-property '("path" "string" "The file, absolute, from ~, or from the session's folder"))
 
   (define read-tool
     (make-agent-tool "read" "Reads a text file, up to 2000 lines at a time."
