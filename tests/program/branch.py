@@ -3,9 +3,10 @@ import hashlib
 import json
 
 
-IN_TREE = {"context-opened", "model-started", "message", "message-abandoned", "tool-started", "tool-result", "instruction", "tools-changed", "effort-changed",
-           "request", "answer", "moved", "forked", "vendor-data-cut", "turn-ended", "plugin-data"}
-OF_SESSION = {"created", "settings", "tools-offered", "label", "user-message", "taken-back", "cancel", "continue", "resumed", "context-asked", "summary-asked"}
+IN_TREE = {"created", "context-opened", "model-started", "message", "message-abandoned", "tool-started", "tool-result", "instruction", "tools-changed", "effort-changed",
+           "request", "answer", "moved", "forked", "vendor-data-cut", "turn-ended", "plugin-data", "work-told", "user-command", "hidden"}
+OF_SESSION = {"settings", "tools-offered", "label", "user-message", "taken-back", "cancel", "continue", "resumed", "context-asked", "summary-asked", "work-ended",
+              "work-asked", "notice", "usage"}
 
 
 def text_of(parts):
@@ -82,6 +83,8 @@ class Tree:
                     kept = kept[at:]
                 if i == start and b.get("summary"):
                     out.append(("user", r["id"], "Summary of the conversation so far:\n" + b["summary"]))
+                if b.get("running"):
+                    kept.append(("told", r["id"], b["running"]))
             else:
                 kept += self.says(r)
         for r in path[start + 1:]:
@@ -92,6 +95,8 @@ class Tree:
         b, id = r["body"], r["id"]
         if r["type"] == "model-started":
             return [("user", id, text_of(self.by[m]["body"]["parts"])) for m in b["takes"]]
+        if r["type"] == "work-told":
+            return [("user", id, text_of(b["parts"]))]
         if r["type"] == "instruction":
             return [("told", id, b["text"])]
         if r["type"] in ("moved", "forked") and b.get("told"):
@@ -139,7 +144,9 @@ class Tree:
                 if parent:
                     bad.append("%s %d has a parent" % (t, r["n"]))
             else:
-                if parent and parent not in seen:
+                if (parent is None) != (t == "created"):
+                    bad.append("%s %d %s" % (t, r["n"], "hangs from nothing" if parent is None else "is not the root"))
+                elif parent and parent not in seen:
                     bad.append("%s %d hangs from nothing before it" % (t, r["n"]))
                 elif t != "moved" and parent != end:
                     # In a fork's copied part a branch left is gone, so each record still follows the one before it.
@@ -150,8 +157,6 @@ class Tree:
                     bad.append("moved %d did not leave the end" % r["n"])
                 end = r["id"]
             seen[r["id"]] = r
-            if parent is None and t in IN_TREE and t != "context-opened":
-                bad.append("%s %d begins a tree" % (t, r["n"]))
             on = {p["id"]: p for p in self.path(r["id"])} if t in IN_TREE else {}
             if "asked" in b and b["asked"] not in on and t != "moved":
                 bad.append("%s %d answers a request of another branch" % (t, r["n"]))

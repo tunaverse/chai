@@ -180,7 +180,7 @@ def without_a_runtime_folder(a):
         return "%s is there already" % path
     try:
         r = a.command("start", XDG_RUNTIME_DIR="")
-        assert r.stdout == path + "/socket\n" and stat.S_IMODE(os.stat(path).st_mode) == 0o700, r
+        assert r.stdout == path + "/" + a.socket_name() + "\n" and stat.S_IMODE(os.stat(path).st_mode) == 0o700, r
         assert a.command("stop", XDG_RUNTIME_DIR="").returncode == 0
         os.chmod(path, 0o755)
         r = a.command("start", XDG_RUNTIME_DIR="")
@@ -193,7 +193,7 @@ def without_a_runtime_folder(a):
 
 @case
 def an_init_that_does_not_load(a):
-    a.init("(car 1)\n(register-hook! 'before-tool \"guard\" (lambda (call) (deny \"never\")))")
+    a.init("(car 1)\n(register-hook! 'call \"guard\" (lambda (call) (deny \"never\")))")
     a.serve()
     c = a.client()
     assert "init.ss did not load: car: 1 is not a pair" in c.hello["problem"], c.hello
@@ -758,10 +758,10 @@ def what_is_asked_wrongly(a):
     assert ask(b"{")["error"]["code"] == -32700
     assert ask(b"[]")["error"]["code"] == ask(b"5")["error"]["code"] == ask(b'{"id":1}')["error"]["code"] == -32600
     assert ask(b'{"id":1,"method":"list"}')["error"]["code"] == 2
-    old = ask(b'{"id":1,"method":"hello","params":{"protocol":1}}')["error"]
-    assert old["code"] == 1 and old["data"]["protocol"] == 2 and old["data"]["pid"] == a.process.pid
+    old = ask(b'{"id":1,"method":"hello","params":{"protocol":2}}')["error"]
+    assert old["code"] == 1 and old["data"]["protocol"] == 1 and old["data"]["version"] and old["data"]["pid"] == a.process.pid
     # A notification is done and not answered.
-    f.write(b'{"method":"hello","params":{"protocol":2}}\n')
+    f.write(b'{"method":"hello","params":{"protocol":1}}\n')
     assert ask(b'{"id":"x","method":"list"}') == {"jsonrpc": "2.0", "id": "x", "result": {"sessions": []}}
     c = a.client()
     refused(-32601, c, "dance")
@@ -826,7 +826,7 @@ def moving_over_the_socket(a):
     end = v.state["end"]
     wanted = dict(session="s", to=third["id"], request="mv", **{"from": end})
     moved = c.call("move", **wanted)
-    assert moved == {"moved": "now", "messages": [{"id": third["id"], "parts": third["body"]["parts"]}]}
+    assert moved == {"moved": "now", "messages": [{"id": third["id"], "parts": third["body"]["parts"], "origin": {"kind": "user"}}]}
     assert c.call("move", **wanted) == moved
     refused(3, c, "move", session="s", to=first["id"], **{"from": end})
     turn(c, v, "s", script("n"))
@@ -860,7 +860,7 @@ def approvals_and_questions(a):
     until(c, v, lambda v: len(v.state["requests"]) == 3 and v.state["activity"] == "waiting")
     commands = {id: p["arguments"] for r in v.records for id, p in calls_of(r).items()}
     for q in list(v.state["requests"]):
-        answer = {"value": "blue"} if q["kind"] == "question" else {"value": "allow"} if "yes" in commands[q["call"]] else {"value": "deny", "words": "Not that."}
+        answer = {"answers": {"answer": "blue"}} if q["kind"] == "question" else {"value": "allow"} if "yes" in commands[q["call"]] else {"value": "deny", "words": "Not that."}
         c.call("answer", session="s", id=q["id"], **answer)
         refused(3, c, "answer", session="s", id=q["id"], value="allow")
     until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
@@ -903,14 +903,133 @@ def what_agents_files_say_reaches_the_model(a):
     c = a.client()
     v = open_session(a, c)
     turn(c, v, "s", script("m1"))
-    system = "\n".join(next(r["body"]["system"] for r in v.records if r["type"] == "context-opened"))
+    prompts = lambda: ["\n".join(s["text"] for s in r["body"]["sections"]) for r in v.records if r["type"] == "context-opened"]
+    [system] = prompts()
     assert system.index("French") < system.index("tabs") < system.index("deploy: How to deploy"), system
     open(a.work + "/AGENTS.md", "w").write("Use spaces.")
     turn(c, v, "s", script("m2"))
     c.call("reload", session="s")
     until(c, v, lambda v: idle(v) and kinds(v.records).count("context-opened") == 2)
-    assert "Use spaces." in "\n".join(v.records[-2]["body"]["system"] if v.records[-2]["type"] == "context-opened" else
-                                      [r for r in v.records if r["type"] == "context-opened"][-1]["body"]["system"])
+    assert "Use spaces." in prompts()[-1]
+
+
+@case
+def one_of_what_waits(a):
+    """One waiting message is taken back or changed, and those that come with settings have them for their turn."""
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", delay=0.03, words=40))
+    until(c, v, lambda v: v.live)
+    ids = [c.call("send", session="s", text=script(m), typed="as " + m, settings={"model": "claude-haiku-5-5"})["id"] for m in ("m2", "m3", "m4")]
+    [back] = c.call("take-back", session="s", id=ids[0])["messages"]
+    assert back["id"] == ids[0] and back["typed"] == "as m2" and back["settings"] == {"model": "claude-haiku-5-5"}
+    changed = c.call("send", session="s", text=script("m5"), replaces=ids[1])["id"]
+    refused(3, c, "send", session="s", text="x", replaces=ids[1])
+    assert [q["id"] for q in c.call("state", session="s")["queue"]] == [changed, ids[2]]
+    refused(-32602, c, "send", session="s", text="x", mode="steer", settings={"model": "m"})
+    refused(-32602, c, "send", session="s", text="x", settings={"folder": "/"})
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 4)
+    assert acks(v.records) == ["m1", "m5", "m4"]
+    assert [r["body"]["model"] for r in v.records if r["type"] == "model-started"] == ["claude-opus-5-6"] * 2 + ["claude-haiku-5-5"]
+    good(a)
+
+
+@case
+def the_list_of_sessions_is_watched(a):
+    a.serve()
+    w, c = a.client(), a.client()
+    c.call("create", session="old", folder=a.work)
+    w.call("watch-list")
+
+    def listed(id, ready, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end:
+            m = w.note(max(0.01, end - time.time()))
+            if m["method"] == "listed" and m["params"]["session"]["session"] == id and ready(m["params"]["session"]):
+                return m["params"]["session"]
+        raise TimeoutError("nothing was told of " + id)
+    c.call("create", session="s", folder=a.work, settings={"metadata": {"mine": 1}})
+    assert listed("s", lambda e: True)["metadata"] == {"mine": 1}
+    c.call("settings", session="s", settings={"metadata": {"yours": 2}, "name": "N"})
+    entry = listed("s", lambda e: e.get("name") == "N")
+    assert entry["metadata"] == {"mine": 1, "yours": 2} and entry["folder"] == a.work and entry["activity"] == "idle"
+    c.call("send", session="s", text=script("m1", [tool("ask", question="Which?")]))
+    assert listed("s", lambda e: e["activity"] == "waiting")["reason"] == "question"
+    assert {e["session"]: e["activity"] for e in c.call("list")["sessions"]} == {"s": "waiting", "old": "idle"}
+    c.call("cancel", session="s", turn=1)
+    listed("s", lambda e: e["activity"] == "idle")
+    c.call("fork", session="s", to="f")
+    assert listed("f", lambda e: True)["forked-from"] == "s"
+    c.call("delete", session="f")
+    while (m := w.note(10))["method"] != "deleted":
+        pass
+    assert m["params"] == {"session": "f"}
+    w.call("unwatch-list")
+    c.call("settings", session="s", settings={"name": "M"})
+    try:
+        while True:
+            assert w.note(0.3)["params"]["session"].get("name") != "M"
+    except TimeoutError:
+        pass
+
+
+@case
+def agents_and_a_plugins_own_methods(a):
+    a.init("""
+(register-agent! "plan" '((description . "Only plans") (text . "Only plan.") (tools "read" "ask")))
+(register-method! "count" (lambda (params) (tell-clients! "counted" 1) (list (cons "n" (+ 1 (cdr (assoc "n" params)))))))
+(register-method! "fails" (lambda (params) (car 1)))""")
+    a.serve()
+    c, d = a.client(), a.client()
+    assert c.call("agents") == {"agents": [{"name": "plan", "description": "Only plans"}]}
+    assert c.call("count", n=2) == {"n": 3}
+    assert d.note(10) == {"jsonrpc": "2.0", "method": "event", "params": {"name": "counted", "value": 1}}
+    refused(-32603, c, "fails")
+    refused(-32601, c, "nothing")
+    v = open_session(a, c, settings={"agent": "plan"})
+    turn(c, v, "s", script("m1", [tool("bash", command="echo x > made")]))
+    assert results(v.records)[0][1] == "not-run" and not os.path.exists(a.work + "/made")
+    assert v.state["agent"] == "plan" and v.state["settings"]["tools"] == ["read", "ask"]
+    refused(-32602, c, "settings", session="s", settings={"agent": "none"})
+    turn(c, v, "s", script("m2"))
+    c.call("settings", session="s", settings={"agent": None})
+    turn(c, v, "s", script("m3", [tool("bash", command="echo x > made")]))
+    assert os.path.exists(a.work + "/made") and kinds(v.records).count("context-opened") == 1
+    good(a)
+
+
+@case
+def what_the_tree_shows(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("read", path="nothing.txt")]), typed="/look")
+    c.call("send", session="s", text=script("m2", delay=0.05, words=60))
+    until(c, v, lambda v: any(len(t[0]) > 10 for t in v.live.values()))
+    c.call("cancel", session="s", turn=2)
+    until(c, v, idle)
+    c.call("settings", session="s", settings={"effort": "high"})
+    c.call("label", session="s", id=v.records[-1]["id"], text="here")
+    nodes = c.call("tree", session="s")["nodes"]
+    assert [n["type"] for n in nodes] == ["user-message", "message", "tool-result", "message", "user-message", "message-abandoned", "turn-ended"], nodes
+    assert nodes[0]["text"] == "/look" and nodes[1]["calls"][0]["name"] == "read" and "nothing.txt" in nodes[1]["calls"][0]["arguments"]
+    assert nodes[-1]["label"] == "here" and nodes[-1]["label-time"] and all(n["time"] for n in nodes)
+    every = c.call("tree", session="s", all=True)["nodes"]
+    assert {"settings", "context-opened", "turn-ended"} <= {n["type"] for n in every} and {n["id"] for n in nodes} <= {n["id"] for n in every}
+    r = next(r for r in v.records if r["type"] == "user-message")
+    c.call("hide", session="s", records=[r["id"]])
+    refused(3, c, "hide", session="s", records=["x"])
+
+
+@case
+def two_data_folders_have_two_sockets(a):
+    a.serve()
+    c = a.client()
+    c.call("create", session="s", folder=a.work)
+    other = a.command("list", HOME=a.base + "/elsewhere")
+    assert other.returncode == 0 and other.stdout == "", other
+    assert a.command("list").stdout.startswith("s  ")
 
 
 def main(only):

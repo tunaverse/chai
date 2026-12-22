@@ -1,7 +1,8 @@
 (library (chai client)
   (export connect hello call hang-up! next-news refused? refused-message ended?
     other-protocol? engine-pid engine-problem)
-  (import (chezscheme) (json) (net) (net unix) (chai engine json) (chai engine errors) (chai engine rpc))
+  (import (chezscheme) (json) (net) (net unix) (chai engine json) (chai engine errors)
+    (chai engine rpc))
 
   (define-record-type connection (nongenerative) (sealed #t)
     (fields socket in (mutable last-id) (mutable news) (mutable greeting)))

@@ -202,7 +202,7 @@
          [run
           (lambda (call)
             (let ([child (create-child-session! call)])
-              (send-message! child "dig" "task")
+              (send-message! child "dig" '((request . "task")))
               (let-values ([(reason why) (wait-for-session child)]) (done (session-last-reply child)))))]
          [plugins
           (scripted-plugins (make-script '(("go" ((call "child")) "end") ("dig" ((call "asks")) "found")))

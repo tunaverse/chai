@@ -159,7 +159,7 @@ class Trial:
         """Moves the sessions that are to be moved and are at rest: to anything the user can see, on any branch."""
         for s in list(self.wants):
             v = self.views[s]
-            if v.state and not v.state.get("end") and idle(v):
+            if v.state and v.records and v.state["end"] == v.records[0]["id"] and idle(v):
                 del self.wants[s]  # nothing was ever said in it
                 continue
             if not (v.state and s in self.watched and (idle(v) or "what was sent meanwhile waits" in v.state.get("reason", "")) and v.state["through"] == len(v.records) and v.state.get("end")):
@@ -181,7 +181,7 @@ class Trial:
             if (s, q["id"]) not in self.answered:
                 self.answered.add((s, q["id"]))
                 self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(),
-                                                   value=random.choice(["allow", "allow", "deny"]) if q["kind"] == "approval" else "blue")))
+                                                   **({"value": random.choice(["allow", "allow", "deny"])} if q["kind"] == "approval" else {"answers": {"answer": "blue"}}))))
         why = state.get("reason", "")
         if ("restarted" in why or "crashed" in why) and s in self.views and len(self.views) > 2 and random.random() < 0.3:
             self.outbox.append(("delete", dict(session=s)))

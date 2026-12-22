@@ -1,7 +1,7 @@
 (library (chai engine client-tools)
   (export client-tool tell-result-saved! client-patience)
-  (import (chezscheme) (chai engine json) (chai engine system) (chai engine presence) (chai engine store) (chai engine registry)
-    (chai engine core))
+  (import (chezscheme) (chai engine json) (chai engine system) (chai engine presence)
+    (chai engine store) (chai engine registry) (chai engine core))
 
   ;; Milliseconds: for a client that is away when its tool is called, and for
   ;; one that leaves with a call. Nothing has begun in the first case.

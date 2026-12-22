@@ -1,19 +1,21 @@
 (library (chai engine tree)
-  (export place-of place-id place-branch place-messages told-at left-since history tree-nodes
-    record->json)
-  (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine state) (chai engine storage)
-    (chai engine store))
+  (export place-of place-id place-branch place-messages told-at left-since works-elsewhere history tree-nodes
+    record->json record-body)
+  (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine state)
+    (chai engine storage) (chai engine store))
 
-  ;; id: of the record to go on from, or #f for before the first. branch:
-  ;; what branch-at gives there. messages: when something the user said was
-  ;; chosen, all that the same request took, each (ID . PARTS), to be edited.
+  ;; id: of the record to go on from. branch: what branch-at gives there.
+  ;; messages: when something the user said was chosen, all that the same
+  ;; request took, each (ID . BODY), to be edited.
   (define-record-type place (nongenerative) (sealed #t) (fields id branch messages))
 
   (define (body-of row) (string->json (stored-body row)))
+  (define (record-body store session id) (body-of (stored-record (storage store) session id)))
 
   (define (record->json row)
     (object (field "n" (stored-n row)) (field "id" (stored-id row))
       (optional "parent" (stored-parent row)) (field "type" (stored-type row))
+      (field "version" (stored-version row)) (field "unknown" (stored-mark row))
       (field "time" (stored-time row)) (field "body" (body-of row))))
 
   ;; What the user chose is a record that he can see. Where the conversation
@@ -29,7 +31,7 @@
       (let ([request (or (request-that-took from session chosen n)
                          (refuse 'out-of-date "the model was never shown this message" chosen))])
         (place-at (stored-parent request)
-          (map (lambda (id) (cons id (json-ref (body-of (stored-record from session id)) "parts")))
+          (map (lambda (id) (cons id (record-body store session id)))
                (items (json-ref (body-of request) "takes"))))))
     ;; Nobody can have moved between a call and its last result, so the
     ;; results are the next ones of these calls.
@@ -45,7 +47,8 @@
           '())))
     (cond
       [(string=? (stored-type row) "user-message") (before-message)]
-      [(not (in-tree? (stored-type row)))
+      ;; Not by its type, which can be one that only a later program knows.
+      [(not (or (stored-parent row) (= n 1)))
        (refuse 'out-of-date "this is not part of the conversation" (stored-type row))]
       [else
        (let* ([place (place-at chosen '())] [calls (open-calls (place-branch place))])
@@ -67,6 +70,15 @@
          "\n\nSummary of what was said and done on the branch that was left:\n" summary)]
       [changed? not-moved-back]
       [else #f]))
+
+  ;; What a fork is told of the work whose start its BRANCH shows, and which
+  ;; goes on in the session with the state S; or #f.
+  (define (works-elsewhere branch s)
+    (let ([works (filter (lambda (w) (member (work-name w) (state-shown branch))) (state-works s))])
+      (and (pair? works)
+           (apply string-append
+             "This conversation is a copy. Work that was started in the original goes on there, and you will not be told of its end:"
+             (map (lambda (w) (format "\n~a (~a)" (work-name w) (work-tool w))) works)))))
 
   ;; The number after which the branch that ends at END is left when the
   ;; conversation goes on from TO.
@@ -90,51 +102,64 @@
       (and (pair? path) (stored-parent (car path)))))
 
   ;; What a client draws, oldest first, each naming the one it hangs from:
-  ;; what the user said, replies, results, compactions, moves with a summary,
-  ;; and whatever has a label. The second value is the one the conversation
-  ;; stands at, or #f.
-  (define (tree-nodes store session state)
-    (define texts (make-hashtable string-hash string=?))
+  ;; what the user said and the commands he ran, replies, results, news of
+  ;; work, compactions, moves with a summary, and whatever has a label. With
+  ;; ALL? also the rest of the tree, and the settings where they were chosen.
+  ;; The second value is the one the conversation stands at, or #f.
+  (define (tree-nodes store session state all?)
+    (define rows (map vector->list (tree-rows (storage store) session (state-n state))))
+    (define messages (make-hashtable string-hash string=?))
+    (define labels (make-hashtable string-hash string=?))
     ;; A record's id -> that of its own node, or of the nearest above it.
     (define nearest (make-hashtable string-hash string=?))
     (define (above id) (and id (hashtable-ref nearest id #f)))
-    (define (label id) (cond [(assoc id (state-labels state)) => cdr] [else #f]))
-    (define (node id parent type . more)
-      (apply object (field "id" id) (optional "parent" parent) (field "type" type)
-        (optional "label" (label id)) more))
-    (let loop ([rest (tree-rows (storage store) session (state-n state))] [nodes '()])
+    (define (node id parent type time . more)
+      (define label (hashtable-ref labels id #f))
+      (apply object (field "id" id) (optional "parent" parent) (field "type" type) (field "time" time)
+        (if label (object (field "label" (car label)) (field "label-time" (cdr label))) '()) more))
+    (define (label! id type time on text)
+      (when (string=? type "label")
+        (if text (hashtable-set! labels on (cons text time)) (hashtable-delete! labels on))))
+    (for-each
+      (lambda (row) (let-values ([(id parent type time text more) (apply values row)]) (label! id type time text more)))
+      rows)
+    (let loop ([rest rows] [end #f] [nodes '()])
       (if (null? rest)
           (values (reverse nodes) (above (state-end state)))
-          (let-values ([(id parent type text more) (vector->values (car rest))])
+          (let-values ([(id parent type time text more) (apply values (car rest))])
             (define up (above parent))
+            (define labelled? (hashtable-contains? labels id))
+            (define (next nodes) (loop (cdr rest) (if parent id end) nodes))
             (define (show! . fields)
               (hashtable-set! nearest id id)
-              (loop (cdr rest) (cons (apply node id up type fields) nodes)))
+              (next (cons (apply node id up type time fields) nodes)))
             (define (pass! up nodes)
               (when up (hashtable-set! nearest id up))
-              (loop (cdr rest) nodes))
+              (next nodes))
+            (define (show-if! shown? . fields)
+              (if (or shown? labelled? all?) (apply show! fields) (pass! up nodes)))
             (case type
               [("user-message")
-               (hashtable-set! texts id (or text ""))
-               (loop (cdr rest) nodes)]
+               (hashtable-set! messages id (cons (or text "") time))
+               (next nodes)]
+              [("label") (next nodes)]
+              [("settings")
+               (next (if all? (cons (node id (above end) type time (field "text" text)) nodes) nodes))]
               [("model-started")
                (let place ([taken (items (string->json text))] [up up] [nodes nodes])
                  (cond
                    [(pair? taken)
-                    (place (cdr taken) (car taken)
-                      (cons
-                        (node (car taken) up "user-message"
-                          (field "text" (hashtable-ref texts (car taken) "")))
-                        nodes))]
-                   [(label id)
+                    (let ([said (hashtable-ref messages (car taken) '("" . #f))])
+                      (place (cdr taken) (car taken)
+                        (cons (node (car taken) up "user-message" (cdr said) (field "text" (car said))) nodes)))]
+                   [labelled?
                     (hashtable-set! nearest id id)
-                    (loop (cdr rest) (cons (node id up type) nodes))]
+                    (next (cons (node id up type time) nodes))]
                    [else (pass! up nodes)]))]
               [("message") (show! (field "text" (or text "")) (field "calls" (string->json more)))]
               [("tool-result") (show! (field "name" text) (field "outcome" more))]
-              [("context-opened")
-               (if (or (equal? text "compaction") (label id)) (show!) (pass! up nodes))]
-              [("moved") (if (or text (label id)) (show! (optional "text" text)) (pass! up nodes))]
-              [else (if (label id) (show!) (pass! up nodes))])))))
-
-  (define (vector->values v) (apply values (vector->list v))))
+              [("work-told" "user-command") (show! (field "text" text))]
+              [("message-abandoned") (show-if! text (optional "text" text))]
+              [("context-opened") (show-if! (equal? text "compaction") (field "text" text))]
+              [("moved") (show-if! text (optional "text" text))]
+              [else (show-if! #f (optional "text" text))]))))))

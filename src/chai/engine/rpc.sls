@@ -1,10 +1,11 @@
 (library (chai engine rpc)
-  (export protocol-version read-lines! result-line error-line notification-line request-line
+  (export protocol-version program-version read-lines! result-line error-line notification-line request-line
     rpc-refuse rpc-refusal? rpc-refusal-code rpc-refusal-data
     parse-code invalid-request-code no-method-code invalid-params-code internal-code)
   (import (chezscheme) (json) (net) (chai engine json))
 
-  (define protocol-version 2)
+  (define protocol-version 1)
+  (define program-version "0.1.0")
 
   (define parse-code -32700)
   (define invalid-request-code -32600)

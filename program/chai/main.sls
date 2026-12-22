@@ -1,15 +1,14 @@
 (library (chai main)
   (export main)
-  (import (chezscheme) (json) (ai) (chai engine) (chai plugin) (chai engine json) (chai engine apart)
-    (only (chai engine errors) condition-text)
+  (import (chezscheme) (json) (ai) (chai engine) (chai plugin) (chai engine json)
+    (chai engine apart) (only (chai engine errors) condition-text)
     (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file!)
     (only (chai engine registry) make-registry call-with-registry registry-problem)
     (only (chai engine opening) start-engine!)
     (only (chai engine store) open-store close-store! storage)
     (only (chai engine storage) storage-trouble? stored-session-exists? stored-session-list stored-records)
     (only (chai engine tree) record->json) (chai places) (chai tools bash) (chai tools files)
-    (chai tools conversing) (chai instructions) (chai launch)
-    (prefix (chai client) engine:))
+    (chai tools conversing) (chai instructions) (chai launch) (prefix (chai client) engine:))
 
   (define usage
     "usage: chai start          connect to Chai, or start it, and print its socket
@@ -158,9 +157,10 @@
       (format "~4,'0d-~2,'0d-~2,'0d ~2,'0d:~2,'0d" (date-year d) (date-month d) (date-day d)
         (date-hour d) (date-minute d))))
 
+  (define (padded text) (format "~10a" text))
   (define (show-session s)
     (printf "~a  ~a  ~a  ~a  ~a\n" (json-ref s "session") (when-active (json-ref s "active"))
-      (if (json-ref s "working") "working" "       ") (or (json-ref s "folder") "")
+      (padded (or (json-ref s "activity") "")) (or (json-ref s "folder") "")
       (first-line (or (json-ref s "name") (json-ref s "first") ""))))
 
   (define all 1000000000)

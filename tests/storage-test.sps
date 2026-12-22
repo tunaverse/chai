@@ -1,5 +1,5 @@
 (import (chezscheme) (test) (support) (scripted) (sqlite) (ai) (chai engine) (chai plugin) (chai engine json)
-  (chai engine system) (chai engine state) (chai engine files)
+  (chai engine system) (chai engine files)
   (rename (chai engine storage) (open-storage open-database))
   (only (chai engine core) engine-store) (only (chai engine store) storage) (only (chai engine errors) condition-text))
 
@@ -116,12 +116,34 @@
             (check-equal? 2 (length (list-sessions engine)))
             (say engine "b" "again")
             (check-equal? "ok again" (last-reply engine "b"))))))
-    '("INSERT INTO record(session, n, id, type, version, time, body) VALUES ('a', 9, 'x', 'from-later', 1, 0, '{}')"
+    '("INSERT INTO record(session, n, id, type, version, unknown, time, body) VALUES ('a', 9, 'x', 'from-later', 1, 'stop', 0, '{}')"
       "UPDATE record SET version = 2 WHERE session = 'a' AND n = 2"
       "UPDATE record SET body = '{\"parts\":' WHERE session = 'a' AND n = 2"
       "DELETE FROM record WHERE session = 'a' AND n = 4"
       "UPDATE record SET body = '{\"turn\":' WHERE session = 'a' AND type = 'turn-ended'"
       "UPDATE record SET body = 'x' WHERE session = 'a' AND type = 'user-message'")))
+
+(test "a record of a later program that may be ignored keeps its number and its place"
+  (with-folder folder
+    (made folder)
+    (with-database folder
+      (lambda (c)
+        (sqlite-execute-script c
+          "INSERT INTO record(session, n, id, parent, type, version, unknown, time, body)
+             SELECT 'a', 8, 'x', id, 'from-later', 1, 'ignore', 0, '{\"y\":1}' FROM record WHERE session = 'a' AND n = 7;
+           INSERT INTO record(session, n, id, type, version, unknown, time, body)
+             VALUES ('a', 9, 'z', 'of-the-session', 1, 'ignore', 0, '{}');
+           UPDATE record SET version = 2, unknown = 'ignore' WHERE session = 'b' AND type = 'turn-ended'")))
+    (call-with-engine folder plugins
+      (lambda (engine)
+        (check-equal? "x" (get (session-state engine "a") "end"))
+        (say engine "a" "again")
+        (check-equal? "ok again" (last-reply engine "a"))
+        (check-equal? '("x" 10) (let ([r (list-ref (records engine "a") 10)]) (list (get r "parent") (- (get r "n") 1))))
+        (move! engine "a" "x")
+        (let-values ([(fork messages) (fork-session! engine "a" "x")])
+          (say engine fork "more")
+          (check (member "from-later" (types engine fork))))))))
 
 (test "a reply that cannot be read, on a branch left behind, stops its own session only"
   (with-folder folder

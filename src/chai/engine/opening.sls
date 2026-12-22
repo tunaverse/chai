@@ -1,7 +1,9 @@
 (library (chai engine opening)
   (export start-engine! stop-engine!)
-  (import (chezscheme) (chai engine json) (chai engine errors) (chai engine system) (chai engine files) (chai engine state)
-    (chai engine storage) (chai engine store) (chai engine registry) (chai engine core) (chai engine loop))
+  (import (chezscheme) (chai engine json) (chai engine errors) (chai engine system)
+    (chai engine files) (chai engine state) (chai engine next-step) (chai engine events)
+    (chai engine storage) (chai engine store) (chai engine registry) (chai engine core)
+    (chai engine loop))
 
   (define (last-end from boot)
     (define last-boot (stored-meta from "boot"))
@@ -28,15 +30,16 @@
 
   (define (folder-list path) (if (file-directory? path) (directory-list path) '()))
 
-  ;; Of a session that cannot be read all is kept, as its records can be put
-  ;; right.
+  ;; Work that goes on keeps its folder. Of a session that cannot be read all
+  ;; is kept, as its records can be put right.
   (define (remove-old-work! engine sessions unreadable)
     (define folder (engine-folder engine))
     (for-each
       (lambda (session)
         (cond
           [(member session sessions)
-           (let ([open (map call-state-id (open-calls (state-of engine session)))])
+           (let* ([state (state-of engine session)]
+                  [open (append (map call-state-id (open-calls state)) (map work-call (state-works state)))])
              (for-each
                (lambda (call) (unless (member call open) (remove-work-folder! folder session call)))
                (folder-list (work-folder folder session))))]
@@ -48,7 +51,7 @@
   (define (note-the-end! engine session after)
     (let ([state (state-of engine session)])
       (when (and (not (string=? after "stop")) (not (state-stopped? state))
-                 (or (string=? after "reboot") (null? (state-requests state))))
+                 (or (string=? after "reboot") (null? (append (state-questions state) (state-requests state)))))
         (engine-save! engine session #f (draft "resumed" (object (field "after" after)))))))
 
   ;; Gives the sessions to go on with. What this engine finds of the one before
@@ -75,10 +78,12 @@
     (let ([store (open-store folder)])
       (and store
            (let ([engine (new-engine folder registry store run-session!)])
+             (registry-owner-set! registry engine)
              (keep-folder-while! store (lambda () (calls-at-work? engine)))
              (for-each (lambda (session) (wake-session! engine session))
                (guard (c [#t (close-store! store) (raise c)])
                  (engine-problem-set! engine (load!))
+                 (start-listening! engine)
                  (take-over! engine)))
              engine))))
 
@@ -101,6 +106,7 @@
     (engine-stage-set! engine 'stopped)
     (for-each (lambda (session) (cancel-model-call! engine session)) (busy-sessions engine))
     (wait-for-sessions cancel-patience)
+    (stop-listening! engine)
     ;; Not worth a wait for a full disk: the next engine takes it for a crash.
     (guard (c [(disk-trouble? c) (void)]) (set-meta! store "ended" "stop"))
     (close-store! store)))

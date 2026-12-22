@@ -1,0 +1,219 @@
+;;; Settings by layer, agents, what one message has for itself, the queue, and
+;;; when room is made.
+(import (chezscheme) (test) (support) (scripted) (json) (ai) (chai engine) (chai plugin)
+  (only (ai format) request-messages request-system request-tools request-effort)
+  (only (chai engine system) path-join) (only (chai engine json) json-ref)
+  (chai engine settings) (chai engine patterns))
+
+(define-syntax with-script
+  (syntax-rules ()
+    [(_ (script engine session) lines (add ...) body ...)
+     (let ([script (make-script lines)])
+       (call-with-test-engine (scripted-plugins script add ...)
+         (lambda (engine session) body ...)))]))
+
+(define (now engine s name) (get (session-state engine s) "settings" name))
+(define (last-asked engine s) (last-body engine s "model-started"))
+(define (last-request script) (car (script-requests script)))
+(define (agent name . fields) (lambda () (register-agent! name fields)))
+(define echo (tool "echo" (lambda (call) (done "x"))))
+
+(test "what was chosen since the agent was comes before the agent's, and that before the rest"
+  (with-script (script engine s) '()
+    ((agent "a" '(model . "of-a") '(steps . 7)) (agent "b" '(description . "none of its own")))
+    (check-equal? "m1" (now engine s "model"))
+    (change-settings! engine s '((model . "mine") (effort . high)))
+    (change-settings! engine s '((agent . "a")))
+    (check-equal? '("of-a" 7 "high") (map (lambda (n) (now engine s n)) '("model" "steps" "effort")))
+    (say engine s "x")
+    (check-equal? "of-a" (get (last-asked engine s) "model"))
+    (check-equal? "a" (get (session-state engine s) "agent"))
+    (change-settings! engine s '((model . "other")))
+    (check-equal? "other" (now engine s "model"))
+    ;; Taken away, the agent's counts again.
+    (change-settings! engine s '((model . #f)))
+    (check-equal? "of-a" (now engine s "model"))
+    (change-settings! engine s '((agent . "b")))
+    (check-equal? "m1" (now engine s "model"))
+    (change-settings! engine s '((agent . "a") (model . "both")))
+    (check-equal? "both" (now engine s "model"))
+    (change-settings! engine s '((agent . #f)))
+    (check-equal? '(#f #f) (list (get (session-state engine s) "agent") (now engine s "steps")))))
+
+(test "of an agent's models the first of the session's provider is taken, else the first there is"
+  (with-script (script engine s) '()
+    ((lambda () (register-provider! "second" (script-provider (make-script '()))))
+     (agent "a" '(model "none/x" "second/y" "scripted/z")) (agent "b" '(model "none/x" "second/y")) (agent "c" '(model "none/x")))
+    (say engine s "x")
+    (for-each
+      (lambda (name provider model)
+        (change-settings! engine s (list (cons 'agent name)))
+        (check-equal? (list provider model) (list (now engine s "provider") (now engine s "model"))))
+      '("a" "b" "c") '("scripted" "second" "scripted") '("z" "y" "m1"))))
+
+(test "an agent that has gone is still the session's, and a wrong one is refused"
+  (let ([folder (new-folder)] [script (make-script '())])
+    (call-with-engine folder (scripted-plugins script (agent "a" '(text . "Be brief.")))
+      (lambda (engine) (create-session! engine folder '((agent . "a")) "s")))
+    (call-with-engine folder (scripted-plugins script)
+      (lambda (engine)
+        (say engine "s" "x")
+        (check-equal? '("Be brief.") (request-system (last-request script)))
+        (check-raises assertion-violation? (change-settings! engine "s" '((agent . "a"))))
+        (check-raises assertion-violation? (change-settings! engine "s" '((agent . ((name . "x") (nonsense . 1))))))))
+    (check-raises assertion-violation?
+      (call-with-engine folder (scripted-plugins script (agent "a" '(prompt . "sometimes"))) void))
+    (remove-folder folder)))
+
+(define (told script) (filter (lambda (m) (and (pair? m) (eq? (car m) 'told))) (shown (last-request script))))
+
+(test "what differs in another agent's prompt and tools is told after the conversation, on each branch"
+  (with-script (script engine s) '()
+    ((lambda () (register-prompt-section! "identity" (lambda (session) "You are."))) echo
+     (agent "chai" '(text . "Do it.")) (agent "plan" '(text . "Only plan.") '(tools)))
+    (change-settings! engine s '((agent . "chai")))
+    (say engine s "one" "two")
+    (check-equal? '("You are." "Do it.") (request-system (last-request script)))
+    (change-settings! engine s '((agent . "plan")))
+    (say engine s "three" "four")
+    (check-equal? 1 (length (told script)))
+    (check (contains? (cadar (told script)) "Only plan."))
+    (check (member '(tools () ("echo")) (shown (last-request script))))
+    ;; Where the branch knows the agent before, the one of today is told.
+    (move! engine s (said-id engine s "two"))
+    (say engine s "again")
+    (check (contains? (cadr (car (reverse (told script)))) "Only plan."))
+    (change-settings! engine s '((agent . "chai")))
+    (say engine s "back")
+    (check (contains? (cadr (car (reverse (told script)))) "Do it."))
+    (check-equal? 1 (count-of "context-opened" engine s))
+    (check-equal? '("You are." "Do it.") (request-system (last-request script)))))
+
+(test "an agent whose text stands in place of the prompt has a context of its own"
+  (with-script (script engine s) '()
+    ((lambda () (register-prompt-section! "identity" (lambda (session) "You are.")))
+     (agent "mail" '(text . "Mail only.") '(prompt . "replace")))
+    (say engine s "one")
+    (change-settings! engine s '((agent . "mail")))
+    (say engine s "two")
+    (check-equal? '("Mail only.") (request-system (last-request script)))
+    (check-equal? "agent" (get (last-body engine s "context-opened") "why"))
+    (change-settings! engine s '((agent . #f) (prompt . "And more.")))
+    (say engine s "three")
+    (check-equal? '("You are." "And more.") (request-system (last-request script)))
+    (check-equal? "one" (car (shown (last-request script))))))
+
+(define (send-with engine s text settings)
+  (send! engine s text 'follow-up #f settings))
+
+(test "a message's settings hold for the turn that it begins, also when that is gone on with"
+  (with-script (script engine s) '(("go" ((call "echo")) ((tries (fail quota "no" #f)) "end"))
+                                   ("own" ((call "echo")) ((tries ((fail quota "no" #f)) "end")))) (echo)
+    (send-with engine s "own" '((model . "own") (steps . 9)))
+    (wait engine s)
+    (check-equal? "failed" (get (last-body engine s "turn-ended") "reason"))
+    (continue! engine s)
+    (wait engine s)
+    (check-equal? '("own" "own" "own") (map (lambda (b) (get b "model")) (bodies engine s "model-started")))
+    (say engine s "next")
+    (check-equal? "m1" (get (last-asked engine s) "model"))
+    (check-raises assertion-violation? (send-with engine s "x" '((folder . "/"))))
+    (check-raises assertion-violation? (send! engine s "x" 'steer #f '((model . "m"))))))
+
+(define (takes engine s) (map (lambda (b) (vector-length (get b "takes"))) (bodies engine s "model-started")))
+
+(test "the queue goes one by one or together, and follow-ups with other settings go apart"
+  (for-each
+    (lambda (settings expected)
+      (let ([engine-box (box #f)])
+        (define (fill call)
+          (let ([engine (unbox engine-box)])
+            (for-each (lambda (t) (send! engine "s" t 'steer)) '("s1" "s2"))
+            (for-each (lambda (t) (send! engine "s" t)) '("f1" "f2"))
+            (send-with engine "s" "f3" '((model . "own")))
+            (send! engine "s" "f4"))
+          (done "x"))
+        (with-script (script engine s) '(("go" ((call "fill")) "end")) ((tool "fill" fill))
+          (set-box! engine-box engine)
+          (change-settings! engine s settings)
+          (say engine s "go")
+          (check-equal? expected (takes engine s)))))
+    '(() ((follow-ups . all)) ((steering . one-at-a-time)))
+    '((1 2 1 1 1 1) (1 2 2 1 1) (1 1 1 1 1 1 1))))
+
+(test "a session has the tools that its patterns name"
+  (with-script (script engine s) '() (echo (tool "edit" done) (tool "tuna_read" done) (tool "tuna_write" done))
+    (define (names) (map tool-name (request-tools (last-request script))))
+    (change-settings! engine s '((tools "tuna_*" "echo") (without-tools "*_write")))
+    (say engine s "a")
+    (check-equal? '("echo" "tuna_read") (names))
+    (change-settings! engine s '((tools . ()) (without-tools . #f)))
+    (say engine s "b")
+    (check (member '(tools () ("echo" "tuna_read")) (shown (last-request script))))))
+
+(test "a * in a pattern stands for any text"
+  (for-each
+    (lambda (pattern text matches) (check-equal? matches (matches? pattern text)))
+    '("" "*" "git push*" "git push*" "*.ss" "a*b*c" "a*b*c" "a" "**" "ab*")
+    '("" "" "git push -f" "git pull" "x.ss.ss" "a-bb-b-c" "a-c-b" "ab" "x" "a")
+    '(#t #t #t #f #t #t #f #f #t #f)))
+
+;;; ---------------------------------------------------------------- making room
+
+(define long (make-string 3000 #\a))
+(define talk '(("one" ((call "echo")) "first") ("two" "second") ("three" ((call "echo")) "third")))
+
+(define (with-window size add)
+  (lambda ()
+    (let* ([folder (new-folder)] [path (path-join folder "models.json")])
+      (call-with-output-file path
+        (lambda (out) (display (json->string `(("scripted" ("small" ("window" . ,size))))) out)))
+      (read-models! path)
+      (remove-folder folder))
+    (set-default-settings! '((model . "small")))
+    (add)))
+(define (whys engine s) (map (lambda (b) (get b "why")) (bodies engine s "context-opened")))
+
+;; The script says that each request had 18 tokens.
+(test "room is made before the window is full, unless the user wants none made"
+  (for-each
+    (lambda (size settings expected)
+      (with-script (script engine s) talk ((with-window size echo))
+        (change-settings! engine s settings)
+        (say engine s "one" "two")
+        (check-equal? expected (cdr (whys engine s)))
+        (check-equal? "second" (last-reply engine s))
+        (check (for-all (lambda (b) (equal? (get b "reason") "done")) (bodies engine s "turn-ended")))))
+    '(19 40 40 19) '(() () ((compaction-share . 1/4)) ((compaction . off)))
+    '(("compaction" "compaction" "compaction") () ("compaction" "compaction" "compaction") ())))
+
+(test "room that cannot be made is not missed until the vendor refuses"
+  (let ([script (make-script talk '((fail bad-request "no" #f)))])
+    (call-with-test-engine (scripted-plugins script (with-window 19 echo))
+      (lambda (engine s)
+        (say engine s "one" "two")
+        (check-equal? "second" (last-reply engine s))
+        (check-equal? '("done" "done") (map (lambda (b) (get b "reason")) (bodies engine s "turn-ended")))
+        (check-equal? '("start") (whys engine s))))))
+
+(test "a summary can have its own words, and another model"
+  (with-script (script engine s) talk (echo)
+    (say engine s "one" "two" "three")
+    (change-settings! engine s '((compaction-model . "cheap")))
+    (compact! engine s "Keep the names.")
+    (wait engine s)
+    (check-equal? "cheap" (get (last-asked engine s) "model"))
+    (check (contains? (car (shown (last-request script))) "Keep the names."))
+    (check-equal? "compaction" (car (reverse (whys engine s))))))
+
+(test "settings are read as they are written in Scheme, and wrong ones named"
+  (check-equal?
+    '(("rules" . #((("action" . "edit") ("effect" . "deny"))
+                   (("action" . "bash") ("pattern" . "git push*") ("effect" . "ask"))))
+      ("tools" . #()) ("metadata" ("a" . 1)))
+    (settings->json '((rules (edit deny) (bash "git push*" ask)) (tools) (metadata ("a" . 1)))))
+  (for-each
+    (lambda (settings what)
+      (check (contains? (settings-problem (settings->json settings) values values) what)))
+    '(((colour . "red")) ((steps . 0)) ((rules (edit maybe))) ((compaction-share . 2)) ((agent . ((text . "x")))))
+    '("no setting named \"colour\"" "not a value for steps" "not a value for rules" "for compaction-share" "for agent")))

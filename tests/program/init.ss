@@ -42,7 +42,7 @@
     (let loop ([i 0])
       (and (<= (+ i m) n) (or (string=? (substring text i (+ i m)) part) (loop (+ i 1)))))))
 
-(register-hook! 'before-tool "approval"
+(register-hook! 'call "approval"
   (lambda (call)
     (let ([command (call-argument call "command")])
       (if (and (string? command) (contains? command "#approve")) (ask "May this run?") allow))))

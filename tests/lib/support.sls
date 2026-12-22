@@ -2,7 +2,7 @@
   (export new-folder remove-folder call-with-test-engine call-with-engine work-folder-of
     scripted-plugins say wait records types bodies last-body record-of said-id get
     contains? eventually call-refused results outcomes count-of
-    define-gate tool hook tiny-png)
+    define-gate tool hook listener sections-of question-of tiny-png)
   (import (chezscheme) (json) (ai) (chai engine) (only (chai plugin) make-agent-tool) (chai engine json) (chai engine system) (scripted)
     (only (chai engine core) engine-store) (only (chai engine store) storage)
     (only (chai engine storage) stored-records) (only (chai engine tree) record->json))
@@ -110,7 +110,14 @@
   (define (tool name start . more)
     (lambda ()
       (register-tool! (apply make-agent-tool name "" '(("type" . "object")) start more))))
-  (define (hook point name procedure) (lambda () (register-hook! point name procedure)))
+  (define (hook point name procedure . seconds)
+    (lambda () (apply register-hook! point name procedure seconds)))
+  (define (listener event name procedure) (lambda () (register-listener! event name procedure)))
+
+  ;; The texts of a context's prompt.
+  (define (sections-of context) (map (lambda (s) (get s "text")) (vector->list (get context "sections"))))
+  ;; The only question of a request.
+  (define (question-of request) (get (vector-ref (get request "questions") 0) "text"))
 
   (define (tiny-png width)
     (let ([bytes (make-bytevector 24 0)])

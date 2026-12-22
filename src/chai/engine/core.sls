@@ -10,9 +10,12 @@
     cancel-model-call! stop-turn!
     lock-for! unlock-for! hold-lock!
 
-    settings-to-save session-environment command-environment hook-limit hook-trouble view-of)
-  (import (chezscheme) (only (process) environment-variables) (ai) (chai engine json) (chai engine errors)
-    (chai engine system) (chai engine apart) (chai engine live) (chai engine presence) (chai engine state) (chai engine store)
+    settings-to-save session-environment command-environment view-of run-hook hook-trouble
+    announce! events-left? next-event event-heard! engine-tell-clients engine-tell-clients-set! hold-open! release!
+    held-open?)
+  (import (chezscheme) (only (process) environment-variables) (ai) (chai engine json)
+    (chai engine errors) (chai engine system) (chai engine apart) (chai engine live)
+    (chai engine presence) (chai engine state) (chai engine next-step) (chai engine store)
     (chai engine registry))
 
   (define-record-type (engine new-engine engine?) (nongenerative) (sealed #t)
@@ -26,14 +29,17 @@
                         ; those that threads look after
             cancelling  ; session -> (call . #t) ..., of those that were told to end
             locks       ; key -> (session . call)
+            (mutable events)         ; what listeners are to hear of, latest first
+            (mutable holds)          ; how many plugins want this process to stay
+            (mutable tell-clients)   ; tells every client of a plugin's event
             (mutable stage)          ; running, leaving or stopped
             (mutable problem))       ; why no turn may run, or #f
     (protocol
       (lambda (new)
         (lambda (folder registry store work)
           (new folder registry store (make-live) (make-presence) work (make-mutex) (make-condition)
-            (string-table) (string-table) (string-table) (string-table) (string-table) 'running
-            #f)))))
+            (string-table) (string-table) (string-table) (string-table) (string-table) '() 0
+            void 'running #f)))))
 
   (define (string-table) (make-hashtable string-hash string=?))
 
@@ -70,7 +76,9 @@
   ;; To be called after a record from outside the session's own thread.
   (define (wake-session! engine session)
     (define (run! run)
-      (start-thread (lambda () ((engine-work engine) engine run))
+      (start-thread
+        (lambda ()
+          (call-with-registry (engine-registry engine) (lambda () ((engine-work engine) engine run))))
         (lambda (c)
           (with-engine engine
             (when (eq? (hashtable-ref (engine-runs engine) session #f) run)
@@ -178,30 +186,82 @@
         (hashtable-keys locks))
       (condition-broadcast (engine-changed engine))))
 
-  ;; A client can give its whole environment, keys included.
-  (define (settings-to-save engine settings)
+  ;; An event that no listener wants is dropped, but for the last, which ends
+  ;; the thread that tells them.
+  (define (announce! engine event session body)
+    (when (or (eq? event 'closing) (pair? (registered-listeners (engine-registry engine) event)))
+      (with-engine engine
+        (engine-events-set! engine (cons (list event session body) (engine-events engine)))
+        (condition-broadcast (engine-changed engine)))))
+  (define (events-left? engine) (with-engine engine (pair? (engine-events engine))))
+  ;; The oldest, once there is one. It stays until it was heard.
+  (define (next-event engine)
+    (with-mutex (engine-mutex engine)
+      (let loop ()
+        (cond
+          [(pair? (engine-events engine)) (car (last-pair (engine-events engine)))]
+          [else (condition-wait (engine-changed engine) (engine-mutex engine)) (loop)]))))
+  (define (event-heard! engine event)
+    (with-engine engine (engine-events-set! engine (remq event (engine-events engine)))))
+
+  (define (hold-open! engine) (with-engine engine (engine-holds-set! engine (+ (engine-holds engine) 1))))
+  (define (release! engine) (with-engine engine (engine-holds-set! engine (- (engine-holds engine) 1))))
+  (define (held-open? engine) (with-engine engine (> (engine-holds engine) 0)))
+
+  ;; The first of the models that an agent names whose provider is there, that
+  ;; of the session if it is among them.
+  (define (settled-agent registry definition provider)
+    (define (parted name)
+      (let loop ([i 0])
+        (cond
+          [(= i (string-length name)) (cons provider name)]
+          [(char=? (string-ref name i) #\/)
+           (cons (substring name 0 i) (substring name (+ i 1) (string-length name)))]
+          [else (loop (+ i 1))])))
+    (define named (json-ref definition "model"))
+    (define all (map parted (if (string? named) (list named) (items named))))
+    (define able (filter (lambda (m) (and (car m) (find-provider registry (car m)))) all))
+    (define chosen (or (assoc provider able) (and (pair? able) (car able))))
+    (append (without-fields definition '("provider" "model"))
+      (if chosen (object (field "provider" (car chosen)) (field "model" (cdr chosen))) '())))
+
+  ;; As the session keeps them: an agent whole, so that it goes on when its
+  ;; file is gone, and an environment without keys, as a client can give all
+  ;; of its own.
+  (define (settings-to-save engine settings provider)
+    (define registry (engine-registry engine))
     (map (lambda (s)
-           (if (and (string=? (car s) "environment") (cdr s))
-               (cons (car s) (without-keys (engine-registry engine) (cdr s)))
-               s))
+           (define value (cdr s))
+           (cons (car s)
+             (cond
+               [(memq value '(#f null)) (if (string=? (car s) "agent") '() 'null)]
+               [(string=? (car s) "environment") (without-keys registry value)]
+               [(string=? (car s) "agent")
+                (settled-agent registry (if (string? value) (find-agent registry value) value)
+                  (or (json-ref settings "provider") provider (json-ref (default-settings registry) "provider")))]
+               [else value])))
          settings))
 
   (define (session-environment state)
     (replace-fields (or (json-ref (state-created state) "environment") '())
-      (or (state-setting state "environment") '())))
+      (or (session-setting state "environment") '())))
 
   ;; What a command prints is saved, and sent to a provider.
   (define (command-environment engine state)
     (without-keys (engine-registry engine)
       (replace-fields (environment-variables) (session-environment state))))
 
-  (define hook-limit (make-parameter 10000))
+  ;; What run-apart gives.
+  (define (run-hook engine hook stop? . arguments)
+    (call-with-registry (engine-registry engine)
+      (lambda ()
+        (run-apart (hook-limit hook) stop? (lambda () (apply (hook-procedure hook) arguments))))))
 
-  (define (hook-trouble name result)
+  (define (hook-trouble hook result)
+    (define name (hook-name hook))
     (case (car result)
       [(raised) (format "the hook ~s raised: ~a" name (condition-text (cadr result)))]
-      [(left) (format "the hook ~s took longer than ~a ms" name (hook-limit))]
+      [(left) (format "the hook ~s took longer than ~a s" name (/ (hook-limit hook) 1000.0))]
       [else (format "the hook ~s gave ~s" name (cadr result))]))
 
-  (define (view-of engine session state)
-    (make-session engine session (json-ref (state-created state) "folder"))))
+  (define (view-of engine session state) (make-session engine session (state-folder state))))

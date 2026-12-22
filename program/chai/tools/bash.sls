@@ -212,11 +212,11 @@
                     (stop-and-tell why))]
               [else (rest!) (loop shown)])))))
 
-  (define default-timeout 600)
+  (define usual-seconds 600)
 
   (define (start call)
     (define command (call-argument call "command"))
-    (define timeout (or (call-argument call "timeout") default-timeout))
+    (define timeout (or (call-argument call "timeout") (session-setting (call-session call) 'command-time) usual-seconds))
     (cond
       [(not (string? command)) (failed "command must be a string")]
       [(not (and (real? timeout) (> timeout 0))) (failed "timeout must be a number of seconds")]

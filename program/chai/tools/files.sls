@@ -445,7 +445,7 @@
     (make-agent-tool "read" "Reads a text file, up to 2000 lines at a time."
       (schema '("path") path-property '("from" "integer" "The number of the first line, from 1")
         '("lines" "integer" "How many lines"))
-      read-file))
+      read-file #f #f '(reads-only)))
   (define write-tool
     (make-agent-tool "write" "Writes a whole text file, and the folders it is in. To change a part of one, use edit."
       (schema '("path" "content") path-property '("content" "string" "All of the file"))

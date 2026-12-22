@@ -1,9 +1,10 @@
 (library (chai engine server)
   (export serve)
-  (import (chezscheme) (json) (net) (net unix) (chai engine json) (chai engine errors) (chai engine system)
-    (chai engine apart) (chai engine rpc) (chai engine files) (chai engine settings) (chai engine presence) (chai engine state)
-    (chai engine storage) (chai engine store) (chai engine registry) (chai engine core) (chai engine client-tools)
-    (chai engine status) (chai engine commands))
+  (import (chezscheme) (json) (net) (net unix) (chai engine json) (chai engine errors)
+    (chai engine system) (chai engine apart) (chai engine rpc) (chai engine files)
+    (chai engine settings) (chai engine presence) (chai engine state) (chai engine storage)
+    (chai engine store) (chai engine registry) (chai engine core) (chai engine client-tools)
+    (chai engine status) (chai engine commands) (only (chai engine sessions) post-message!))
 
   (define own-pid (foreign-procedure "getpid" () int))
   (define own-user (foreign-procedure "geteuid" () unsigned-32))
@@ -13,7 +14,9 @@
   (define no-hello-code 2)
   (define instance-in-use-code 5)
   (define (session-error-code kind)
-    (case kind [(out-of-date) 3] [(unreadable) 4] [(working) 6] [(no-session) 7] [else internal-code]))
+    (case kind
+      [(out-of-date) 3] [(unreadable) 4] [(working) 6] [(no-session) 7] [(refused) 8]
+      [else internal-code]))
 
   (define-record-type server (nongenerative) (sealed #t)
     (fields engine accepting
@@ -27,9 +30,11 @@
             (mutable outbox) (mutable waiting)   ; lines, latest first, and their number
             (mutable watches)                    ; (session . watch) ...
             (mutable new-watch)                  ; begins once its reply is in the outbox
+            (mutable listed)                     ; session -> (version . entry) as last told to who
+                                                 ; watches the list, or #f
             (mutable greeted?) (mutable closed?)
             (mutable instance) (mutable notify))
-    (protocol (lambda (new) (lambda (socket) (new socket '() 0 '() #f #f #f #f #f)))))
+    (protocol (lambda (new) (lambda (socket) (new socket '() 0 '() #f #f #f #f #f #f)))))
 
   (define (store-of server) (engine-store (server-engine server)))
 
@@ -69,24 +74,47 @@
       (unless (watch-news! (cdr entry) tell)
         (with-store store (client-watches-set! client (remq entry (client-watches client))))))
     (define (due) (filter (lambda (entry) (watch-due? (cdr entry))) (client-watches client)))
+    ;; (session . version) of those that changed since. The store's mutex is
+    ;; held.
+    (define (changed)
+      (define listed (client-listed client))
+      (if listed
+          (remp
+            (lambda (v)
+              (let ([told (hashtable-ref listed (car v) #f)]) (and told (= (car told) (cdr v)))))
+            (session-versions store))
+          '()))
+    (define (tell-listed! v)
+      (define session (car v))
+      (define listed (client-listed client))
+      (let ([entry (session-entry (server-engine server) session)]
+            [told (hashtable-ref listed session '(#f . untold))])
+        (unless (equal? entry (cdr told))
+          (send!
+            (if entry
+                (notification-line "listed" (object (field "session" entry)))
+                (notification-line "deleted" (object (field "session" session))))))
+        (with-store store (hashtable-set! listed session (cons (cdr v) entry)))))
     (define (something? news?)
       (lambda ()
-        (or (client-closed? client) (pair? (client-outbox client)) (and news? (pair? (due))))))
+        (or (client-closed? client) (pair? (client-outbox client))
+            (and news? (or (pair? (due)) (pair? (changed)))))))
     (let loop ([told-at 0])
       (let ([early (- (+ told-at news-interval) (monotonic-milliseconds))])
         (if (> early 0)
             (wait-store! store (something? #f) early)
             (wait-store! store (something? #t)))
         (unless (client-closed? client)
-          (let-values ([(lines entries)
+          (let-values ([(lines entries sessions)
                         (with-store store
                           (let ([lines (reverse (client-outbox client))])
                             (client-outbox-set! client '())
                             (client-waiting-set! client 0)
-                            (values lines (if (> early 0) '() (due)))))])
+                            (if (> early 0) (values lines '() '()) (values lines (due) (changed)))))])
             (for-each send! lines)
             (for-each tell-news! entries)
-            (loop (if (null? entries) told-at (monotonic-milliseconds))))))))
+            (for-each tell-listed! sessions)
+            (loop (if (and (null? entries) (null? sessions)) told-at (monotonic-milliseconds))))))))
 
   (define (close-client! server client)
     (define store (store-of server))
@@ -189,7 +217,8 @@
   (define (greet! server client params)
     (define engine (server-engine server))
     (define instance (optional-text params "instance"))
-    (define about (object (field "protocol" protocol-version) (field "pid" (own-pid))))
+    (define about
+      (object (field "protocol" protocol-version) (field "version" program-version) (field "pid" (own-pid))))
     (unless (eqv? (json-ref params "protocol") protocol-version)
       (rpc-refuse other-protocol-code (format "Chai speaks version ~a of the protocol" protocol-version)
         about))
@@ -209,12 +238,15 @@
   (define (place->json saved)
     (if saved (object (field "n" (car saved)) (field "id" (cdr saved))) (object)))
 
+  ;; What a client needs to have a message said again.
+  (define (words-of body)
+    (filter (lambda (f) (member (car f) '("parts" "typed" "label" "origin" "settings"))) body))
   (define (message->json message)
-    (object (field "id" (json-ref message "id")) (field "parts" (json-ref message "parts"))))
+    (object (field "id" (json-ref message "id")) (words-of message)))
   (define (messages->json messages) (list->vector (map message->json messages)))
   (define (places->json messages)
     (list->vector
-      (map (lambda (m) (object (field "id" (car m)) (field "parts" (cdr m)))) messages)))
+      (map (lambda (m) (object (field "id" (car m)) (words-of (cdr m)))) messages)))
 
   (define (carry-out server client method params)
     (define engine (server-engine server))
@@ -225,17 +257,28 @@
           (refuse 'no-session "there is no such session" id))
         id))
     (define request (optional-text params "request"))
-    (define (author) (or (optional-text params "author") "user"))
+    (define (origin)
+      (let ([label (optional-text params "client")])
+        (append user-origin (optional "client" label))))
     (define (new-session name)
       (param params name "an id for a session: letters, digits, dots, - and _" session-id?))
     (define (settings)
       (let* ([given
-              (map (lambda (s) (if (eq? (cdr s) 'null) (cons (car s) #f) s))
-                   (name-and-values params "settings"))]
-             [problem
-              (settings-problem given (lambda (name) (find-provider (engine-registry engine) name)))])
+              (name-and-values params "settings")]
+             [problem (wrong-settings (engine-registry engine) given)])
         (when problem (wrong-param problem))
         given))
+    (define (message-settings mode settings)
+      (cond
+        [(message-settings-problem mode settings) => wrong-param]
+        [(null? settings) '()]
+        [else (field "settings" settings)]))
+    (define (summary)
+      (let ([given (assoc "summary" params)])
+        (cond
+          [(not given) 'as-set]
+          [(json-ref (cdr given)) (or (optional-text params "instructions") #t)]
+          [else #f])))
     (define (content)
       (with-param "content"
         (given->content (engine-folder engine) (or (json-ref params "text") (json-ref params "parts")))))
@@ -255,7 +298,24 @@
          (object))]
       [("delete") (delete! engine (text params "session")) (object)]
       [("state") (session-status engine (session))]
-      [("tree") (tree-of engine (session))]
+      [("tree") (tree-of engine (session) (json-ref params "all"))]
+      [("watch-list")
+       (with-store store
+         (let ([listed (make-hashtable string-hash string=?)])
+           (for-each (lambda (v) (hashtable-set! listed (car v) (cons (cdr v) 'untold))) (session-versions store))
+           (client-listed-set! client listed)))
+       (object)]
+      [("unwatch-list") (with-store store (client-listed-set! client #f)) (object)]
+      [("agents")
+       (object
+         (field "agents"
+           (list->vector
+             (map (lambda (a)
+                    (filter
+                      (lambda (f)
+                        (member (car f) '("name" "description" "model" "effort" "mode" "hidden")))
+                      (cdr a)))
+                  (registered (engine-registry engine) 'agent)))))]
       [("history")
        (call-with-values
          (lambda ()
@@ -271,26 +331,47 @@
       [("send")
        (let ([mode (or (optional-text params "mode") "follow-up")])
          (unless (member mode '("steer" "follow-up")) (wrong-param "mode must be steer or follow-up"))
-         (place->json (send-message! engine (session) (content) mode (author) request)))]
+         (place->json
+           (post-message! save! engine (session) (content) (origin)
+             (object (field "mode" mode) (optional "typed" (optional-text params "typed"))
+               (optional "label" (optional-text params "label"))
+               (optional "replaces" (optional-text params "replaces"))
+               (message-settings mode (settings)))
+             request)))]
       [("take-back")
-       (object (field "messages" (messages->json (take-back-messages! engine (session) request))))]
+       (object
+         (field "messages"
+           (messages->json (take-back-messages! engine (session) (optional-text params "id") request))))]
       [("cancel")
        (object
          (field "messages"
            (messages->json (end-turn! engine (session) (turn params) request))))]
-      [("continue") (place->json (go-on! engine (session) (turn params) (author) request))]
+      [("continue") (place->json (go-on! engine (session) (turn params) (origin) request))]
       [("answer")
        (place->json
-         (answer-request! engine (session) (text params "id") (text params "value")
-           (optional-text params "words") (author) request))]
+         (answer-request! engine (session) (text params "id")
+           (object (optional "value" (optional-text params "value"))
+             (optional "scope" (optional-text params "scope"))
+             (optional "words" (optional-text params "words"))
+             (let ([answers (name-and-values params "answers")])
+               (if (null? answers) '() (field "answers" answers)))
+             (field "origin" (origin)))
+           request))]
       [("settings") (place->json (change! engine (session) (settings) request))]
-      [("compact") (place->json (ask-for-context! engine (session) "summary" request))]
-      [("reload") (place->json (ask-for-context! engine (session) "reload" request))]
+      [("compact") (place->json (ask-for-context! engine (session) "summary" (optional-text params "instructions") request))]
+      [("reload") (place->json (ask-for-context! engine (session) "reload" #f request))]
       [("move")
        (let-values ([(moved messages)
                      (move-to! engine (session) (text params "to") (text params "from")
-                       (and (json-ref params "summary") (or (optional-text params "instructions") #t)) request)])
+                       (summary) request)])
          (object (field "moved" (symbol->string moved)) (field "messages" (places->json messages))))]
+      [("hide")
+       (place->json
+         (hide! engine (session)
+           (vector->list
+             (param params "records" "a list of records' ids"
+               (lambda (v) (and (vector? v) (> (vector-length v) 0) (for-all string? (vector->list v))))))
+           request))]
       [("fork")
        (object
          (field "messages"
@@ -312,13 +393,24 @@
               [wanted? (return! (engine-presence engine) id (text params "call") outcome)])
          (when wanted? (wake-waiters! store))
          (object (field "wanted" wanted?)))]
-      [else (rpc-refuse no-method-code (string-append "there is no method " method))]))
+      [else (plugin-method engine method params)]))
+
+  (define (plugin-method engine method params)
+    (define procedure (find-registered (engine-registry engine) 'method method))
+    (unless procedure (rpc-refuse no-method-code (string-append "there is no method " method)))
+    (let ([result (run-hook engine (make-hook method procedure method-patience) (lambda () #f) params)])
+      (case (car result)
+        [(returned) (cadr result)]
+        [(raised) (rpc-refuse internal-code (condition-text (cadr result)))]
+        [else (rpc-refuse internal-code "it took too long")])))
+
+  (define method-patience 60000)
 
   (define (turn params) (param params "turn" "a turn's number" fixnum?))
 
   (define (given-environment params)
     (let ([given (name-and-values params "environment")])
-      (or (and (not (settings-problem (object (field "environment" given)) not)) given)
+      (or (and (not (settings-problem (object (field "environment" given)) not not)) given)
           (wrong-param "environment must be an object of strings"))))
 
   (define (watch! engine client session params records->json)
@@ -349,7 +441,10 @@
         (object (field "name" (agent-tool-name tool))
           (field "description" (agent-tool-description tool))
           (field "parameters" (agent-tool-parameters tool)) (field "client" instance)
-          (if (json-ref t "rerunnable") (field "rerunnable" #t) '()))))
+          (apply object
+            (map (lambda (trait) (if (eq? (json-ref t trait) #t) (field trait #t) '()))
+                 '("rerunnable" "reads-only" "alone" "needs-user")))
+          (optional "touches" (json-ref t "touches")))))
     (define tools
       (map offered (vector->list (param params "tools" "a list of tools" vector?))))
     (define names (map (lambda (t) (json-ref t "name")) tools))
@@ -385,6 +480,7 @@
     (define server (make-server engine accepting '() (monotonic-milliseconds) #f))
     (define (idle?)
       (and idle-limit (null? (server-clients server)) (null? (busy-sessions engine))
+           (not (held-open? engine)) (not (events-left? engine))
            (> (- (monotonic-milliseconds) (server-used-at server)) idle-limit)))
     (define (accept! listener)
       (guard (c [(and (socket-error? c) (memq (socket-error-errno c) '(etimedout ecanceled))) (void)]
@@ -398,6 +494,11 @@
         (ensure-folder! (path-parent path))
         (or (lock-file! (string-append path ".lock"))
             (error 'serve-engine! "another Chai answers there" path))))
+    (define (tell-clients event)
+      (for-each
+        (lambda (client)
+          (when (client-greeted? client) (post! server client (notification-line "event" event))))
+        (with-store store (server-clients server))))
     (define listener (make-unix-socket 'stream))
     ;; Only who holds the lock may take away a socket that is there.
     (define (remove-socket!) (when (file-exists? path) (delete-file path)))
@@ -405,6 +506,7 @@
       void
       (lambda ()
         (remove-socket!)
+        (engine-tell-clients-set! engine tell-clients)
         (unix-socket-bind! listener path)
         (chmod path #o600)
         (socket-listen! listener)
@@ -418,6 +520,7 @@
             [else (accept! listener) (loop)])))
       (lambda ()
         (unless (port-closed? lock)
+          (engine-tell-clients-set! engine void)
           (socket-close! listener)
           (remove-socket!)
           (close-port lock)))))

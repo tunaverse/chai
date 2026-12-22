@@ -4,17 +4,19 @@
 
     create-session! delete-session! fork-session! list-sessions
     send! take-back! cancel-turn! continue! answer!
-    move! label! session-tree session-history session-state watch-session
+    hide! move! label! session-tree session-history session-state watch-session
     change-settings! compact! reload!
 
     session-error? session-error-kind
 
-    register-provider! register-tool! register-hook! register-prompt-section!
-    set-default-settings! load-plugin)
-  (import (chezscheme) (chai engine errors) (chai engine system) (chai engine files) (chai engine settings) (chai engine state)
-    (only (chai engine store) with-store wait-store! session-version touch!) (chai engine registry)
-    (chai engine core) (chai engine status) (chai engine opening) (chai engine commands) (chai engine server) (only (chai engine sessions) last-words)
-    (only (chai engine apart) start-thread))
+    register-provider! register-tool! register-agent! register-prompt-section! register-hook!
+    register-listener! register-method! set-default-settings! load-plugin)
+  (import (chezscheme) (chai engine errors) (chai engine system) (chai engine files)
+    (chai engine settings) (chai engine json) (chai engine state)
+    (only (chai engine store) save! with-store wait-store! session-version touch!)
+    (chai engine registry) (chai engine core) (chai engine status) (chai engine opening)
+    (rename (chai engine commands) (hide! hide-records!)) (chai engine server)
+    (only (chai engine sessions) last-words post-message!) (only (chai engine apart) start-thread))
 
   (define (check who what valid? value)
     (unless valid? (assertion-violationf who "~s is not ~a" value what)))
@@ -31,8 +33,7 @@
   (define (checked-settings who engine settings)
     (let ([json (settings->json settings)])
       (check who "a list of settings with their values" json settings)
-      (let ([problem
-             (settings-problem json (lambda (name) (find-provider (engine-registry engine) name)))])
+      (let ([problem (wrong-settings (engine-registry engine) json)])
         (when problem (assertion-violation who problem)))
       json))
 
@@ -123,7 +124,7 @@
     (delete! engine session))
 
   (define (contents engine messages)
-    (map (lambda (message) (parts->content (engine-folder engine) (cdr message))) messages))
+    (map (lambda (message) (parts->content (engine-folder engine) (json-ref (cdr message) "parts"))) messages))
 
   ;; AT is a record of any branch, or #f for the end. Gives the new session's
   ;; id, and what the user is to say again, as move! does.
@@ -154,17 +155,25 @@
   ;; with the same one is not done twice, and is answered as it was.
 
   ;; CONTENT is a string, or a list of texts, images and documents. MODE is
-  ;; steer, to join the turn that goes on, or follow-up, for one of its own.
-  ;; Gives the record's id.
+  ;; steer, to join the turn that goes on, or follow-up, for one of its own,
+  ;; which can have SETTINGS of its own. Gives the record's id.
   (define send!
     (case-lambda
       [(engine session content) (send! engine session content 'follow-up)]
       [(engine session content mode) (send! engine session content mode #f)]
-      [(engine session content mode request)
+      [(engine session content mode request) (send! engine session content mode request '())]
+      [(engine session content mode request settings)
        (check-both 'send! engine session)
        (check 'send! "steer or follow-up" (memq mode '(steer follow-up)) mode)
        (check-request 'send! request)
-       (cdr (send-message! engine session content (symbol->string mode) "user" request))]))
+       (let* ([settings (checked-settings 'send! engine settings)]
+              [problem (message-settings-problem (symbol->string mode) settings)])
+         (when problem (assertion-violation 'send! problem))
+         (cdr
+           (post-message! save! engine session content user-origin
+             (append (list (cons "mode" (symbol->string mode)))
+               (if (null? settings) '() (list (cons "settings" settings))))
+             request)))]))
 
   (define (message-content engine message)
     (parts->content (engine-folder engine) (cdr (assoc "parts" message))))
@@ -176,7 +185,7 @@
       [(engine session request)
        (check-both 'take-back! engine session)
        (check-request 'take-back! request)
-       (map (lambda (m) (message-content engine m)) (take-back-messages! engine session request))]))
+       (map (lambda (m) (message-content engine m)) (take-back-messages! engine session #f request))]))
 
   ;; Ends the turn, or does nothing when it is no longer TURN, and gives what
   ;; waited, as take-back! does.
@@ -196,21 +205,31 @@
       [(engine session turn)
        (check-both 'continue! engine session)
        (check-or-false 'continue! "a turn's number" count? turn)
-       (go-on! engine session turn "user" #f)
+       (go-on! engine session turn user-origin #f)
        (void)]))
 
-  ;; To an approval VALUE is allow or deny, and WORDS are for the model; to a
-  ;; question VALUE is a string.
+  ;; ANSWER is allow, deny or stop to an approval, and to questions a string,
+  ;; when there is one, or an alist of the fields' names and what was said.
+  ;; OPTIONS are scope, once, session or always; and words, for the model.
   (define answer!
     (case-lambda
-      [(engine session id value) (answer! engine session id value #f)]
-      [(engine session id value words)
-       (check-both 'answer! engine session)
-       (check-text 'answer! id)
-       (check 'answer! "allow, deny or a string" (or (string? value) (memq value '(allow deny))) value)
-       (check-or-false 'answer! "a string" string? words)
-       (answer-request! engine session id (if (symbol? value) (symbol->string value) value) words
-         "user" #f)
+      [(engine session id answer) (answer! engine session id answer '())]
+      [(engine session id answer options)
+       (define who 'answer!)
+       (check-both who engine session)
+       (check-text who id)
+       (check who "allow, deny, stop, a string or a list of answers"
+         (or (string? answer) (memq answer '(allow deny stop)) (and (pair? answer) (list? answer) (for-all pair? answer)))
+         answer)
+       (check who "a list of scope and words with their values"
+         (and (list? options) (for-all (lambda (o) (and (pair? o) (memq (car o) '(scope words)))) options)) options)
+       (answer-request! engine session id
+         (append (settings->json options)
+           (cond
+             [(symbol? answer) (list (cons "value" (symbol->string answer)))]
+             [(string? answer) (list (cons "answers" (list (cons "answer" answer))))]
+             [else (list (cons "answers" (json-value answer)))]))
+         #f)
        (void)]))
 
   (define (change-settings! engine session settings)
@@ -218,14 +237,19 @@
     (change! engine session (checked-settings 'change-settings! engine settings) #f)
     (void))
 
-  (define (compact! engine session)
-    (check-both 'compact! engine session)
-    (ask-for-context! engine session "summary" #f)
-    (void))
+  ;; WORDS are what the summary is to look for, or #f.
+  (define compact!
+    (case-lambda
+      [(engine session) (compact! engine session #f)]
+      [(engine session words)
+       (check-both 'compact! engine session)
+       (check-or-false 'compact! "a string" string? words)
+       (ask-for-context! engine session "summary" words #f)
+       (void)]))
 
   (define (reload! engine session)
     (check-both 'reload! engine session)
-    (ask-for-context! engine session "reload" #f)
+    (ask-for-context! engine session "reload" #f #f)
     (void))
 
   ;; Goes on from the record TO: from just before it when the user said it,
@@ -243,11 +267,13 @@
          (and (list? options)
               (for-all (lambda (o) (and (pair? o) (memq (car o) '(from summary request)))) options))
          options)
-       (let ([option (lambda (name) (cond [(assq name options) => cdr] [else #f]))])
+       (let ([option
+              (lambda (name) (cond [(assq name options) => cdr] [(eq? name 'summary) 'as-set] [else #f]))])
          (define from (option 'from))
          (define summary (option 'summary))
          (check-or-false 'move! "a record's id" string? from)
-         (check 'move! "a boolean or a string" (or (boolean? summary) (string? summary)) summary)
+         (check 'move! "a boolean or a string"
+           (or (not (assq 'summary options)) (boolean? summary) (string? summary)) summary)
          (check-request 'move! (option 'request))
          (let-values ([(moved messages) (move-to! engine session to from summary (option 'request))])
            (values moved (contents engine messages))))]))
@@ -260,9 +286,21 @@
     (label-record! engine session id text #f)
     (void))
 
-  (define (session-tree engine session)
-    (check-both 'session-tree engine session)
-    (tree-of engine session))
+  ;; From here on, on this branch, the model is not shown the records IDS:
+  ;; messages, or replies with their results. A result alone reads as removed.
+  (define (hide! engine session ids)
+    (check-both 'hide! engine session)
+    (check 'hide! "a list of records' ids" (and (pair? ids) (list? ids) (for-all string? ids)) ids)
+    (hide-records! engine session ids #f)
+    (void))
+
+  ;; ALL? is whether to give also settings, instructions and the like.
+  (define session-tree
+    (case-lambda
+      [(engine session) (session-tree engine session #f)]
+      [(engine session all?)
+       (check-both 'session-tree engine session)
+       (tree-of engine session all?)]))
 
   ;; The LIMIT last records of the branch that ends at END, or at the end of
   ;; the conversation when it is #f, and the END to ask for those before

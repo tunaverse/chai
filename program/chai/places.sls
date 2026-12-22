@@ -1,6 +1,6 @@
 (library (chai places)
   (export data-folder settings-folder socket-path log-path set-variable skills-folders)
-  (import (chezscheme) (host) (only (chai engine system) absolute-path?))
+  (import (chezscheme) (digest) (host) (only (chai engine system) absolute-path?))
 
   (define (set-variable name)
     (let ([value (getenv name)]) (and value (not (string=? value "")) value)))
@@ -20,14 +20,19 @@
   (define (skills-folders)
     (list (string-append (settings-folder) "/skills") (string-append (home) "/.agents/skills")))
 
-  ;; Short, as a socket's path can have only about a hundred bytes. Where the
+  ;; One for each data folder, or a program with a home of its own, such as a
+  ;; test, would reach its user's sessions. The name is a hash, as a socket's
+  ;; path can have only about a hundred bytes. Where the
   ;; system gives a user no such folder of his own, one in /tmp could be
   ;; another user's, made to be found there.
   (define (socket-path)
     (let ([given (set-variable "XDG_RUNTIME_DIR")])
       (string-append
-        (if (and given (absolute-path? given)) (string-append given "/chai") (own-temporary-folder))
-        "/socket")))
+        (if (and given (absolute-path? given)) (string-append given "/chai/") (own-temporary-folder))
+        (hash (data-folder)))))
+
+  (define (hash text)
+    (format "~(~16,'0x~)" (bytevector-u64-ref (digest sha256 (string->utf8 text)) 0 'big)))
 
   (define own-user (begin (load-shared-object #f) (foreign-procedure "geteuid" () unsigned-32)))
 
@@ -39,4 +44,4 @@
                      (= (fxlogand (cdr owner-and-mode) s-ifmt) s-ifdir)
                      (= (fxlogand (cdr owner-and-mode) #o077) 0))
           (error 'chai "this folder must be yours alone" path)))
-      path)))
+      (string-append path "/"))))

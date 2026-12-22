@@ -1,9 +1,11 @@
 (library (chai engine sessions)
   (export child-session create-child-session! session-present? send-message! cancel-session!
-    wait-for-session session-last-reply save-plugin-data! plugin-data
-    child-id spent->json last-words turn-ending)
-  (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine files) (chai engine settings) (chai engine state)
-    (chai engine storage) (chai engine store) (chai engine registry) (chai engine core))
+    wait-for-session session-last-reply
+    save-branch-data! branch-data save-session-data! session-data
+    post-message! child-id spent->json last-words turn-ending)
+  (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine files)
+    (chai engine settings) (chai engine state) (chai engine next-step) (chai engine storage)
+    (chai engine store) (chai engine registry) (chai engine core))
 
   (define most-depth 3)
 
@@ -42,9 +44,7 @@
        (define given (settings->json settings))
        (unless given (assertion-violationf who "~s is not a list of settings" settings))
        (unless (session-present? child)
-         (let ([problem
-                (settings-problem given
-                  (lambda (name) (find-provider (engine-registry engine) name)))]
+         (let ([problem (wrong-settings (engine-registry engine) given)]
                [parent (state-of-session (call-session call))])
            (when problem (error who problem))
            (when (>= (depth engine parent) most-depth)
@@ -53,28 +53,82 @@
              (draft "created"
                (object (field "folder" (call-folder call)) (field "environment" (session-environment parent))
                  (field "parent"
-                   (object (field "session" (session-id (call-session call)))
-                     (field "call" (call-id call))))))
+                   (object (field "session" (session-id (call-session call))) (field "call" (call-id call))))))
+             ;; What its parent runs with, over which its own agent goes.
              (draft "settings"
-               (replace-fields
-                 (without-fields (state-settings parent) '("name" "environment" "archived"))
-                 (settings-to-save engine given))))))
+               (object (field "layer" "configured")
+                 (field "settings"
+                   (without-fields (merge-settings (state-settings parent) (turn-settings parent))
+                     not-inherited))))
+             (draft "settings"
+               (object (field "layer" "chosen")
+                 (field "settings"
+                   (settings-to-save engine given (state-setting parent "provider"))))))))
        child]))
 
-  ;; With the REQUEST of an earlier message nothing is sent, so a call that is
-  ;; run again can send again.
+  (define not-inherited
+    '("name" "environment" "archived" "metadata" "plugins" "agent" "rules" "prompt" "steps" "minutes" "cost"))
+
+  ;; What the hooks make of what is sent, or #f when they leave it.
+  (define (content-by-hooks engine session content origin)
+    (define state (state-of engine session))
+    (let loop ([hooks (registered-hooks (engine-registry engine) 'message)] [changed #f])
+      (if (null? hooks)
+          changed
+          (let* ([result
+                  (run-hook engine (car hooks) (lambda () #f) (view-of engine session state) (or changed content)
+                    origin)]
+                 [said (and (eq? (car result) 'returned) (cadr result))])
+            (cond
+              [(and (not said) (eq? (car result) 'returned)) (loop (cdr hooks) changed)]
+              [(or (string? said) (pair? said)) (loop (cdr hooks) said)]
+              [(and (verdict? said) (eq? (verdict-kind said) 'deny)) (refuse 'refused (verdict-text said))]
+              [else (refuse 'refused (hook-trouble (car hooks) result))])))))
+
+  ;; MORE is what the record says besides its parts. What was typed is kept
+  ;; when something else is sent. SAVE! is save!, or save-patiently! for one
+  ;; that waits for a full disk.
+  (define (post-message! save! engine session content origin more request)
+    (define changed (content-by-hooks engine session content origin))
+    (define typed (and changed (string? content) (not (json-ref more "typed")) content))
+    (let-values ([(parts files) (content->parts (or changed content))])
+      (let ([saved
+             (save! (engine-store engine) session #f
+               (list
+                 (draft "user-message"
+                   (object (field "parts" parts) (optional "typed" typed) more (field "origin" origin))
+                   request files)))])
+        (wake-session! engine session)
+        (car saved))))
+
+  (define message-options '(request mode label settings waits))
+
+  ;; OPTIONS are a list of them with their values. With the request of an
+  ;; earlier message nothing is sent, so a call that is run again can send
+  ;; again.
   (define send-message!
     (case-lambda
-      [(session content) (send-message! session content #f)]
-      [(session content request)
-       (check-session 'send-message! session)
-       (when request (check-text 'send-message! request))
-       (let-values ([(parts files) (content->parts content)])
-         (engine-save! (session-engine session) (session-id session) #f
-           (draft "user-message"
-             (object (field "parts" parts) (field "mode" "follow-up") (field "author" "agent"))
-             request files)))
-       (wake-session! (session-engine session) (session-id session))]))
+      [(session content) (send-message! session content '())]
+      [(session content options)
+       (define who 'send-message!)
+       (define (option name) (cond [(assq name options) => cdr] [else #f]))
+       (check-session who session)
+       (unless (and (list? options) (for-all (lambda (o) (and (pair? o) (memq (car o) message-options))) options))
+         (assertion-violationf who "~s is not a list of some of ~s with their values" options message-options))
+       (let ([engine (session-engine session)] [settings (settings->json (or (option 'settings) '()))]
+             [mode (or (option 'mode) 'follow-up)])
+         (unless (memq mode '(steer follow-up)) (assertion-violationf who "~s is not steer or follow-up" mode))
+         (unless settings (assertion-violationf who "~s is not a list of settings" (option 'settings)))
+         (let ([problem
+                (or (wrong-settings (engine-registry engine) settings)
+                    (message-settings-problem (symbol->string mode) settings))])
+           (when problem (assertion-violation who problem)))
+         (post-message! save-patiently! engine (session-id session) content (object (field "kind" "plugin"))
+           (object (field "mode" (symbol->string mode)) (optional "label" (option 'label))
+             (if (null? settings) '() (field "settings" settings))
+             (if (option 'waits) (field "waits" #t) '()))
+           (option 'request)))
+       (void)]))
 
   ;; Names the turn, so that who asks again to cancel it is told what this took.
   (define (turn-ending type s request)
@@ -94,7 +148,7 @@
             [else #f])))))
 
   ;; Waits until the session has nothing to do, and gives why its last turn
-  ;; ended: done, cancelled, failed, refused, cut or step-limit; and what it
+  ;; ended: done, cancelled, failed, refused, cut or limit; and what it
   ;; says of that, or #f.
   (define (wait-for-session session)
     (check-session 'wait-for-session session)
@@ -126,14 +180,26 @@
                (optional "cost" (list-ref e 5))))
            (reverse (state-spent state)))))
 
-  ;; Follows the branch: after a move it is as it was there.
-  (define (save-plugin-data! session name value)
-    (check-session 'save-plugin-data! session)
-    (check-text 'save-plugin-data! name)
+  ;; After a move it is as it was there.
+  (define (save-branch-data! session name value)
+    (check-session 'save-branch-data! session)
+    (check-text 'save-branch-data! name)
     (engine-save! (session-engine session) (session-id session) #f
       (draft "plugin-data" (object (field "name" name) (field "value" value))))
     (void))
-  (define (plugin-data session name)
-    (check-session 'plugin-data session)
-    (check-text 'plugin-data name)
-    (cond [(assoc name (state-data (state-of-session session))) => cdr] [else #f])))
+  (define (branch-data session name)
+    (check-session 'branch-data session)
+    (check-text 'branch-data name)
+    (cond [(assoc name (state-data (state-of-session session))) => cdr] [else #f]))
+
+  (define (save-session-data! session name value)
+    (check-session 'save-session-data! session)
+    (check-text 'save-session-data! name)
+    (engine-save! (session-engine session) (session-id session) #f
+      (draft "settings"
+        (object (field "layer" "chosen") (field "settings" (object (field "plugins" (object (field name value))))))))
+    (void))
+  (define (session-data session name)
+    (check-session 'session-data session)
+    (check-text 'session-data name)
+    (json-ref (session-setting (state-of-session session) "plugins") name)))

@@ -1,16 +1,20 @@
 (library (chai engine commands)
   (export
-    session-id? create! delete! fork! sessions send-message! take-back-messages! end-turn! go-on!
-    answer-request! move-to! label-record! tree-of history-of change! ask-for-context!
-    watch-from)
-  (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine system) (chai engine files) (chai engine state)
-    (chai engine storage) (chai engine store) (chai engine tree) (chai engine registry) (chai engine core)
+    session-id? create! delete! fork! sessions session-entry take-back-messages! end-turn! go-on!
+    answer-request! move-to! hide! label-record! tree-of history-of change! ask-for-context!
+    watch-from user-origin)
+  (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine system)
+    (chai engine files) (chai engine state) (chai engine next-step) (chai engine storage)
+    (chai engine store) (chai engine tree) (chai engine registry) (chai engine core)
     (only (chai engine sessions) turn-ending) (chai engine status))
 
   ;; REQUEST is a client's id for what it asks, or #f. What is asked again
   ;; with the same one is not done again, and is answered as it was.
 
   (define (from engine) (storage (engine-store engine)))
+
+  (define user-origin (object (field "kind" "user")))
+  (define (chosen settings) (object (field "layer" "chosen") (field "settings" settings)))
 
   (define (save-one! engine session type body request . files)
     (let ([saved (car (save! (engine-store engine) session #f
@@ -38,7 +42,7 @@
             (draft "created"
               (object (field "folder" folder)
                 (field "environment" (without-keys (engine-registry engine) environment)))))
-          (if (null? settings) '() (list (draft "settings" (settings-to-save engine settings))))))
+          (if (null? settings) '() (list (draft "settings" (chosen (settings-to-save engine settings #f)))))))
       (void)))
 
   ;; A turn that has ended can still have its last hooks to run.
@@ -84,29 +88,36 @@
 
   (define all 1000000)
 
+  ;; UNFINISHED are the sessions that may have something to do. The others are
+  ;; idle, and need not be read to say so.
+  (define (row->entry engine row unfinished)
+    (define session (vector-ref row 0))
+    (define-values (activity why)
+      (if (or (member session unfinished) (session-busy? engine session))
+          (guard (c [(session-error? c) (values "unreadable" (condition-text c))]) (activity-of engine session))
+          (values "idle" #f)))
+    (object (field "session" session) (field "created" (vector-ref row 1)) (field "active" (vector-ref row 2))
+      (optional "parent" (vector-ref row 3)) (field "activity" activity) (optional "reason" why)
+      (string->json (vector-ref row 4))))
+
   ;; No more than LIMIT, unless it is #f.
   (define (sessions engine limit active id)
-    (map (lambda (row)
-           (object (field "session" (vector-ref row 0)) (field "created" (vector-ref row 1))
-             (field "active" (vector-ref row 2)) (optional "parent" (vector-ref row 3))
-             (field "working" (session-busy? engine (vector-ref row 0)))
-             (string->json (vector-ref row 4))))
+    (define unfinished (unfinished-sessions (from engine)))
+    (map (lambda (row) (row->entry engine row unfinished))
          (stored-session-list (from engine) (or limit all) active id)))
+  ;; #f when it is gone.
+  (define (session-entry engine session)
+    (let ([row (stored-session (from engine) session)]) (and row (row->entry engine row (list session)))))
 
   (define (fork! engine session at to)
-    (define end (state-end (state-of engine session)))
-    (define chosen (or at end))
-    (if chosen
-        (let ([place (place-of (engine-store engine) session chosen)])
-          (copy-session! (engine-store engine) session (place-id place)
-            (told-at (engine-store engine) session (place-branch place) #f) to)
-          (place-messages place))
-        (begin (copy-session! (engine-store engine) session #f #f to) '())))
-
-  (define (send-message! engine session content mode author request)
-    (let-values ([(parts files) (content->parts content)])
-      (save-one! engine session "user-message"
-        (object (field "parts" parts) (field "mode" mode) (field "author" author)) request files)))
+    (define store (engine-store engine))
+    (define state (state-of engine session))
+    (define place (place-of store session (or at (state-end state))))
+    (define files (told-at store session (place-branch place) #f))
+    (define works (works-elsewhere (place-branch place) state))
+    (define told (if (and files works) (string-append files "\n\n" works) (or files works)))
+    (copy-session! store session (place-id place) to (optional "told" told))
+    (place-messages place))
 
   (define (ids-of pending) (list->vector (map pending-id pending)))
 
@@ -117,14 +128,16 @@
          (items ids)))
 
   ;; An empty one is saved for a request, so that asking again does not take
-  ;; what has come since.
-  (define (take-back-messages! engine session request)
+  ;; what has come since. ONLY names one message, or is #f for all.
+  (define (take-back-messages! engine session only request)
     (define ids '#())
+    (define (wanted s)
+      (filter (lambda (p) (or (not only) (equal? (pending-id p) only))) (state-pending s)))
     (unless (earlier engine session request)
       (save-when! (engine-store engine) session
         (lambda (s)
-          (set! ids (ids-of (state-pending s)))
-          (and (or request (pair? (state-pending s)))
+          (set! ids (ids-of (wanted s)))
+          (and (or request (pair? (wanted s)))
                (list (draft "taken-back" (object (field "messages" ids)) request)))))
       (wake-session! engine session))
     (let ([saved (earlier engine session request)])
@@ -158,31 +171,74 @@
 
   ;; Also after the engine failed on the session, when there may be nothing
   ;; that a record could say.
-  (define (go-on! engine session turn author request)
+  (define (go-on! engine session turn origin request)
     (define turn-now (or turn (state-turn (state-of engine session))))
     (cond
       [(and (session-trouble engine session) (not (state-stopped? (state-of engine session))))
        (wake-session! engine session)
        #f]
       [else
-       (save-one! engine session "continue" (object (field "turn" turn-now) (field "author" author))
+       (save-one! engine session "continue" (object (field "turn" turn-now) (field "origin" origin))
          request)]))
 
-  (define (answer-request! engine session id value words author request)
+  ;; GIVEN is what the user said: value, allow, deny or stop, with scope and
+  ;; words, to an approval; or answers, by the names of the fields.
+  (define (answer-request! engine session id given request)
+    (define state (state-of engine session))
+    (define (get name) (json-ref given name))
+    (define (wrong what . irritants) (apply refuse 'out-of-date what irritants))
     (define asked
-      (find (lambda (r) (string=? (asked-id r) id)) (state-requests (state-of engine session))))
-    (when (and asked (string=? (asked-kind asked) "approval") (not (member value '("allow" "deny"))))
-      (refuse 'out-of-date "an approval is answered with allow or deny, not" value))
+      (or (find (lambda (r) (string=? (asked-id r) id)) (append (state-requests state) (state-questions state)))
+          (wrong "nothing to answer" id)))
+    (define body (asked-body asked))
+    (define stop? (equal? (get "value") "stop"))
+    (define (check-scope)
+      (case (or (get "scope") "once")
+        [("once") (void)]
+        [("session") (unless (json-ref body "action") (wrong "this can only be allowed once"))]
+        [("always") (unless (json-ref body "proposed") (wrong "this cannot be allowed for always"))]
+        [else (wrong "the scope of an answer is once, session or always, not" (get "scope"))]))
+    (define (check-answers)
+      (for-each
+        (lambda (question)
+          (let ([answer (json-ref (get "answers") (json-ref question "name"))])
+            (unless (if (equal? (json-ref question "kind") "choices")
+                        (and (vector? answer) (for-all string? (vector->list answer)))
+                        (string? answer))
+              (wrong "there is no answer to" (json-ref question "name")))))
+        (items (json-ref body "questions"))))
+    (unless (earlier engine session request)
+      (cond
+        [(json-ref body "questions") (check-answers)]
+        [else
+         (unless (member (get "value") '("allow" "deny" "stop"))
+           (wrong "an approval is answered with allow, deny or stop, not" (get "value")))
+         (when (and stop? (not (asked-call asked))) (wrong "there is no turn to stop"))
+         (check-scope)]))
     (save-one! engine session "answer"
-      (object (field "request" id) (field "value" value) (optional "words" words)
-        (field "author" author))
+      (object (field "request" id) (optional "value" (get "value")) (optional "scope" (get "scope"))
+        (optional "words" (get "words")) (optional "answers" (get "answers"))
+        (if (equal? (get "scope") "session")
+            (field "allowed"
+              (object (field "action" (json-ref body "action")) (field "resources" (json-ref body "resources"))))
+            '())
+        (if stop? (field "messages" (ids-of (state-pending state))) '())
+        (field "origin" (or (get "origin") user-origin)))
       request))
 
   (define (change! engine session settings request)
-    (save-one! engine session "settings" (settings-to-save engine settings) request))
+    (define provider (session-setting (state-of engine session) "provider"))
+    (save-one! engine session "settings" (chosen (settings-to-save engine settings provider)) request))
 
-  (define (ask-for-context! engine session how request)
-    (save-one! engine session "context-asked" (object (field "how" how)) request))
+  ;; INSTRUCTIONS are what the summary is to look for, or #f.
+  (define (ask-for-context! engine session how instructions request)
+    (save-one! engine session "context-asked"
+      (object (field "how" how) (optional "instructions" instructions)) request))
+
+  ;; From here on, on this branch, the model is not shown these records.
+  (define (hide! engine session ids request)
+    (when (state-open? (state-of engine session)) (refuse-working session))
+    (save-one! engine session "hidden" (object (field "records" (list->vector ids))) request))
 
   (define (label-record! engine session id text request)
     (unless (stored-record (from engine) session id)
@@ -190,22 +246,30 @@
     (save-one! engine session "label" (object (field "on" id) (optional "text" text)) request))
 
   ;; FROM is the end that the client saw. It must still be the end, or a move
-  ;; sent twice would leave what came between. SUMMARY is #f, #t, or what the
-  ;; summary is to look for. Gives now, after-summary or nowhere, and the
+  ;; sent twice would leave what came between. SUMMARY is #f, #t, what the
+  ;; summary is to look for, or as-set for what the session's settings say.
+  ;; Gives now, after-summary or nowhere, and the
   ;; messages that the user chose to say again.
-  (define (move-to! engine session to end summary request)
+  (define (move-to! engine session to end asked-summary request)
+    (define summary
+      (if (eq? asked-summary 'as-set)
+          (equal? (session-setting (state-of engine session) "branch-summary") "on")
+          asked-summary))
     (define store (engine-store engine))
     (define place (place-of store session to))
     (define until (+ (monotonic-milliseconds) hooks-patience))
     (define (worth-a-summary? s)
       (let ([since (left-since store session (state-end s) (place-id place))])
-        (exists (lambda (i) (and (> (item-n i) since) (memq (item-kind i) '(user reply result left))))
+        (exists
+          (lambda (i)
+            (and (> (item-n i) since) (memq (item-kind i) '(user command news reply result left))))
           (state-items s))))
     (define (moved s)
       (draft "moved"
         (object (field "from" (state-end s))
           (optional "told" (told-at store session (place-branch place) #f))
-          (field "waiting" (ids-of (state-pending s))))
+          (field "waiting" (ids-of (state-pending s)))
+          (field "running" (list->vector (map work-name (state-works s)))))
         request))
     (define (summary-asked s)
       (draft "summary-asked"
@@ -225,8 +289,6 @@
          (pause! 5)
          (try)]
         [(same-conversation? s (place-branch place)) 'nowhere]
-        ;; Before the first record there is nothing to hang the move from.
-        [(not (place-id place)) (refuse 'out-of-date "there is nothing before this" to)]
         [else
          (let* ([ask? (and summary (worth-a-summary? s))]
                 [saved
@@ -238,10 +300,11 @@
              [else (try)]))]))
     (let ([moved (try)]) (values moved (place-messages place))))
 
-  (define (tree-of engine session)
+  ;; ALL? is whether to give also what is not of the conversation itself.
+  (define (tree-of engine session all?)
     (let ([state (state-of engine session)])
-      (let-values ([(nodes at) (tree-nodes (engine-store engine) session state)])
-        (object (field "through" (state-n state)) (optional "end" (state-end state))
+      (let-values ([(nodes at) (tree-nodes (engine-store engine) session state all?)])
+        (object (field "through" (state-n state)) (field "end" (state-end state))
           (optional "at" at) (field "nodes" (list->vector nodes))))))
 
   (define page 200)

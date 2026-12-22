@@ -2,7 +2,7 @@
   (export session-error? session-error-kind session-gone? refuse condition-text report)
   (import (chezscheme))
 
-  ;; kind: no-session, working, out-of-date, unreadable or closed.
+  ;; kind: no-session, working, out-of-date, refused, unreadable or closed.
   (define-condition-type &session-error &error make-session-error session-error?
     (kind session-error-kind))
 

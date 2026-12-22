@@ -11,14 +11,14 @@
       '(("type" . "object")
         ("properties" ("question" ("type" . "string") ("description" . "The question")))
         ("required" . #("question")))
-      ask-question))
+      ask-question #f #f '(reads-only needs-user)))
 
   (define (ending reason)
     (case reason
       [(cancelled) "The subagent was stopped"]
       [(refused) "The model refused to go on"]
       [(cut) "The subagent's last reply was cut at the output limit"]
-      [(step-limit) "The subagent reached its limit of replies"]
+      [(limit) "The subagent reached a limit"]
       [else "The subagent failed"]))
 
   ;; Harmless to repeat: a session, and a message in it, are made once.
@@ -26,7 +26,7 @@
     (define child
       (create-child-session! call
         (let ([model (call-argument call "model")]) (if model (list (cons 'model model)) '()))))
-    (send-message! child (call-argument call "task") "task")
+    (send-message! child (call-argument call "task") '((request . "task")))
     ;; The cancel may have come before there was a child to tell.
     (when (call-cancelled? call) (cancel-session! child))
     (let-values ([(reason why) (wait-for-session child)])

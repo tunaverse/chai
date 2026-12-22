@@ -1,5 +1,5 @@
 """Runs the program, and a client of it written apart from its Scheme code."""
-import json, os, random, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time
+import hashlib, json, os, random, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -23,7 +23,7 @@ class Client:
         except OSError as e:
             raise Gone(str(e))
         self.held, self.next_id, self.notes = b"", 0, []
-        self.hello = self.call("hello", protocol=2, **hello)
+        self.hello = self.call("hello", protocol=1, **hello)
 
     def message(self, timeout=30):
         while b"\n" not in self.held:
@@ -146,11 +146,17 @@ class Chai:
         self.data = os.path.join(self.home, ".local/share/chai")
         self.settings = os.path.join(self.home, ".config/chai")
         os.makedirs(self.settings, exist_ok=True)
-        self.socket = os.path.join(self.run, "chai", "socket")
         self.wrap, self.process, self.holder = list(wrap), None, None
         self.environment = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
         self.environment.update(HOME=self.home, XDG_RUNTIME_DIR=self.run, MOCK_PORT=str(self.vendor.port), **environment)
         self.init(init or "")
+
+    def socket_name(self):
+        return hashlib.sha256((self.environment.get("XDG_DATA_HOME", self.home + "/.local/share") + "/chai").encode()).hexdigest()[:16]
+
+    @property
+    def socket(self):
+        return os.path.join(self.run, "chai", self.socket_name())
 
     def init(self, text):
         with open(os.path.join(self.settings, "init.ss"), "w") as f:
@@ -257,8 +263,8 @@ class Chai:
             db.close()
 
     def records(self, session):
-        return [dict(dict(n=n, id=i, type=t, time=tm, body=json.loads(b)), **({"parent": p} if p else {})) for n, i, p, t, tm, b in
-                self.query("SELECT n, id, parent, type, time, body FROM record WHERE session = ? ORDER BY n", session)]
+        return [dict(dict(n=n, id=i, type=t, version=ver, unknown=u, time=tm, body=json.loads(b)), **({"parent": p} if p else {})) for n, i, p, t, ver, u, tm, b in
+                self.query("SELECT n, id, parent, type, version, unknown, time, body FROM record WHERE session = ? ORDER BY n", session)]
 
     def sessions(self):
         return [s for (s,) in self.query("SELECT id FROM session")]

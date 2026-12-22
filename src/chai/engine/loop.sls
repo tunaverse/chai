@@ -1,8 +1,10 @@
 (library (chai engine loop)
   (export run-session!)
-  (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine system) (chai engine apart)
-    (chai engine live) (chai engine state) (chai engine store) (chai engine registry) (chai engine core) (chai engine calls)
-    (chai engine conversation) (chai engine tree))
+  (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine system)
+    (chai engine apart) (chai engine live) (chai engine files) (chai engine settings)
+    (chai engine state) (chai engine next-step) (chai engine store) (chai engine registry)
+    (chai engine core) (chai engine prompt) (chai engine calls) (chai engine conversation)
+    (chai engine tree))
 
   (define (run-session! engine run)
     (define session (run-session run))
@@ -32,7 +34,7 @@
     (case (car step)
       [(idle) #f]
       [(open-context) (open-context! engine session state (cadr step) #f) #t]
-      [(ask) (when (due? (caddr step)) (ask-model! engine run)) #t]
+      [(ask) (when (due? (cadddr step)) (ask-model! engine run)) #t]
       [(summarize) (when (due? (cadr step)) (summarize! engine run state)) #t]
       [(summarize-branch) (when (due? (cadr step)) (summarize-branch! engine run state)) #t]
       [(cut-vendor-data) (engine-save! engine session n (draft "vendor-data-cut" '())) #t]
@@ -43,25 +45,47 @@
        #f]
       [(finish)
        (finish-call! engine session (cadr step)
-         (make-outcome (string->symbol (caddr step)) (cadddr step)))
+         (make-outcome (string->symbol (caddr step)) (cadddr step)) #f)
        #t]
       [(end-turn) (end-turn! engine session state (cadr step) (caddr step)) #t]))
 
+  ;; Of a hook that has nothing to refuse or to withhold.
+  (define (passed-over! engine session hook result)
+    (engine-save! engine session #f
+      (draft "notice"
+        (object (field "text" (hook-trouble hook result)) (field "level" "warning")
+          (field "from" (hook-name hook))))))
+
+  ;; (HOOK . WORDS) of the first that wants the turn to go on, or #f.
+  (define (words-to-go-on engine session state)
+    (let loop ([hooks (registered-hooks (engine-registry engine) 'turn-end)])
+      (and (pair? hooks)
+           (let* ([result (run-hook engine (car hooks) (lambda () #f) (view-of engine session state))]
+                  [said (and (eq? (car result) 'returned) (cadr result))])
+             (cond
+               [(string? said) (cons (car hooks) said)]
+               [else
+                (when (or said (not (eq? (car result) 'returned)))
+                  (passed-over! engine session (car hooks) result))
+                (loop (cdr hooks))])))))
+
   (define (end-turn! engine session state reason message)
-    (when (engine-save! engine session (state-n state)
+    (define going-on (and (string=? reason "done") (words-to-go-on engine session state)))
+    ;; A hook that was passed over has left a record since STATE.
+    (define now (state-of engine session))
+    (when (equal? (next-step now) (next-step state))
+      (engine-save! engine session (state-n now)
+        (if going-on
+            (draft "user-message"
+              (object (field "parts" (vector (object (field "type" "text") (field "text" (cdr going-on)))))
+                (field "mode" "steer")
+                (field "origin" (object (field "kind" "plugin") (field "name" (hook-name (car going-on)))))))
             (draft "turn-ended"
-              (object (field "turn" (state-turn state)) (field "reason" reason)
-                (optional "message" message) (field "waiting" (waiting-ids state)))))
-      (for-each
-        (lambda (hook)
-          (let ([result (run-apart (hook-limit) (lambda () #f)
-                          (lambda ()
-                            ((cdr hook) (view-of engine session state) (string->symbol reason))))])
-            (unless (eq? (car result) 'returned)
-              (report session (hook-trouble (car hook) result)))))
-        (registered-hooks (engine-registry engine) 'turn-ended))))
+              (object (field "turn" (state-turn now)) (field "reason" reason) (optional "message" message)
+                (field "waiting" (waiting-ids now)) (field "running" (running-names now))))))))
 
   (define (waiting-ids state) (list->vector (map pending-id (state-pending state))))
+  (define (running-names state) (list->vector (map work-name (state-works state))))
 
   ;; Waits until WHEN has come, or something else has. False when it has
   ;; come.
@@ -77,42 +101,29 @@
              left)
            #t)))
 
-  (define (system-prompt engine session state)
-    (let loop ([sections (prompt-sections (engine-registry engine))] [texts '()] [problems '()])
-      (if (null? sections)
-          (values (reverse texts) (reverse problems))
-          (let* ([section (car sections)]
-                 [result (run-apart (hook-limit) (lambda () #f)
-                           (lambda () ((cdr section) (view-of engine session state))))]
-                 [said (and (eq? (car result) 'returned) (cadr result))])
-            (cond
-              [(string? said) (loop (cdr sections) (cons said texts) problems)]
-              [(and (not said) (eq? (car result) 'returned)) (loop (cdr sections) texts problems)]
-              [else
-               (loop (cdr sections) texts (cons (hook-trouble (car section) result) problems))])))))
-
   ;; SUMMARY is what a compaction adds to the record, or #f. False when
   ;; something came between.
   (define (open-context! engine session state why summary)
     (define old (state-context state))
-    ;; A session gets the defaults of the day when it first asks a model.
-    (define missing
-      (if old
-          '()
-          (without-fields (default-settings (engine-registry engine))
-            (map car (state-settings state)))))
-    (let-values ([(system problems) (system-prompt engine session state)])
-      (let ([settings (replace-fields missing (state-settings state))])
-        (apply engine-save! engine session (state-n state)
-          (append
-            (if (null? missing) '() (list (draft "settings" missing)))
-            (list
-              (draft "context-opened"
-                (object (field "why" why) (field "system" (list->vector system))
-                  (field "tools" (list->vector (offered-tools engine state)))
-                  (optional "effort" (json-ref settings "effort"))
-                  (or summary (optional "summary" (and old (context-summary old))))
-                  (if (null? problems) '() (field "problems" (list->vector problems)))))))))))
+    ;; A session keeps the configuration that it first asked a model with.
+    (define configured (default-settings (engine-registry engine)))
+    (if (and (not old) (null? (state-configured state)) (pair? configured))
+        (engine-save! engine session (state-n state)
+          (draft "settings"
+            (object (field "layer" "configured") (field "settings" (settings-to-save engine configured #f)))))
+        (let-values ([(sections problems) (prompt-sections engine session state)])
+          (engine-save! engine session (state-n state)
+            (draft "context-opened"
+              (object (field "why" why)
+                (field "sections"
+                  (list->vector
+                    (map (lambda (section) (object (field "name" (car section)) (field "text" (cdr section))))
+                         sections)))
+                (field "tools" (list->vector (offered-tools engine state)))
+                (optional "effort" (state-setting state "effort"))
+                (optional "agent" (state-agent-mark state)) (optional "running" (works-text state))
+                (or summary (optional "summary" (and old (context-summary old))))
+                (if (null? problems) '() (field "problems" (list->vector problems)))))))))
 
   (define (tool-difference engine state)
     (let* ([now (current-tools state)] [wanted (offered-tools engine state)]
@@ -157,21 +168,30 @@
 
   (define (setting state name) (state-setting state name))
 
-  (define (model-started state purpose takes)
+  (define (window-of engine provider model)
+    (let* ([provider (and provider (find-provider (engine-registry engine) provider))]
+           [model (and provider model (find-model provider model))])
+      (and model (model-window model))))
+
+  (define (model-started engine state purpose takes model)
+    (define provider (setting state "provider"))
+    (define own (turn-settings state))
     (draft "model-started"
       (object (field "purpose" purpose) (field "takes" (list->vector takes))
-        (field "attempt" (+ 1 (state-tries state)))
-        (optional "provider" (setting state "provider")) (optional "model" (setting state "model"))
-        (optional "effort" (setting state "effort")))))
+        (field "attempt" (+ 1 (state-tries state))) (optional "provider" provider) (optional "model" model)
+        (optional "effort" (setting state "effort")) (optional "agent" (state-agent-mark state))
+        (optional "window" (window-of engine provider model))
+        (if (null? own) '() (field "settings" own)))))
 
   ;; Always gives an answer, whatever the provider does. ASKED is the id of
   ;; the model-started, and STATE the one just before it, whose settings it
-  ;; names.
-  (define (answer-from-model engine run state asked system tools effort messages)
+  ;; names. OPTIONS are those of a hook, by name.
+  (define (answer-from-model engine run state asked model system tools effort messages options)
     (define session (run-session run))
     (define name (setting state "provider"))
     (define provider (find-provider (engine-registry engine) name))
-    (define model (setting state "model"))
+    (define (option name default)
+      (cond [(assq name options) => cdr] [else default]))
     (define canceller (make-canceller))
     (define cancelled-at #f)
     (define (cancelled?) (state-cancelled? (state-of engine session)))
@@ -195,7 +215,9 @@
     (define (ask)
       (complete provider model messages
         (completion-options [system system] [tools tools] [effort (and effort (string->symbol effort))]
-          [max-output (setting state "max-output")] [session session] [on-event on-event]
+          [max-output (option 'max-output (setting state "max-output"))]
+          [cache (option 'cache (cache-of (setting state "cache")))] [extra (option 'extra '())]
+          [session session] [on-event on-event]
           [canceller canceller])))
     (cond
       [(not provider)
@@ -213,20 +235,54 @@
            [(raised) (failed-answer "provider" (condition-text (cadr result)))]
            [else (failed-answer "cancelled" "the user stopped the turn")]))]))
 
+  (define (cache-of name)
+    (cond [(equal? name "off") #f] [(equal? name "long") 'long] [else #t]))
+
   (define (forget-live! engine session asked)
     (live-remove! (engine-live engine) session (lambda (p) (equal? (piece-asked p) asked)))
     (touch! (engine-store engine) session))
 
+  ;; What the first hook that has a say wants of a failure: an alist of wait,
+  ;; in milliseconds, and settings for the rest of the turn; or #f.
+  (define (advice engine session failure)
+    (define state (state-of engine session))
+    (let loop ([hooks (registered-hooks (engine-registry engine) 'retry)])
+      (and (pair? hooks)
+           (let* ([result
+                   (run-hook engine (car hooks) (lambda () (state-cancelled? (state-of engine session)))
+                     (view-of engine session state) failure (state-tries state))]
+                  [said (and (eq? (car result) 'returned) (cadr result))])
+             (cond
+               [(advice? engine said) said]
+               [else
+                (when (or said (not (eq? (car result) 'returned)))
+                  (passed-over! engine session (car hooks) result))
+                (loop (cdr hooks))])))))
+  (define (advice? engine said)
+    (and (pair? said) (list? said) (for-all pair? said)
+         (let ([wait (assq 'wait said)] [settings (assq 'settings said)])
+           (and wait (real? (cdr wait)) (>= (cdr wait) 0)
+                (or (not settings)
+                    (let ([json (settings->json (cdr settings))])
+                      (and json (not (wrong-settings (engine-registry engine) json)))))))))
+
   (define (abandon! engine session asked answer)
     (define reply (answer-reply answer))
+    (define failure (answer-failure answer))
+    (define advised
+      (and (not (equal? (json-ref failure "kind") "cancelled")) (advice engine session failure)))
+    (define wait (if advised (cdr (assq 'wait advised)) (answer-retry-in answer)))
     (engine-save! engine session #f
       (draft "message-abandoned"
         (object (field "asked" asked)
           (optional "reply"
             (and reply (or (pair? (reply-parts reply)) (reply-usage reply)) (message->json reply)))
-          (field "failure" (answer-failure answer))
-          (optional "retry-at"
-            (and (answer-retry-in answer) (+ (milliseconds-now) (answer-retry-in answer)))))))
+          (field "failure" failure)
+          (optional "retry-at" (and wait (+ (milliseconds-now) (exact (ceiling wait)))))
+          (optional "settings"
+            (cond
+              [(and advised (assq 'settings advised)) => (lambda (s) (settings->json (cdr s)))]
+              [else #f])))))
     (forget-live! engine session asked))
 
   ;; Whether what the model said should be left for the next engine to ask for
@@ -234,29 +290,60 @@
   (define (cut-by-leaving? engine answer)
     (and (answer-failure answer) (eq? (engine-stage engine) 'stopped)))
 
-  (define (told-by-hooks engine session state)
-    (let loop ([hooks (registered-hooks (engine-registry engine) 'before-request)] [told '()])
+  ;; What the hooks add to a request: an alist of tell, a text for the model,
+  ;; max-output, cache and extra; or, when one goes wrong, why.
+  (define (added-by-hooks engine session state)
+    (define names '(tell max-output cache extra))
+    (define (addition? x)
+      (and (list? x)
+           (for-all
+             (lambda (e)
+               (and (pair? e) (memq (car e) names) (or (not (eq? (car e) 'tell)) (string? (cdr e)))))
+             x)))
+    (let loop ([hooks (registered-hooks (engine-registry engine) 'request)] [added '()])
       (if (null? hooks)
-          (reverse told)
-          (let* ([result (run-apart (hook-limit) (lambda () #f)
-                           (lambda () ((cdar hooks) (view-of engine session state))))]
+          (reverse added)
+          (let* ([result (run-hook engine (car hooks) (lambda () #f) (view-of engine session state))]
                  [said (and (eq? (car result) 'returned) (cadr result))])
             (cond
-              [(string? said) (loop (cdr hooks) (cons said told))]
-              [(and (not said) (eq? (car result) 'returned)) (loop (cdr hooks) told)]
-              [else (hook-trouble (caar hooks) result)])))))
+              [(string? said) (loop (cdr hooks) (cons (cons 'tell said) added))]
+              [(and (not said) (eq? (car result) 'returned)) (loop (cdr hooks) added)]
+              [(addition? said) (loop (cdr hooks) (append (reverse said) added))]
+              [else (hook-trouble (car hooks) result)])))))
+
+  ;; What the model is to be told since the session has another agent than the
+  ;; one it knows: drafts; or #f when only a new context can say it, as an
+  ;; agent whose text stands in place of the prompt takes away what was sent.
+  (define (told-of-agent engine session s)
+    (define (replaces? agent) (equal? (json-ref (or agent '()) "prompt") "replace"))
+    (define (agent-of mark)
+      (and mark (json-ref (record-body (engine-store engine) session (json-ref mark "set")) "settings" "agent")))
+    (cond
+      [(equal? (state-agent-told s) (state-agent-mark s)) '()]
+      [(or (replaces? (state-agent s)) (replaces? (agent-of (state-agent-told s)))) #f]
+      [else
+       (let-values ([(sections problems) (prompt-sections engine session s)])
+         (map (lambda (body) (draft "instruction" body)) (section-changes (state-sections s) sections)))]))
+
+  (define (news->draft engine session news)
+    (define parts (news-parts news (record-body (engine-store engine) session (news-id news))))
+    (draft "work-told"
+      (object (field "work" (news-work news)) (field "news" (news-id news)) (field "parts" parts)) #f
+      (files-named parts)))
 
   (define (ask-model! engine run)
     (define session (run-session run))
-    (define told (told-by-hooks engine session (state-of engine session)))
-    (define trouble (and (string? told) told))
+    (define added (added-by-hooks engine session (state-of engine session)))
+    (define trouble (and (string? added) added))
     ;; A hook may have saved something, and the user may have spoken, so what
     ;; to ask is worked out again.
     (let loop ()
       (let* ([s (state-of engine session)] [step (assq 'ask (next-step s))]
-             [effort (setting s "effort")] [difference (tool-difference engine s)])
+             [effort (setting s "effort")] [difference (tool-difference engine s)]
+             [told (and step (told-of-agent engine session s))])
         (cond
           [(not step) (void)]
+          [(not told) (open-context! engine session s "agent" #f)]
           ;; A model can be told of another effort, but not of none.
           [(and (state-effort s) (not effort))
            (open-context! engine session s "effort" #f)]
@@ -266,25 +353,28 @@
                (if (equal? effort (state-effort s))
                    '()
                    (list (draft "effort-changed" (object (field "effort" effort)))))
+               told
                (if trouble
                    '()
-                   (map (lambda (text) (draft "instruction" (object (field "text" text)))) told))
-               (list (model-started s "reply" (cadr step)))))
+                   (map (lambda (a) (draft "instruction" (object (field "text" (cdr a)))))
+                        (filter (lambda (a) (eq? (car a) 'tell)) added)))
+               (map (lambda (news) (news->draft engine session news)) (caddr step))
+               (list (model-started engine s "reply" (cadr step) (setting s "model")))))
            => (lambda (saved)
-                (reply! engine run s (cdar (reverse saved)) trouble))]
+                (reply! engine run s (cdar (reverse saved)) trouble (if trouble '() added)))]
           [else (loop)]))))
 
   ;; S is the state just before the request ASKED.
-  (define (reply! engine run s asked trouble)
+  (define (reply! engine run s asked trouble options)
     (define session (run-session run))
     (define now (state-of engine session))
     (define context (state-context now))
     (define answer
       (if trouble
           (failed-answer "hook" trouble)
-          (answer-from-model engine run s asked (items (context-system context))
+          (answer-from-model engine run s asked (setting s "model") (context-system context)
             (map json->tool (context-tools context)) (context-effort context)
-            (conversation (engine-folder engine) now #f #f))))
+            (conversation (engine-folder engine) now #f #f) options)))
     (cond
       [(cut-by-leaving? engine answer) (void)]
       [(answer-failure answer) (abandon! engine session asked answer)]
@@ -294,9 +384,30 @@
            (object (field "asked" asked) (field "reply" (message->json (answer-reply answer))))))
        (forget-live! engine session asked)]))
 
-  (define (ask-for-summary! engine run state purpose text use!)
+  ;; What a hook says of a summary that is wanted: a text to take in its
+  ;; place, a refusal, or #f.
+  (define (summary-verdict engine session state purpose text)
+    (let loop ([hooks (registered-hooks (engine-registry engine) 'summary)])
+      (and (pair? hooks)
+           (let* ([result
+                   (run-hook engine (car hooks) (lambda () (state-cancelled? (state-of engine session)))
+                     (view-of engine session state)
+                     (if (string=? purpose "summary") 'compaction 'branch) text)]
+                  [said (and (eq? (car result) 'returned) (cadr result))])
+             (cond
+               [(or (string? said) (and (verdict? said) (eq? (verdict-kind said) 'deny))) said]
+               [else
+                (when (or said (not (eq? (car result) 'returned)))
+                  (passed-over! engine session (car hooks) result))
+                (loop (cdr hooks))])))))
+
+  ;; USE! gets the id of the request, or #f when a hook gave the summary, and
+  ;; the fields that a record says it with.
+  (define (ask-for-summary! engine run state purpose words text use!)
     (define session (run-session run))
-    (define saved (engine-save! engine session (state-n state) (model-started state purpose '())))
+    (define model
+      (or (and (string=? purpose "summary") (setting state "compaction-model")) (setting state "model")))
+    (define given (summary-verdict engine session state purpose text))
     (define (judged-summary answer)
       (define reply (answer-reply answer))
       (if (and (not (answer-failure answer)) (not (eq? (reply-stop reply) 'end)))
@@ -308,16 +419,28 @@
                     "the model called a tool instead of writing a summary")))
             #f)
           answer))
-    (when saved
-      (let* ([asked (cdar saved)]
-             [answer
-              (judged-summary
-                (answer-from-model engine run state asked (list summary-system) '()
-                  (setting state "effort") (list (user-message text))))])
-        (cond
-          [(cut-by-leaving? engine answer) (void)]
-          [(answer-failure answer) (abandon! engine session asked answer)]
-          [else (use! asked (answer-reply answer)) (forget-live! engine session asked)]))))
+    (if (string? given)
+        (use! #f (field "summary" given))
+        ;; A hook that was passed over has left a record since STATE.
+        (let* ([now (state-of engine session)]
+               [saved
+                (and (equal? (map car (next-step now)) (map car (next-step state)))
+                     (engine-save! engine session (state-n now)
+                       (model-started engine now purpose '() model)))])
+          (when saved
+            (let* ([asked (cdar saved)]
+                   [answer
+                    (if given
+                        (failed-answer "hook" (verdict-text given))
+                        (judged-summary
+                          (answer-from-model engine run state asked model (list summary-system) '()
+                            (setting state "effort") (list (user-message (paragraphs words text))) '())))])
+              (cond
+                [(cut-by-leaving? engine answer) (void)]
+                [(answer-failure answer) (abandon! engine session asked answer)]
+                [else
+                 (use! asked (summary-fields asked (answer-reply answer)))
+                 (forget-live! engine session asked)]))))))
 
   (define (summary-fields asked reply)
     (let ([json (message->json reply)])
@@ -335,10 +458,10 @@
     (define session (run-session run))
     (define point (compaction-point state))
     (ask-for-summary! engine run state "summary"
-      (paragraphs summary-request
-        (transcript (conversation (engine-folder engine) state #f (item-n point))))
-      (lambda (asked reply)
-        (define added (object (summary-fields asked reply) (field "kept" (item-id point))))
+      (paragraphs summary-request (or (state-words state) (setting state "compaction-instructions")))
+      (transcript (conversation (engine-folder engine) state #f (item-n point)))
+      (lambda (asked fields)
+        (define added (object fields (field "kept" (item-id point))))
         (let loop ()
           (let ([s (state-of engine session)])
             (unless (open-context! engine session s "compaction" added) (loop)))))))
@@ -349,21 +472,23 @@
     (define to (json-ref (state-moving state) "to"))
     (define since (left-since store session (state-end state) to))
     (ask-for-summary! engine run state "branch-summary"
-      (paragraphs branch-summary-request (json-ref (state-moving state) "instructions")
-        (transcript (conversation (engine-folder engine) state since #f)))
-      (lambda (asked reply)
+      (paragraphs branch-summary-request (json-ref (state-moving state) "instructions"))
+      (transcript (conversation (engine-folder engine) state since #f))
+      (lambda (asked fields)
         (define there (branch-at store session to))
-        (define told (told-at store session there (reply-text reply)))
+        (define told (told-at store session there (json-ref fields "summary")))
         (unless
-          (save-when-patiently! store session
-            (lambda (s)
-              (and (state-moving s) (not (state-cancelled? s))
-                   (list
-                     (draft "moved"
-                       (object (field "from" (state-end s)) (field "told" told)
-                         (field "waiting" (waiting-ids s)) (summary-fields asked reply))))))
-            there)
+          (or
+            (save-when-patiently! store session
+              (lambda (s)
+                (and (state-moving s) (not (state-cancelled? s))
+                     (list
+                       (draft "moved"
+                         (object (field "from" (state-end s)) (field "told" told)
+                           (field "waiting" (waiting-ids s)) (field "running" (running-names s)) fields)))))
+              there)
+            (not asked))
           (abandon! engine session asked
-            (make-answer reply
+            (make-answer #f
               (object (field "kind" "cancelled") (field "message" "the user stopped the move"))
               #f)))))))

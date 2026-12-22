@@ -46,7 +46,7 @@
         [else 'not-started]))
     (define (child call)
       (let ([child (create-child-session! call)])
-        (send-message! child "child" "task")
+        (send-message! child "child" '((request . "task")))
         (when (call-cancelled? call) (cancel-session! child))
         (let-values ([(reason why) (wait-for-session child)]) (done (session-last-reply child)))))
     (scripted-plugins
@@ -74,8 +74,8 @@
         (lambda (call) (intend! call '()) (let loop () (pause! 5) (unless (eq? die! void) (loop))) (done "x")))
       (tool "child" (lambda (call) (create-child-session! call) (intend! call '()) (child call))
         (lambda (call data) (child call)) (lambda (call data) (cancel-session! (child-session call))))
-      (hook 'after-tool "dies" (lambda (call outcome) (kill-at "hook" call) outcome))
-      (hook 'turn-ended "notes" (lambda (session reason) (note! folder "ended") (die-at-end folder die!)))))
+      (hook 'result "dies" (lambda (call outcome) (kill-at "hook" call) outcome))
+      (listener 'turn-ended "notes" (lambda (session ended) (note! folder "ended") (die-at-end folder die!)))))
 
   (define (die-at-end folder die!) (when (file-exists? (path-join folder "die-at-end")) (die!)))
 

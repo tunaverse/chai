@@ -1,0 +1,165 @@
+;;; What the records of work that goes on mean, and what is hidden.
+(import (chezscheme) (test) (support) (scripted) (json) (ai) (chai engine) (chai plugin)
+  (only (ai format) request-messages) (only (chai engine system) pause!) (only (chai engine core) engine-store)
+  (only (chai engine store) save! draft) (only (chai engine json) object field))
+
+(define-syntax with-script
+  (syntax-rules ()
+    [(_ (script engine session) lines (add ...) body ...)
+     (let ([script (make-script lines)])
+       (call-with-test-engine (scripted-plugins script add ...)
+         (lambda (engine session) body ...)))]))
+
+(define (parts text) (vector (object (field "type" "text") (field "text" text))))
+(define (record! engine s type . fields)
+  (save! (engine-store engine) s #f (list (draft type (apply append fields)))))
+
+;; Sends its call to the background by saving the result that says so before
+;; its own, which then counts for nothing.
+(define engine-box (box #f))
+(define background
+  (tool "bash"
+    (lambda (call)
+      (intend! call '())
+      (record! (unbox engine-box) (session-id (call-session call)) "tool-result" (field "call" (call-id call))
+        (field "name" "bash") (field "outcome" "running") (field "work" (call-argument call "as"))
+        (field "parts" (parts "It runs as bash-1.")))
+      (done "unused"))))
+(define (work-ends! engine s name text)
+  (record! engine s "work-ended" (field "work" name) (field "outcome" "done") (field "parts" (parts text)))
+  ;; A label wakes the session, as whoever ended the work does.
+  (label! engine s (get (record-of engine s "created") "id") "x"))
+(define (goes-on engine s) (map (lambda (w) (get w "work")) (vector->list (get (session-state engine s) "work"))))
+(define (last-shown script) (shown (car (script-requests script))))
+(define news "[bash-1 has ended: done]built")
+
+(define lines '(("go" ((call "bash" ("as" . "bash-1"))) "started") ("more" ((call "bash" ("as" . "bash-2"))) "also")))
+(define-syntax with-work
+  (syntax-rules ()
+    [(_ (script engine s) body ...)
+     (with-script (script engine s) lines (background)
+       (set-box! engine-box engine)
+       (say engine s "go")
+       body ...)]))
+
+(test "a turn ends though work goes on, and the end of that starts one, told once"
+  (with-work (script engine s)
+    (check-equal? "idle" (get (session-state engine s) "activity"))
+    (check-equal? '("bash-1") (goes-on engine s))
+    (check-equal? '#("bash-1") (get (last-body engine s "turn-ended") "running"))
+    (check-equal? '(result "It runs as bash-1." #f) (caddr (last-shown script)))
+    (work-ends! engine s "bash-1" "built")
+    (wait engine s)
+    (check-equal? '() (goes-on engine s))
+    (check-equal? `((reply "started") ,news) (list-tail (last-shown script) 3))
+    (say engine s "next")
+    (check-equal? 1 (length (filter (lambda (m) (equal? m news)) (last-shown script))))))
+
+(test "after a cancel the end of work waits for the next message, and is not taken back"
+  (with-script (script engine s) (cons '("slow" ((slowly 1000 5))) lines) (background)
+    (set-box! engine-box engine)
+    (say engine s "go")
+    (send! engine s "slow")
+    (eventually "it replies" (lambda () (equal? "replying" (get (session-state engine s) "reason"))))
+    (work-ends! engine s "bash-1" "built")
+    (check-equal? '() (cancel-turn! engine s))
+    (check-equal? 'idle (wait engine s))
+    (check-equal? 0 (count-of "work-told" engine s))
+    (say engine s "next")
+    (check-equal? `(,news "next") (list-tail (last-shown script) 6))))
+
+(test "each branch that shows the start is told the end once, and others are not"
+  (with-work (script engine s)
+    (let ([started (get (record-of engine s "message") "id")])
+      (move! engine s (said-id engine s "go"))
+      (say engine s "elsewhere")
+      (work-ends! engine s "bash-1" "built")
+      (pause! 50)
+      (check-equal? 'idle (wait engine s))
+      (check-equal? 0 (count-of "work-told" engine s))
+      ;; To go back is not to say something.
+      (move! engine s started)
+      (check-equal? 'idle (wait engine s))
+      (check-equal? 0 (count-of "work-told" engine s))
+      (say engine s "and now")
+      (check (member news (last-shown script)))
+      (move! engine s started)
+      (say engine s "again")
+      (check (member news (last-shown script)))
+      (check-equal? 2 (count-of "work-told" engine s)))))
+
+(test "a fork and a new context say what runs, and only the session that started it hears of its end"
+  (with-work (script engine s)
+    (let-values ([(fork messages) (fork-session! engine s)])
+      (check-equal? '() (goes-on engine fork))
+      (check (contains? (get (last-body engine fork "forked") "told") "bash-1 (bash)"))
+      (work-ends! engine s "bash-1" "built")
+      (wait engine s)
+      (say engine fork "x")
+      (check (not (member news (last-shown script)))))
+    (say engine s "more")
+    (reload! engine s)
+    (wait engine s)
+    (check (contains? (get (last-body engine s "context-opened") "running") "bash-2 (bash)"))
+    (check-equal? "started" (cadr (list-ref (begin (say engine s "x") (last-shown script)) 3)))
+    (check (exists (lambda (m) (and (pair? m) (eq? (car m) 'told) (contains? (cadr m) "bash-2 (bash)"))) (last-shown script)))))
+
+(test "work is still known when the engine is opened again, and what a child asks reaches its parent"
+  (let ([folder (new-folder)] [script (make-script lines)])
+    (call-with-engine folder (scripted-plugins script background)
+      (lambda (engine)
+        (set-box! engine-box engine)
+        (create-session! engine folder '() "s")
+        (say engine "s" "go")))
+    (call-with-engine folder (scripted-plugins script background)
+      (lambda (engine)
+        (check-equal? '("bash-1") (goes-on engine "s"))
+        (record! engine "s" "work-asked" (field "work" "bash-1") (field "request" "r")
+          (field "questions" (vector (object (field "name" "a") (field "text" "Which port?")))))
+        (label! engine "s" (get (record-of engine "s" "created") "id") "x")
+        (wait engine "s")
+        (check (contains? (list-ref (last-shown script) 4) "Which port?"))
+        (work-ends! engine "s" "bash-1" "built")
+        (wait engine "s")
+        (check-equal? news (list-ref (last-shown script) 6))))
+    (remove-folder folder)))
+
+;;; ---------------------------------------------------------------- hidden
+
+(define echo (tool "echo" (lambda (call) (done "secret"))))
+(define (hidden-lines) '(("one" ((call "echo")) "first") ("two" "second")))
+
+(test "what is hidden is left out from there on, in a context of its own, and elsewhere it stays"
+  (with-script (script engine s) (hidden-lines) (echo)
+    (say engine s "one" "two")
+    (let ([here (get (session-state engine s) "end")] [replies (map (lambda (r) (get r "id")) (filter (lambda (r) (equal? (get r "type") "message")) (records engine s)))])
+      (hide! engine s (list (car replies) (said-id engine s "two")))
+      (say engine s "three")
+      (check-equal? '("one" (reply "first") (reply "second") "three") (last-shown script))
+      (check-equal? '("start" "hidden") (map (lambda (b) (get b "why")) (bodies engine s "context-opened")))
+      (move! engine s here)
+      (say engine s "four")
+      (check-equal? '("one" (reply "" "echo") (result "secret" #f) (reply "first") "two" (reply "second"))
+        (list-head (last-shown script) 6))
+      (check-equal? 'out-of-date (call-refused (lambda () (hide! engine s '("none"))))))))
+
+(test "a result that is hidden alone says so"
+  (with-script (script engine s) (hidden-lines) (echo)
+    (say engine s "one")
+    (hide! engine s (list (get (record-of engine s "tool-result") "id")))
+    (say engine s "x")
+    (check-equal? '("one" (reply "" "echo") (result "This was removed by the user." #f) (reply "first") "x")
+      (last-shown script))))
+
+(test "a command of the user's is shown with the next request, on its branch, or not at all"
+  (with-script (script engine s) '() ()
+    (say engine s "one")
+    (record! engine s "user-command" (field "command" "ls") (field "parts" (parts "$ ls\na.txt")) (field "status" 0) (field "shown" #t))
+    (record! engine s "user-command" (field "command" "pwd") (field "parts" (parts "$ pwd")) (field "status" 0))
+    (check-equal? '("stop" "ignore")
+      (map (lambda (r) (get r "unknown")) (filter (lambda (r) (equal? (get r "type") "user-command")) (records engine s))))
+    (check-equal? 'idle (wait engine s))
+    (say engine s "two")
+    (check-equal? '("one" (reply "ok one") "$ ls\na.txt" "two") (last-shown script))
+    (say engine s "three")
+    (check-equal? '("$ ls\na.txt" "two" (reply "ok two") "three") (list-tail (last-shown script) 2))))

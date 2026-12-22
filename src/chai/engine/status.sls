@@ -1,7 +1,8 @@
 (library (chai engine status)
   (export session-status activity-of make-watch (rename (watch-through watch-place)) watch-news! watch-due?)
-  (import (chezscheme) (chai engine json) (chai engine errors) (chai engine live) (chai engine state) (chai engine storage)
-    (chai engine store) (chai engine tree) (chai engine registry) (chai engine core) (chai engine sessions))
+  (import (chezscheme) (chai engine json) (chai engine errors) (chai engine live)
+    (chai engine state) (chai engine next-step) (chai engine storage) (chai engine store)
+    (chai engine tree) (chai engine registry) (chai engine core) (chai engine sessions))
 
   (define (stopped-text state)
     (case (or (state-halted state) (state-held state))
@@ -10,9 +11,10 @@
       [(move) "the move failed, and what was sent meanwhile waits"]
       [else "the turn did not end well, and what was sent meanwhile waits"]))
 
+  (define (requests state) (append (state-questions state) (state-requests state)))
+
   (define (pending->json p)
-    (object (field "id" (pending-id p)) (field "parts" (pending-parts p))
-      (field "mode" (pending-mode p)) (field "author" (pending-author p))))
+    (object (field "id" (pending-id p)) (pending-body p)))
 
   ;; Two values: idle, working or waiting, and why, or #f.
   (define (activity engine session state trouble)
@@ -27,7 +29,7 @@
       [(state-stopped? state) (waiting (stopped-text state))]
       [(and (state-unknown? state) (null? (next-step state)))
        (waiting "it is not known what became of a tool call")]
-      [(pair? (state-requests state)) (waiting (asked-kind (car (state-requests state))))]
+      [(pair? (requests state)) (waiting (asked-kind (car (requests state))))]
       [idle (values "idle" #f)]
       [else
        (values "working"
@@ -47,8 +49,9 @@
   (define (session-status engine session)
     (define store (engine-store engine))
     (define (request->json r)
-      (object (field "id" (asked-id r)) (field "call" (asked-call r)) (field "kind" (asked-kind r))
-        (field "question" (asked-question r))))
+      (object (field "id" (asked-id r)) (asked-body r)))
+    (define (work->json w)
+      (object (field "work" (work-name w)) (field "tool" (work-tool w)) (field "call" (work-call w))))
     (define (call->json c)
       (object (field "id" (call-state-id c)) (field "name" (call-state-name c))
         (field "status" (symbol->string (call-state-status c)))))
@@ -56,21 +59,23 @@
       (define ended (state-ended state))
       ;; The defaults are not saved before the first request.
       (define settings
-        (if (state-context state)
+        (if (pair? (state-configured state))
             (state-settings state)
-            (replace-fields (default-settings (engine-registry engine)) (state-settings state))))
+            (merge-settings (default-settings (engine-registry engine)) (state-settings state))))
       (define-values (now why) (activity engine session state (store-trouble store)))
       (object (field "through" (state-n state)) (optional "end" (state-end state))
         (field "turn" (state-turn state)) (field "open" (state-open? state)) (field "activity" now)
         (optional "reason" why) (optional "failure" (state-failure state))
         (optional "retry-at" (state-retry-at state))
-        (optional "last-turn" (and ended (without-fields ended '("turn" "waiting"))))
+        (optional "last-turn" (and ended (without-fields ended '("turn" "waiting" "running"))))
         (field "queue" (vector-of pending->json (state-pending state)))
-        (field "requests" (vector-of request->json (state-requests state)))
+        (field "requests" (vector-of request->json (requests state)))
         (field "calls" (vector-of call->json (state-calls state)))
+        (field "work" (vector-of work->json (state-works state)))
         (field "children" (list->vector (children engine session state)))
         (field "settings" (without-fields settings '("environment")))
-        (optional "usage" (state-usage state))
+        (optional "agent" (json-ref (or (state-agent state) '()) "name"))
+        (optional "usage" (state-usage state)) (optional "window" (state-window state))
         (field "spent" (spent->json state))))
     (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'unreadable))
                (object (field "activity" "unreadable") (field "reason" (condition-text c)))])

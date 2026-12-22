@@ -37,7 +37,7 @@
            (send! engine-box "s" "m2" 'steer)
            (send! engine-box "s" (list (make-text "m3") (make-image "image/png" (tiny-png 3))) 'steer)
            (done "x")))
-       (hook 'before-request "day" (lambda (session) "It is Monday.")))
+       (hook 'request "day" (lambda (session) "It is Monday.")))
       (set! engine-box engine)
       (say engine s "m0" "m1")
       ;; Those taken together come back together, images included.
@@ -284,7 +284,7 @@
     (check-equal? '("m0" (reply "ok m0") told "n") (said script))))
 
 (test "a cancel first, and then a move, whatever the turn waited for"
-  (with-script (script engine s) ('(("m1" ((call "look")) "one"))) (look (hook 'before-tool "asks" (lambda (call) (ask "?"))))
+  (with-script (script engine s) ('(("m1" ((call "look")) "one"))) (look (hook 'call "asks" (lambda (call) (ask "?"))))
     (say engine s "m0")
     (send! engine s "m1")
     (wait engine s)
@@ -371,7 +371,7 @@
       (check-equal? '("m0") (map (lambda (n) (get n "text")) (children #f)))
       (check-equal? '("user-message" "message" "tool-result" "message")
         (map (lambda (n) (get n "type")) (list-head nodes 4)))
-      (check-equal? '#("look") (get (cadr nodes) "calls"))
+      (check-equal? "look" (get (vector-ref (get (cadr nodes) "calls") 0) "name"))
       (check-equal? '("m1" "n0" "n1" "n2")
         (map (lambda (n) (get n "text")) (children (get (cadddr nodes) "id"))))
       (check-equal? (get (record-of engine s "message") "id") (get tree "at"))
@@ -405,9 +405,9 @@
 (test "a plugin's data follows the branch, in a fork too"
   (let ([note (tool "note"
                 (lambda (call)
-                  (let* ([session (call-session call)] [old (or (plugin-data session "notes") "")])
-                    (save-plugin-data! session "notes" (string-append old (call-argument call "text")))
-                    (done (plugin-data session "notes")))))])
+                  (let* ([session (call-session call)] [old (or (branch-data session "notes") "")])
+                    (save-branch-data! session "notes" (string-append old (call-argument call "text")))
+                    (done (branch-data session "notes")))))])
     (with-script (script engine s)
       ('(("a" ((call "note" ("text" . "a")))) ("b" ((call "note" ("text" . "b"))))
          ("c" ((call "note" ("text" . "c")))) ("d" ((call "note" ("text" . "d"))))))

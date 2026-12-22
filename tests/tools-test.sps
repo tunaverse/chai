@@ -1,6 +1,6 @@
 (import (chezscheme) (test) (support) (scripted) (ai) (chai engine) (chai plugin)
   (only (ai format) request-messages) (only (chai engine system) pause! path-join monotonic-milliseconds)
-  (only (chai engine core) hook-limit state-of engine-store) (only (chai engine store) with-store) (only (chai engine apart) run-apart)
+  (only (chai engine core) state-of engine-store) (only (chai engine store) with-store) (only (chai engine apart) run-apart)
   (only (chai engine state) state-calls call-state-status) (chai engine calls))
 
 (define echo (tool "echo" (lambda (call) (done (or (call-argument call "text") "nothing")))))
@@ -95,14 +95,13 @@
         (check-equal? '("done" "done" "done") (outcomes engine other))))))
 
 (test "the hooks before a tool allow, deny or ask, and a hook that goes wrong denies"
-  (parameterize ([hook-limit 300])
     (with-script (script engine s)
       '(("go"
           ((call "echo" ("how" . "raise")) (call "echo" ("how" . "loop")) (call "echo" ("how" . "leave"))
            (call "echo" ("how" . "nonsense")) (call "echo" ("how" . "deny")) (call "echo" ("text" . "ran")))
           "end"))
       (echo
-       (hook 'before-tool "guard"
+       (hook 'call "guard"
          (lambda (call)
            (case (call-argument call "how")
              [("raise") (car 1)]
@@ -110,12 +109,12 @@
              [("leave") (exit 0)]
              [("nonsense") 'yes]
              [("deny") (deny "Not today.")]
-             [else allow]))))
+             [else allow])) 0.3))
       (say engine s "go")
       (check-equal? '("denied" "denied" "denied" "denied" "denied" "done") (sorted-outcomes engine s))
-      (check (exists (lambda (r) (string=? (caddr r) "Not today.")) (results engine s))))))
+      (check (exists (lambda (r) (string=? (caddr r) "Not today.")) (results engine s)))))
 
-(define (asking) (hook 'before-tool "asks" (lambda (call) (ask "May it?"))))
+(define (asking) (hook 'call "asks" (lambda (call) (ask "May it?"))))
 (define (requests engine s) (vector->list (get (session-state engine s) "requests")))
 (define (request-for engine s place)
   (let ([suffix (format "_~a" place)])
@@ -131,7 +130,7 @@
       (check-equal? 'out-of-date (call-refused (lambda () (answer! engine s one "maybe"))))
       (answer! engine s one 'allow)
       (check-equal? 'out-of-date (call-refused (lambda () (answer! engine s one 'deny))))
-      (answer! engine s two 'deny "Use the other one.")
+      (answer! engine s two 'deny '((words . "Use the other one.")))
       (answer! engine s three 'deny))
     (wait engine s)
     (check-equal? '("denied" "denied" "done") (sorted-outcomes engine s))
@@ -150,7 +149,7 @@
 (test "without a user, approvals are refused and questions fail"
   (with-script (script engine s) '(("go" ((call "echo") (call "asker")) "end"))
     (echo (tool "asker" (lambda (call) (done (ask-user! call "Which?"))))
-      (hook 'before-tool "asks" (lambda (call) (if (string=? (call-name call) "echo") (ask "May it?") allow))))
+      (hook 'call "asks" (lambda (call) (if (string=? (call-name call) "echo") (ask "May it?") allow))))
     (change-settings! engine s '((unattended . #t)))
     (say engine s "go")
     (check-equal? '("denied" "failed") (sorted-outcomes engine s))))
@@ -164,7 +163,7 @@
     (for-each
       (lambda (question answer)
         (eventually "it asks"
-          (lambda () (exists (lambda (r) (equal? question (get r "question"))) (requests engine s))))
+          (lambda () (exists (lambda (r) (equal? question (question-of r))) (requests engine s))))
         (answer! engine s (get (car (requests engine s)) "id") answer))
       '("First?" "Second?") '("a" "b"))
     (wait engine s)
@@ -174,7 +173,7 @@
   (with-script (script engine s)
     '(("go" ((call "echo" ("text" . "secret")) (call "echo" ("text" . "fine"))) "end"))
     (echo
-     (hook 'after-tool "after"
+     (hook 'result "after"
        (lambda (call outcome)
          (if (string=? (outcome-text outcome) "secret") (car 1) (done (string-append "seen: " (outcome-text outcome)))))))
     (say engine s "go")
@@ -186,12 +185,12 @@
 (test "what a hook says before a request is told to the model, and one that goes wrong fails the turn"
   (let ([say-what "It is Monday."])
     (with-script (script engine s) '()
-      ((hook 'before-request "day"
+      ((hook 'request "day"
          (lambda (session)
            (cond
              [(eq? say-what 'raise) (car 1)]
-             [(plugin-data session "told") #f]
-             [else (save-plugin-data! session "told" #t) say-what]))))
+             [(branch-data session "told") #f]
+             [else (save-branch-data! session "told" #t) say-what]))))
       (say engine s "a" "b")
       (check-equal? '((told "It is Monday.") "a" (reply "ok a") "b") (shown (car (script-requests script))))
       (set! say-what 'raise)
@@ -199,14 +198,16 @@
       (check-equal? "failed" (get (last-body engine s "turn-ended") "reason"))
       (check (contains? (get (last-body engine s "turn-ended") "message") "\"day\"")))))
 
-(test "a hook at a turn's end runs once, and one that raises harms nothing"
+(test "a listener hears of a turn's end once, and one that raises harms nothing"
   (let ([ends '()] [log (open-output-string)])
     (parameterize ([console-error-port log])
       (with-script (script engine s) '()
-        ((hook 'turn-ended "bad" (lambda (session reason) (car 1)))
-         (hook 'turn-ended "good" (lambda (session reason) (set! ends (cons (cons (session-id session) reason) ends)))))
+        ((listener 'turn-ended "bad" (lambda (session ended) (car 1)))
+         (listener 'turn-ended "good"
+           (lambda (session ended) (set! ends (cons (cons (session-id session) (get ended "reason")) ends)))))
         (say engine s "a")
-        (check-equal? '(("s" . done)) ends)))
+        (eventually "it hears" (lambda () (pair? ends)))
+        (check-equal? '(("s" . "done")) ends)))
     (check (contains? (get-output-string log) "the hook \"bad\" raised"))))
 
 (test "a cancel ends a tool, and one that does not listen is left behind"
@@ -311,18 +312,20 @@
 (define (waiting-for engine s) (get (session-state engine s) "reason"))
 
 (test "a call whose thread fails is not run again until the user says so"
-  (let ([runs 0] [log (open-output-string)] [limit (hook-limit)])
-    (parameterize ([hook-limit limit] [console-error-port log])
+  (let ([runs 0] [log (open-output-string)])
+    (define (spoilt content)
+      (let ([outcome (done content)])
+        (set-car! content 5)
+        outcome))
+    (parameterize ([console-error-port log])
       (with-script (script engine s) '(("go" ((call "acts")) "end"))
-        ((tool "acts" (lambda (call) (set! runs (+ runs 1)) (hook-limit 'none) (done "acted")))
-         (hook 'after-tool "after" (lambda (call outcome) outcome)))
+        ((tool "acts" (lambda (call) (set! runs (+ runs 1)) (spoilt (list (make-text "acted"))))))
         (send! engine s "go")
         (check-equal? 'waiting (wait engine s))
         (check (contains? (waiting-for engine s) "Chai failed on this session: "))
         (pause! 100)
         (check-equal? 1 runs)
         (check (< (string-length (get-output-string log)) 500))
-        (hook-limit limit)
         (cancel-turn! engine s)
         (check-equal? 'idle (wait engine s))
         (check-equal? '("cancelled") (outcomes engine s))

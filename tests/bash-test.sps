@@ -102,7 +102,7 @@
 (test "a cancel that comes just before the command begins ends it too"
   (let* ([folder (new-folder)] [marker (path-join folder "ran")])
     (define call
-      (make-call "c" "bash" (list (cons "command" (format "sleep 2; echo x > '~a'" marker)))
+      (make-call "c" "bash" (list (cons "command" (format "sleep 2; echo x > '~a'" marker)) (cons "timeout" 10))
         (make-session #f "s" (work-folder-of folder)) '(("PATH" . "/usr/bin:/bin"))
         (make-services (lambda (data) ((agent-tool-cancel bash-tool) call data)) void (lambda (text) (void)) void
           (lambda () #f) (lambda () folder))))
@@ -113,17 +113,17 @@
     (remove-folder folder)))
 
 (test "a command does not get the keys of the providers, and they are not saved with a session"
-  (putenv "CHEZ_AGENT_TEST_KEY" "secret-1")
+  (putenv "CHAI_TEST_KEY" "secret-1")
   (let ([folder (new-folder)]
         [script (make-script '(("go" ((call "bash" ("command" . "env; echo $OTHER"))) "end")))])
-    (define (key-provider) (openai-compatible "x" "https://x.example/v1" (key-from-variable "CHEZ_AGENT_TEST_KEY")))
+    (define (key-provider) (openai-compatible "x" "https://x.example/v1" (key-from-variable "CHAI_TEST_KEY")))
     (call-with-engine folder
       (scripted-plugins script (lambda () (register-tool! bash-tool))
         (lambda () (register-provider! "x" (key-provider)))
         ;; What has its name now has its key from elsewhere.
         (lambda () (register-provider! "x" (openai-compatible "x" "https://x.example/v1" (fixed-key "k")))))
       (lambda (engine)
-        (let* ([given '((environment . (("CHEZ_AGENT_TEST_KEY" . "secret-2") ("OTHER" . "other"))))]
+        (let* ([given '((environment . (("CHAI_TEST_KEY" . "secret-2") ("OTHER" . "other"))))]
                [s (create-session! engine (work-folder-of folder) given)])
           (say engine s "go")
           (let ([out (caddr (car (results engine s)))])

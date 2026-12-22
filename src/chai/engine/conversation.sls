@@ -1,5 +1,6 @@
 (library (chai engine conversation)
-  (export conversation json->tool summary-system summary-request branch-summary-request transcript)
+  (export conversation json->tool summary-system summary-request branch-summary-request transcript
+    news-parts)
   (import (chezscheme) (ai) (chai engine json) (chai engine files) (chai engine state))
 
   (define (json->tool value)
@@ -17,7 +18,7 @@
     (define (message i)
       (define value (item-value i))
       (case (item-kind i)
-        [(user) (user-message (parts->content folder value))]
+        [(user command news) (user-message (parts->content folder value))]
         [(instruction told left) (instruction value)]
         [(tools)
          (let ([added (items (json-ref value "added"))])
@@ -38,6 +39,19 @@
         [(or (and to (>= (item-n (car rest)) to)) (and from (<= (item-n (car rest)) from)))
          (loop (cdr rest) messages)]
         [else (loop (cdr rest) (cons (message (car rest)) messages))])))
+
+  ;; As the model is told of work: RECORD is the work-ended, or the
+  ;; work-asked.
+  (define (news-parts news record)
+    (define (text->part text) (object (field "type" "text") (field "text" text)))
+    (if (eq? (news-about news) 'ended)
+        (list->vector
+          (cons (text->part (format "[~a has ended: ~a]" (news-work news) (json-ref record "outcome")))
+            (items (json-ref record "parts"))))
+        (vector
+          (text->part
+            (apply string-append (format "[~a asks you, and waits for your answer]" (news-work news))
+              (map (lambda (q) (string-append "\n" (json-ref q "text"))) (items (json-ref record "questions"))))))))
 
   (define summary-system
     "You summarise a conversation between a user and an agent, given as text. Answer nothing asked in it. Write only the summary.")

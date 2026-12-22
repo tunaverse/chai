@@ -3,13 +3,13 @@
 ;;; makes the state known only once the record is on the disk.
 (library (chai engine store)
   (export
-    open-store close-store! keep-folder-while! store-trouble disk-trouble? storage
+    open-store close-store! keep-folder-while! tell-of-saves! store-trouble disk-trouble? storage
     draft save! save-patiently! save-when! save-when-patiently! copy-session! delete-session!
     set-meta! set-meta-patiently!
     session-state branch-at forget-states!
-    session-version touch! wake-waiters! wait-store! with-store)
-  (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine system) (chai engine files) (chai engine state)
-    (chai engine apart)
+    session-version session-versions touch! wake-waiters! wait-store! with-store)
+  (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine system)
+    (chai engine files) (chai engine state) (chai engine apart) (chai engine records)
     (rename (chai engine storage) (open-storage open-database)))
 
   (define-record-type store (nongenerative) (sealed #t)
@@ -23,6 +23,7 @@
             versions         ; session -> a count of changes, saved or not
             (mutable trouble)   ; #f, or why nothing can be saved now
             (mutable stage)      ; open, closing or closed
+            (mutable tell)       ; called with each record that was saved
             (mutable in-use?)))  ; whether anybody still acts for the folder's sessions
 
   (define storage store-storage)
@@ -46,7 +47,7 @@
                  (delete-unused-files! folder storage (kept-files folder))
                  (let ([store
                         (make-store folder storage lock (make-mutex) (make-condition) (make-condition) '()
-                          (string-table) (string-table) (string-table) #f 'open (lambda () #f))])
+                          (string-table) (string-table) (string-table) #f 'open void (lambda () #f))])
                    (fork-thread (lambda () (write-loop store)))
                    store)))))))
 
@@ -70,6 +71,10 @@
   ;; one would find undone, so nobody else gets the folder while IN-USE?
   ;; says so.
   (define (keep-folder-while! store in-use?) (store-in-use?-set! store in-use?))
+
+  ;; TELL gets a list of the session, the type, the body and the states before
+  ;; and after, and is called by the thread that saves, so it must be quick.
+  (define (tell-of-saves! store tell) (store-tell-set! store tell))
 
   ;; Not for what waits, which must be left when it takes too long.
   (define-syntax with-store
@@ -102,6 +107,12 @@
   (define (session-version store session)
     (hashtable-ref (store-versions store) session 0))
 
+  ;; (session . count) of all that changed since this was opened. The store's
+  ;; mutex is held.
+  (define (session-versions store)
+    (let-values ([(sessions counts) (hashtable-entries (store-versions store))])
+      (map cons (vector->list sessions) (vector->list counts))))
+
   ;; Something about the session changed that is not a record.
   (define (touch! store session)
     (with-store store (bump! store session) (condition-broadcast (store-changed store))))
@@ -112,9 +123,13 @@
   (define (entry-of row)
     (reading (stored-n row)
       (lambda ()
-        (when (> (stored-version row) known-version) (error #f "it was written by a newer program"))
-        (make-entry (stored-n row) (stored-id row) (stored-parent row) (stored-type row)
-          (string->json (stored-body row))))))
+        (cond
+          [(known? (stored-type row) (stored-version row))
+           (make-entry (stored-n row) (stored-id row) (stored-parent row) (stored-type row)
+             (string->json (stored-body row)))]
+          [(string=? (stored-mark row) "ignore")
+           (make-entry (stored-n row) (stored-id row) (stored-parent row) #f '())]
+          [else (error #f "it was written by a newer program")]))))
 
   (define (reading n read)
     (guard (c [(not (and (session-error? c) (memq (session-error-kind c) '(unreadable closed))))
@@ -128,12 +143,10 @@
     (branch-state (map entry-of (stored-path from session id -1))
       (lambda (id) (json-ref (string->json (stored-body (stored-record from session id))) "parts"))))
 
-  ;; The branch that ends at a record, #f standing for before the first.
-  (define (branch-at store session id)
-    (if id (read-branch (store-storage store) session id) empty-state))
+  (define (branch-at store session id) (read-branch (store-storage store) session id))
 
   (define (read-state from session state)
-    (define (there id) (if id (read-branch from session id) empty-state))
+    (define (there id) (read-branch from session id))
     (define (after n) (map entry-of (stored-records from session n no-limit)))
     (if (= (state-n state) 0)
         (let ([joint (last-joint-number from session)])
@@ -166,6 +179,7 @@
   (define-record-type batch (nongenerative) (sealed #t)
     (fields changes
             (mutable states)      ; (session . state) ..., #f for a deleted one
+            (mutable saved)       ; what tell-of-saves! tells, latest first
             (mutable unused)))    ; the files to delete once this is saved
 
   (define (batch-state store batch session)
@@ -173,6 +187,7 @@
       [(assoc session (batch-states batch)) => (lambda (found) (or (cdr found) empty-state))]
       [(with-store store (hashtable-ref (store-states store) session #f))]
       [else (read-state (batch-changes batch) session empty-state)]))
+  (define (note-saved! batch . what) (batch-saved-set! batch (cons what (batch-saved batch))))
   (define (batch-state-set! batch session state)
     (batch-states-set! batch (cons (cons session state) (batch-states batch))))
 
@@ -209,9 +224,12 @@
 
   (define (about state)
     (json->string
-      (object (field "folder" (json-ref (state-created state) "folder"))
-        (optional "name" (state-setting state "name"))
-        (optional "archived" (state-setting state "archived"))
+      (object (field "folder" (state-folder state))
+        (optional "forked-from" (state-forked-from state))
+        (optional "name" (session-setting state "name"))
+        (optional "archived" (session-setting state "archived"))
+        (optional "agent" (json-ref (or (state-agent state) '()) "name"))
+        (optional "metadata" (session-setting state "metadata"))
         (optional "first"
           (let ([text (state-first state)])
             (and text (substring text 0 (min 200 (string-length text)))))))))
@@ -265,8 +283,10 @@
                        [next (advance state (make-entry n id parent type (draft-body d))
                                (lambda (id) there))])
                   (write-files! (store-folder store) (draft-files d))
-                  (insert-record! changes session n id parent type time (draft-request d)
+                  (insert-record! changes session n id parent type (record-mark type (draft-body d)) time
+                    (draft-request d)
                     (draft-text d) (map car (draft-files d)))
+                  (note-saved! batch session type (draft-body d) state next)
                   (loop (cdr rest) next (cons (cons n id) saved))))))
         (cond
           [(exists saved-before drafts) => list]
@@ -290,8 +310,9 @@
       (let* ([state (session-state store session)] [drafts (decide state)])
         (and drafts (or (save! store session (state-n state) drafts there) (loop))))))
 
-  ;; Nothing when the session TO is there already.
-  (define (copy-session! store from at told to)
+  ;; Nothing when the session TO is there already. MORE is what else its first
+  ;; record of its own says.
+  (define (copy-session! store from at to more)
     (order! store #f
       (lambda (batch)
         (define changes (batch-changes batch))
@@ -299,12 +320,11 @@
           (let ([time (seconds-now)])
             (insert-session! changes to time)
             (copy-branch! changes from at to)
-            (insert-record! changes to (+ 1 (stored-last-number changes to)) (random-id) at "forked"
-              time #f
-              (json->string
-                (object (field "from" from) (optional "at" at) (optional "told" told)
-                  (field "waiting" '#())))
-              '())
+            (let ([body (object (field "from" from) (field "at" at) (field "waiting" '#())
+                          (field "running" '#()) more)])
+              (insert-record! changes to (+ 1 (stored-last-number changes to)) (random-id) at "forked"
+                (record-mark "forked" body) time #f (json->string body) '())
+              (note-saved! batch to "forked" body #f (batch-state store batch from)))
             (let ([state (read-state changes to empty-state)])
               (batch-state-set! batch to state)
               (describe! changes to time state)))))))
@@ -314,6 +334,8 @@
       (lambda (batch)
         (define changes (batch-changes batch))
         (batch-unused-set! batch (append (files-used-only-by changes session) (batch-unused batch)))
+        (let ([state (with-store store (hashtable-ref (store-states store) session #f))])
+          (when state (note-saved! batch session "deleted" '() state #f)))
         (delete-stored-session! changes session)
         (batch-state-set! batch session #f))))
 
@@ -347,12 +369,13 @@
     (guard (c [(disk-trouble? c) c])
       (call-with-changes (store-storage store)
         (lambda (changes)
-          (define batch (make-batch changes '() '()))
+          (define batch (make-batch changes '() '() '()))
           (define (carry-out-one order)
-            (let ([states (batch-states batch)] [unused (batch-unused batch)])
+            (let ([states (batch-states batch)] [saved (batch-saved batch)] [unused (batch-unused batch)])
               (guard (c [(disk-trouble? c) (raise c)]
                         [#t
                          (batch-states-set! batch states)
+                         (batch-saved-set! batch saved)
                          (batch-unused-set! batch unused)
                          (cons 'failed c)])
                 (cons 'done (call-with-one-change changes (lambda () ((order-action order) batch)))))))
@@ -391,7 +414,9 @@
            (for-each order-outcome-set! orders outcomes)
            (publish! store batch)
            (store-trouble-set! store #f)
-           (condition-broadcast (store-changed store)))]
+           (condition-broadcast (store-changed store)))
+         ;; Not with the mutex, as an engine takes its own first.
+         (for-each (store-tell store) (reverse (batch-saved batch)))]
         [else
          (with-store store
            (unless (store-trouble store) (report 'chai outcomes))

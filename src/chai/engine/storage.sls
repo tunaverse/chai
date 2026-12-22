@@ -6,24 +6,22 @@
     open-storage close-storage! storage-trouble? migrate!
     call-with-changes call-with-one-change
 
-    stored-session-exists? stored-session-list stored-children unfinished-sessions
+    stored-session-exists? stored-session-list stored-session stored-children unfinished-sessions
     insert-session! describe-session! copy-branch! delete-stored-session!
 
     stored-n stored-id stored-parent stored-type stored-version stored-time stored-body
+    stored-mark
     stored-records stored-session-facts stored-path stored-record stored-record-at stored-request
-    last-joint-number stored-last-number insert-record! known-version
+    last-joint-number stored-last-number insert-record!
 
     request-that-took result-of-call record-of-turn shared-number changed-after? tree-rows
 
     files-used-only-by file-used? give-back-pages!
     stored-meta set-stored-meta!)
-  (import (chezscheme) (sqlite) (chai engine errors) (chai engine system))
+  (import (chezscheme) (sqlite) (chai engine errors) (chai engine system) (chai engine records))
 
   (define-record-type storage (nongenerative) (sealed #t)
     (fields path writer mutex (mutable readers) (mutable closed?)))
-
-  ;; The version of the records' own shape, which each carries.
-  (define known-version 1)
 
   (define first-schema "
     CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID;
@@ -42,6 +40,7 @@
       parent TEXT,
       type TEXT NOT NULL,
       version INTEGER NOT NULL,
+      unknown TEXT NOT NULL CHECK(unknown IN ('ignore', 'stop')),
       time INTEGER NOT NULL,
       request TEXT,
       body TEXT NOT NULL) STRICT;
@@ -177,22 +176,27 @@
        WHERE ?2 IS NULL OR (active, id) < (?2, ?3) ORDER BY active DESC, id DESC LIMIT ?1"
       limit active id))
 
+  (define (stored-session from session)
+    (first-row from "SELECT id, created, active, parent, about FROM session WHERE id = ?" session))
+
   (define (stored-children from session)
     (map (lambda (row) (vector-ref row 0))
       (rows from "SELECT id FROM session WHERE parent = ?" session)))
 
   ;; Without reading the rest of a session whose last record leaves nothing
-  ;; to do. A label can come at any moment, so it says nothing of that. One
+  ;; to do. A label or a notice can come at any moment, so it says nothing of that. One
   ;; whose last record is no JSON is among them, as nothing is known of it.
   (define (unfinished-sessions from)
     (map (lambda (row) (vector-ref row 0))
       (rows from
         "SELECT s.id FROM session s
          JOIN record r ON r.session = s.id AND r.n =
-           (SELECT n FROM record WHERE session = s.id AND type <> 'label' ORDER BY n DESC LIMIT 1)
+           (SELECT n FROM record WHERE session = s.id AND type NOT IN ('label', 'notice', 'usage')
+              ORDER BY n DESC LIMIT 1)
          WHERE NOT (r.type = 'created'
-           OR (r.type IN ('turn-ended', 'moved', 'forked') 
-             AND CASE WHEN json_valid(r.body) THEN json_extract(r.body, '$.waiting') END IS '[]'))")))
+           OR (r.type IN ('turn-ended', 'moved', 'forked')
+             AND CASE WHEN json_valid(r.body)
+               THEN json_extract(r.body, '$.waiting') || json_extract(r.body, '$.running') END IS '[][]'))")))
 
   (define (insert-session! changes session time)
     (sqlite-execute changes "INSERT INTO session(id, created, active, about) VALUES (?1, ?2, ?2, '{}')"
@@ -206,7 +210,9 @@
 
   ;; Copies to the session TO the branch that ends at the record AT, what its
   ;; requests took, its labels, and the settings and tools of today. The ids
-  ;; stay, the numbers begin again.
+  ;; stay, the numbers begin again. Messages that no request took are not
+  ;; copied, so neither is what names them: the one whose place another took,
+  ;; and those that an answer gave back.
   (define (copy-branch! changes from at to)
     (sqlite-execute changes
       "WITH RECURSIVE path(n, parent) AS (
@@ -218,10 +224,12 @@
            JOIN json_each(r.body, '$.takes') t WHERE r.type = 'model-started'),
        copied AS (
          SELECT * FROM record WHERE session = ?2
-           AND (n IN (SELECT n FROM path) OR type IN ('created', 'settings', 'tools-offered')
+           AND (n IN (SELECT n FROM path) OR type IN ('settings', 'tools-offered')
              OR (type = 'user-message' AND id IN (SELECT id FROM taken))))
        INSERT INTO record
-         SELECT ?1, row_number() OVER (ORDER BY n), id, parent, type, version, time, NULL, body FROM (
+         SELECT ?1, row_number() OVER (ORDER BY n), id, parent, type, version, unknown, time, NULL,
+           CASE WHEN type IN ('user-message', 'answer') THEN json_remove(body, '$.replaces', '$.messages')
+             ELSE body END FROM (
            SELECT * FROM copied
            UNION ALL
            SELECT * FROM record WHERE session = ?2 AND type = 'label'
@@ -241,8 +249,8 @@
     (syntax-rules ()
       [(_ [name place] ...) (begin (define (name row) (vector-ref row place)) ...)]))
   (define-columns [stored-n 0] [stored-id 1] [stored-parent 2] [stored-type 3] [stored-version 4]
-    [stored-time 5] [stored-body 6])
-  (define columns "r.n, r.id, r.parent, r.type, r.version, r.time, r.body")
+    [stored-time 5] [stored-body 6] [stored-mark 7])
+  (define columns "r.n, r.id, r.parent, r.type, r.version, r.time, r.body, r.unknown")
 
   (define (stored-records from session after limit)
     (rows from
@@ -255,16 +263,22 @@
   (define (stored-session-facts from session to)
     (rows from
       "SELECT n, id, parent, type, version, time,
-         CASE WHEN type IN ('tool-started', 'instruction', 'tools-changed', 'effort-changed', 'request',
-                            'answer', 'plugin-data') THEN '{}'
+         CASE WHEN type IN ('tool-started', 'instruction', 'tools-changed', 'effort-changed', 'work-told',
+                            'user-command', 'hidden', 'vendor-data-cut', 'plugin-data') THEN '{}'
               WHEN NOT json_valid(body) THEN body
               WHEN type IN ('message', 'message-abandoned')
                 THEN json_object('reply', json_object('usage', json_extract(body, '$.reply.usage'),
                                                       'cost', json_extract(body, '$.reply.cost')))
               WHEN type IN ('context-opened', 'moved')
                 THEN json_object('usage', json_extract(body, '$.usage'), 'cost', json_extract(body, '$.cost'))
-              WHEN type = 'tool-result' THEN json_object('spent', json_extract(body, '$.spent'))
-              ELSE body END
+              WHEN type = 'tool-result'
+                THEN json_object('call', json_extract(body, '$.call'), 'name', json_extract(body, '$.name'),
+                                 'outcome', json_extract(body, '$.outcome'),
+                                 'work', json_extract(body, '$.work'), 'spent', json_extract(body, '$.spent'))
+              WHEN type = 'work-ended'
+                THEN json_object('work', json_extract(body, '$.work'), 'spent', json_extract(body, '$.spent'))
+              ELSE body END,
+         unknown
        FROM record WHERE session = ? AND n < ? ORDER BY n"
       session to))
 
@@ -299,11 +313,11 @@
   (define (stored-last-number from session)
     (or (first-value from "SELECT max(n) FROM record WHERE session = ?" session) 0))
 
-  (define (insert-record! changes session n id parent type time request body files)
+  (define (insert-record! changes session n id parent type mark time request body files)
     (sqlite-execute changes
-      "INSERT INTO record(session, n, id, parent, type, version, time, request, body)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-      session n id parent type known-version time request body)
+      "INSERT INTO record(session, n, id, parent, type, version, unknown, time, request, body)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      session n id parent type (type-version type) mark time request body)
     (for-each
       (lambda (name)
         (sqlite-execute changes "INSERT OR IGNORE INTO file_use VALUES (?, ?, ?)" name session id))
@@ -361,31 +375,48 @@
            session id)
          #t))
 
-  ;; Each #(ID PARENT TYPE TEXT MORE) of the first THROUGH records. TEXT and
-  ;; MORE are, by type: what was said; what was said and the names of the
-  ;; tools called; the messages taken; the tool and the outcome; why it was
-  ;; opened; the summary.
+  ;; Each #(ID PARENT TYPE TIME TEXT MORE) of the first THROUGH records. TEXT
+  ;; and MORE are, by type: what was said; what was said and the tools called;
+  ;; the messages taken; the tool and the outcome; why it was opened; the
+  ;; summary; the record and its label; else a name or a text of it.
   (define (tree-rows from session through)
     (rows from
-      "SELECT id, parent, type,
+      "SELECT id, parent, type, time,
          CASE type
-           WHEN 'user-message' THEN (
-             SELECT substr(json_extract(value, '$.text'), 1, 200) FROM json_each(body, '$.parts')
-             WHERE json_extract(value, '$.type') = 'text' LIMIT 1)
+           WHEN 'user-message' THEN substr(coalesce(json_extract(body, '$.typed'), (
+             SELECT json_extract(value, '$.text') FROM json_each(body, '$.parts')
+             WHERE json_extract(value, '$.type') = 'text' LIMIT 1)), 1, 200)
            WHEN 'message' THEN (
              SELECT substr(json_extract(value, '$.text'), 1, 200) FROM json_each(body, '$.reply.parts')
              WHERE json_extract(value, '$.type') = 'text' LIMIT 1)
+           WHEN 'message-abandoned' THEN CASE WHEN json_extract(body, '$.failure.kind') = 'cancelled' THEN (
+             SELECT substr(json_extract(value, '$.text'), 1, 200) FROM json_each(body, '$.reply.parts')
+             WHERE json_extract(value, '$.type') = 'text' LIMIT 1) END
+           WHEN 'work-told' THEN (
+             SELECT substr(json_extract(value, '$.text'), 1, 200) FROM json_each(body, '$.parts') LIMIT 1)
            WHEN 'model-started' THEN json_extract(body, '$.takes')
            WHEN 'tool-result' THEN json_extract(body, '$.name')
            WHEN 'context-opened' THEN json_extract(body, '$.why')
-           WHEN 'moved' THEN substr(json_extract(body, '$.summary'), 1, 200) END,
+           WHEN 'moved' THEN substr(json_extract(body, '$.summary'), 1, 200)
+           WHEN 'label' THEN json_extract(body, '$.on')
+           WHEN 'user-command' THEN substr(json_extract(body, '$.command'), 1, 200)
+           WHEN 'instruction' THEN substr(json_extract(body, '$.text'), 1, 200)
+           WHEN 'effort-changed' THEN json_extract(body, '$.effort')
+           WHEN 'turn-ended' THEN json_extract(body, '$.reason')
+           WHEN 'plugin-data' THEN json_extract(body, '$.name')
+           WHEN 'settings' THEN json_extract(body, '$.settings')
+           WHEN 'tools-changed' THEN json_object(
+             'added', (SELECT json_group_array(json_extract(value, '$.name')) FROM json_each(body, '$.added')),
+             'removed', json_extract(body, '$.removed')) END,
          CASE type
            WHEN 'message' THEN (
-             SELECT json_group_array(json_extract(value, '$.name')) FROM json_each(body, '$.reply.parts')
-             WHERE json_extract(value, '$.type') = 'tool-call')
-           WHEN 'tool-result' THEN json_extract(body, '$.outcome') END
+             SELECT json_group_array(json_object('name', json_extract(value, '$.name'),
+                                                 'arguments', substr(json_extract(value, '$.arguments'), 1, 200)))
+             FROM json_each(body, '$.reply.parts') WHERE json_extract(value, '$.type') = 'tool-call')
+           WHEN 'tool-result' THEN json_extract(body, '$.outcome')
+           WHEN 'label' THEN json_extract(body, '$.text') END
        FROM record
-       WHERE session = ? AND n <= ? AND (parent IS NOT NULL OR type IN ('user-message', 'context-opened'))
+       WHERE session = ? AND n <= ? AND (parent IS NOT NULL OR type IN ('user-message', 'settings', 'label'))
        ORDER BY n"
       session through))
 

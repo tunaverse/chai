@@ -18,7 +18,7 @@
       (let ([s (create-session! engine project)])
         (say engine s "x")
         (let ([context (last-body engine s "context-opened")])
-          (values (vector->list (get context "system")) (get context "problems")))))))
+          (values (sections-of context) (get context "problems")))))))
 
 (define (place-of text part)
   (let loop ([i 0])
