@@ -157,7 +157,7 @@ def interpret(turns):
                 script, replies, unacked = s["script"], s["replies"], s["unacked"]
                 continue
             try:
-                m = json.loads(text)
+                m = json.loads(text.split("\n\nThe task:\n")[-1])  # after what an agent with its parent's conversation is told
             except ValueError:
                 continue
             unacked = unacked + [m["id"]]
@@ -166,6 +166,12 @@ def interpret(turns):
             if "steps" in m:
                 script, replies = m, 0
     return script, replies, unacked, refuse, overflow
+
+
+def asked_by_work(turns):
+    """The work that has asked something since the last reply."""
+    since = turns[max([k for k, t in enumerate(turns) if t[0] == "assistant"] or [-1]) + 1:]
+    return [m[1] for t in since if t[0] == "user" and (m := re.match(r"\[(\S+) asks you, and waits for your answer\]", t[1]))]
 
 
 def from_text(text):
@@ -392,6 +398,8 @@ def handle(c, path, headers, body):
         delay = (script or {}).get("delay", DELAY)
         if replies < len(steps):
             calls = steps[replies]
+        if not PLAIN:
+            calls = calls + [{"name": "work", "args": {"action": "message", "work": w, "text": json.dumps({"id": "w%x" % random.getrandbits(48)})}} for w in asked_by_work(turns)]
     with lock:
         k = (session, account)
         old = answered.get(k)

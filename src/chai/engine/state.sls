@@ -10,7 +10,7 @@
     empty-state advance state-from-records branch-state
 
     state-n state-end state-created state-configured state-chosen state-folder state-forked-from state-parent state-offered state-labels state-spent
-    state-first state-pending state-turn state-ended state-works state-work-count state-questions
+    state-first state-pending state-turn state-ended state-works state-work-number state-questions
     state-answers state-allowed state-holding?
 
     state-settings state-setting state-chosen-setting state-agent state-agent-mark session-setting merge-settings
@@ -22,7 +22,7 @@
     state-stop state-steps state-cost state-finished? state-tries state-failure state-retry-at
     state-crowded? state-wanted state-words state-moving state-requests state-held state-halted
     state-stopped? state-owed-here? state-unknown? state-cut-off state-deadline state-borrowed?
-    current-tools find-call open-calls nested-calls new-nested-call find-work work-of-call
+    current-tools find-call open-calls nested-calls new-nested-call find-work work-of-call new-work-name
     same-conversation?
 
     item-kind item-n item-id item-source item-value
@@ -102,7 +102,7 @@
     held            ; #f, or what the queue was held by until the user says so: a turn that
                     ; failed, or a move that did
     works           ; the work that goes on, oldest first
-    work-count
+    work-number     ; the highest that a work's name has had
     news            ; what became of work, and what it asked, oldest first
     quiet           ; news up to this number starts no turn by itself; #t for all, #f for none
     questions       ; requests that belong to no call. No model is asked while one holds
@@ -192,7 +192,7 @@
 
   (define empty-state
     (state-with blank-state [n 0] [configured '()] [chosen '()] [by-hand '()] [offered '()] [labels '()]
-      [pending '()] [turn 1] [spent '()] [works '()] [work-count 0] [news '()] [questions '()]
+      [pending '()] [turn 1] [spent '()] [works '()] [work-number 0] [news '()] [questions '()]
       [answers '()] [allowed '()] [sections '()] [tools '()] [changes '()] [commands '()] [items '()]
       [cut 0] [data '()] [shown '()] [told '()] [own '()] [calls '()] [steps 0] [cost 0] [tries 0]
       [requests '()] [resumes 0]))
@@ -280,6 +280,13 @@
   (define (work->json w)
     (object (field "work" (work-name w)) (field "tool" (work-tool w)) (field "call" (work-call w))
       (optional "session" (work-child w))))
+  ;; What new work is called, so that no other work that the model knows of is.
+  (define (new-work-name s tool) (format "~a-~a" tool (+ 1 (state-work-number s))))
+  (define (number-of name)
+    (let loop ([i (string-length name)])
+      (if (and (> i 0) (char<=? #\0 (string-ref name (- i 1)) #\9))
+          (loop (- i 1))
+          (or (string->number (substring name i (string-length name))) 0))))
   (define (find-work s name) (find (lambda (w) (equal? (work-name w) name)) (state-works s)))
   (define (work-of-call s call) (find (lambda (w) (equal? (work-call w) call)) (state-works s)))
 
@@ -409,7 +416,7 @@
         [("tool-result")
          (let ([s (add-spent-elsewhere s (items (get "spent")))])
            (if (equal? (get "outcome") "running")
-               (state-with s [work-count (+ (state-work-count s) 1)]
+               (state-with s [work-number (max (state-work-number s) (number-of (get "work")))]
                  [works
                   (append (state-works s)
                     (list (make-work (get "work") (get "call") (get "name") (get "child"))))])

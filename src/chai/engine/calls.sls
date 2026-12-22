@@ -107,7 +107,7 @@
     (define engine (attempt-engine a))
     (define told (attempt-told a))
     (define tool (attempt-tool a))
-    (make-call (attempt-id a) (call-state-name c) (or (call-state-arguments c) '())
+    (make-call (attempt-id a) (call-state-name c) (or (attempt-changed a) (call-state-arguments c) '())
       (view-of engine (attempt-session a) state) (command-environment engine state)
       (if (and tool (not (and told (json-ref told "client")))) (agent-tool-traits tool) (or told '())) services))
 
@@ -238,7 +238,7 @@
             [work (set! name (work-name work)) #f]
             [(and now (eq? (call-state-status now) 'started) (not (call-state-by c)) (not (state-cancelled? s))
                   (null? (nested-calls s (attempt-id a))))
-             (set! name (format "~a-~a" (call-state-name c) (+ 1 (state-work-count s))))
+             (set! name (new-work-name s (call-state-name c)))
              (list
                (draft "tool-result"
                  (object (field "call" (attempt-id a)) (field "name" (call-state-name c)) (field "outcome" "running")

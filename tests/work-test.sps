@@ -56,7 +56,7 @@
 
 (define (background-call text) `((call "bash" ("text" . ,text) ("background" . #t))))
 (define lines
-  `(("go" ,(background-call "a") "started") ("more" ,(background-call "b") "also")
+  `(("go" ,(background-call "a") "started") ("more" ,(background-call "b") "also") ("third" ,(background-call "c") "also") ("fourth" ,(background-call "d") "also")
     ("wait" ((call "bash" ("text" . "a"))) "waited") ("slow" ((slowly 1000 5)))))
 (define-syntax with-work
   (syntax-rules ()
@@ -129,14 +129,21 @@
       (say engine fork "x")
       (check (not (member news (last-shown script)))))
     (say engine s "more")
+    ;; A copy that shows bash-2 alone gives its own work another name.
+    (move! engine s (said-id engine s "go"))
+    (say engine s "third")
+    (let-values ([(fork messages) (fork-session! engine s)])
+      (say engine fork "fourth")
+      (check-equal? '("bash-4") (goes-on engine fork))
+      (delete-session! engine fork))
     (reload! engine s)
     (wait engine s)
     (say engine s "x")
-    (check (says-that-it-runs? script "bash-2 (bash)"))
+    (check (says-that-it-runs? script "bash-3 (bash)"))
     ;; A branch that will not be told of its end is not told that it runs.
     (move! engine s (said-id engine s "go"))
     (say engine s "x")
-    (check (not (says-that-it-runs? script "bash-2")))))
+    (check (not (says-that-it-runs? script "bash-")))))
 
 (test "work keeps its locks and its folder, and is gone on with when the engine is opened again"
   (let ([folder (new-folder)] [script (make-script lines)])
@@ -233,13 +240,21 @@
     (let ([here (get (session-state engine s) "end")] [replies (map (lambda (r) (get r "id")) (filter (lambda (r) (equal? (get r "type") "message")) (records engine s)))])
       (hide! engine s (list (car replies) (said-id engine s "two")))
       (say engine s "three")
-      (check-equal? '("one" (reply "first") (reply "second") "three") (last-shown script))
+      (check-equal? '("one" (reply "first") "What was said here was removed by the user." (reply "second") "three") (last-shown script))
       (check-equal? '("start" "hidden") (map (lambda (b) (get b "why")) (bodies engine s "context-opened")))
       (move! engine s here)
       (say engine s "four")
       (check-equal? '("one" (reply "" "echo") (result "secret" #f) (reply "first") "two" (reply "second"))
         (list-head (last-shown script) 6))
       (check-equal? 'out-of-date (call-refused (lambda () (hide! engine s '("none"))))))))
+
+(test "where a hidden message leaves two replies in a row, or one at the beginning, something stands in its place"
+  (with-script (script engine s) '() ()
+    (say engine s "one" "two")
+    (hide! engine s (list (said-id engine s "one") (said-id engine s "two")))
+    (say engine s "x")
+    (let ([removed "What was said here was removed by the user."])
+      (check-equal? `(,removed (reply "ok one") ,removed (reply "ok two") "x") (last-shown script)))))
 
 (test "a result that is hidden alone says so"
   (with-script (script engine s) (hidden-lines) (echo)

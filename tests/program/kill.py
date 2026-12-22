@@ -30,7 +30,25 @@ def die_at():
 
 
 def said_in(r):
-    return json.loads(text_of(r["body"]["parts"]))
+    return json.loads(text_of(r["body"]["parts"]).split("\n\nThe task:\n")[-1])
+
+
+def rests(v):
+    """At rest, with nothing that goes on."""
+    return idle(v) and not v.state["work"]
+
+
+# An agent that goes on with its parent's conversation; and, as a script cannot know the names of the agents that a session has
+# started, "?" for the last of them.
+INIT = """(import (chai engine client-tools))
+(client-patience '(1500 . 1500))
+(define-agent "second" [text "You are the second."] [context 'parent])
+(register-hook! 'call-arguments "again"
+  (lambda (call)
+    (and (equal? (call-argument call "again") "?")
+         (let* ([session (call-session call)] [children (session-children session)] [n (+ 1 (string-length (session-id session)))])
+           (define name (if (null? children) "none" (let ([id (session-id (car (reverse children)))]) (substring id n (string-length id)))))
+           (cons (cons "again" name) (remp (lambda (a) (equal? (car a) "again")) (call-arguments call)))))))"""
 
 
 def token():
@@ -56,7 +74,7 @@ class Trial:
         self.slots, self.edits = iter(range(300)), {}
         self.control = os.path.join(self.work, "control")
         self.offers, self.views, self.accepted, self.settings = {}, {}, {}, {}
-        self.outbox, self.busy, self.answered = [], True, set()
+        self.outbox, self.busy, self.answered, self.disturbing = [], True, set(), True
         self.always, self.saved = {}, []
         self.wants, self.moves, self.forks, self.told, self.cut_off = {}, [], [], {}, set()
         for i in range(3):
@@ -84,11 +102,12 @@ class Trial:
 
     def a_call(self, depth):
         t = token()
-        kind = random.choice(["bash"] * 4 + ["edit", "edit", "ledger", "eval", "eval", "ask", "read", "subagent", "subagent", "missing"])
+        kind = random.choice(["bash"] * 4 + ["edit", "edit", "ledger", "eval", "eval", "ask", "read", "subagent", "subagent", "subagent", "again", "work", "missing"])
         if kind == "bash":
             approve = random.choice([" #approve", " #approve", "; : denied"] + [""] * 9)
-            return tool("bash", command="echo start %s >> %s; echo working; sleep %.2f; echo end %s >> %s; echo result-of-%s%s"
-                        % (t, self.effects, random.choice([0, 0.01, 0.05, 0.2]), t, self.effects, t, approve), token=t)
+            more = {"background": True} if random.random() < 0.35 else {}
+            return tool("bash", **more, command="echo start %s >> %s; echo working; sleep %.2f; echo end %s >> %s; echo result-of-%s%s"
+                        % (t, self.effects, random.choice([0, 0.01, 0.05, 0.2] + ([0.6, 1.2] if more else [])), t, self.effects, t, approve), token=t)
         if kind == "edit":
             slot = next(self.slots, None)
             if slot is None:
@@ -100,9 +119,13 @@ class Trial:
         if kind == "eval":
             return tool("eval", token=t)
         if kind == "ask":
-            return tool("ask", questions=[{"text": "Which?"}])
-        if kind == "subagent" and depth < 1:
-            return tool("subagent", task=script(token(), *self.steps(depth + 1)))
+            return tool("ask", questions=[{"text": "Which?"}], **({"parent": True} if depth and random.random() < 0.6 else {}))
+        if kind in ("subagent", "again") and depth < 1:
+            more = {"again": "?"} if kind == "again" else {"agent": "second"} if random.random() < 0.4 else {}
+            return tool("subagent", task=script(token(), *self.steps(depth + 1)), **more, **({"background": True} if random.random() < 0.5 else {}))
+        if kind == "work":
+            return tool("work", **random.choice([{"action": "list"}, {"action": "wait", "seconds": 0.3}, {"action": "read", "work": "bash-1"}, {"action": "stop", "work": "bash-2"},
+                                                 {"action": "wait", "work": "subagent-1", "seconds": 1}]))
         if kind == "missing":
             return tool("nothing", x=1)
         return tool("read", path=self.shared)
@@ -123,7 +146,7 @@ class Trial:
     def disturb(self):
         s = random.choice(list(self.views))
         v = self.views[s]
-        what = random.choice(["say"] * 6 + ["take-back", "delete", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name", "agent", "agent", "mode", "mode"] + ["move"] * 7 + ["label"])
+        what = random.choice(["say"] * 6 + ["take-back", "delete", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name", "agent", "agent", "mode", "mode", "hide", "hide", "stop-work", "background", "background"] + ["move"] * 7 + ["label"])
         counts[what] += 1
         if what == "say":
             self.say(s)
@@ -149,6 +172,15 @@ class Trial:
             self.wants[s] = dict(summary=random.random() < 0.4)
             if v.state and v.state["open"] and random.random() < 0.6:
                 self.outbox.append(("cancel", dict(session=s, turn=v.state["turn"])))
+        elif what == "stop-work" and v.state and v.state["work"]:
+            self.outbox.append(("stop-work", dict(session=s, **random.choice([{}, {"work": random.choice(v.state["work"])["work"]}]))))
+        elif what == "background" and v.state and [x for x in v.state["calls"] if x["status"] == "started"]:
+            self.outbox.append(("send-to-background", dict(session=s, call=random.choice([x for x in v.state["calls"] if x["status"] == "started"])["id"])))
+        elif what == "hide" and v.state and not v.state["open"] and v.records:
+            shown = [x[3] for x in Tree(v.records).shown(v.state["end"]) if x[0] in ("user", "assistant", "result")]
+            shown = [i for i in shown if {r["id"]: r["type"] for r in v.records}[i] in ("user-message", "message", "tool-result")]
+            if shown:
+                self.outbox.append(("hide", dict(session=s, records=random.sample(shown, min(len(shown), random.choice([1, 1, 2]))), request=token())))
         elif what == "label" and v.records:
             r = random.choice(v.records)
             self.outbox.append(("label", dict(session=s, id=r["id"], request=token(), **random.choice([{}, {"text": token()}, {"text": token()}]))))
@@ -190,10 +222,13 @@ class Trial:
     def respond(self, s, state):
         """Answers what a session, or a child of it, waits for."""
         for q in state.get("requests", []):
+            # A question for the agent that began this one is left to that, but not for ever.
+            if q.get("to") == "parent" and (self.disturbing or random.random() < 0.7):
+                continue
             if (s, q["id"]) not in self.answered:
                 self.answered.add((s, q["id"]))
                 scopes = ["once"] + (["session"] if "resources" in q else []) + (["always"] if "proposed" in q else [])
-                answer = {"answers": {"1": "blue"}} if q["kind"] == "question" else random.choice([{"value": "allow", "scope": random.choice(scopes)}] * 3 + [{"value": "deny"}])
+                answer = {"answers": {"answer" if q.get("to") else "1": "blue"}} if q["kind"] == "question" else random.choice([{"value": "allow", "scope": random.choice(scopes)}] * 3 + [{"value": "deny"}])
                 self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(), **answer)))
                 if answer.get("scope") == "always":
                     self.always[s, q["id"]] = q["proposed"]
@@ -224,6 +259,19 @@ class Trial:
         for d in (self.views, self.wants, self.offers, self.told):
             d.pop(s, None)
         self.watched.discard(s)
+
+    def met_later(self):
+        """A later program was here, and left records that this one does not know and may ignore."""
+        db = sqlite3.connect(self.a.data + "/sessions.db", isolation_level=None, timeout=20)
+        for s in random.sample(list(self.views), 1):
+            rows = db.execute("SELECT n, id, parent, type FROM record WHERE session = ? ORDER BY n", (s,)).fetchall() if db.execute("SELECT 1 FROM sqlite_schema").fetchall() else []
+            if rows:
+                end = [r for r in rows if r[2] or r[0] == 1][-1][1]
+                parent = random.choice([None, end])
+                db.execute("INSERT INTO record VALUES (?, ?, ?, ?, ?, 7, 'ignore', 5, NULL, '{\"x\": 1}')",
+                           (s, rows[-1][0] + 1, "%016x" % random.getrandbits(64), parent, "later-in-the-tree" if parent else "later"))
+                counts["records of a later program"] += 1
+        db.close()
 
     def rebooted(self):
         """The machine was started again, and what had just been made for a command need not be on the disk."""
@@ -261,13 +309,14 @@ class Trial:
             except Refused as e:
                 if method == "move" and e.args[0] in (3, 6):
                     self.wants[params["session"]] = dict(summary="summary" in params)
-                elif e.args[0] not in ((3, 6) if method == "delete" else (3,)):
+                elif e.args[0] not in ((3, 6) if method in ("delete", "hide") else (3,)):
                     problem("%s %s refused: %s" % (method, params, e.args))
                 counts["refused " + method] += 1
             self.outbox.pop(0)
 
     def run(self, until, disturb):
         """Plays the user until the time, or until all is at rest when nothing more is to be done."""
+        self.disturbing = disturb
         try:
             if not self.client:
                 self.client = self.a.client()
@@ -294,9 +343,9 @@ class Trial:
                         if m["method"] == "state":
                             self.respond(s, m["params"]["state"])
                 except TimeoutError:
-                    if not disturb and not self.outbox and not self.wants and all(v.state and idle(v) for v in self.views.values()):
+                    if not disturb and not self.outbox and not self.wants and all(v.state and rests(v) for v in self.views.values()):
                         # What was just sent may not have reached the views yet.
-                        if any((lambda t: t["activity"] != "idle" or t["through"] != len(v.records))(self.client.call("state", session=s)) for s, v in self.views.items()):
+                        if any((lambda t: t["activity"] != "idle" or t["work"] or t["through"] != len(v.records))(self.client.call("state", session=s)) for s, v in self.views.items()):
                             continue
                         for s in self.views:
                             self.told[s] = [self.pages(s), self.client.call("tree", session=s), self.client.call("state", session=s)]
@@ -477,6 +526,22 @@ class Trial:
         if any(r["type"] in ("cancel", "continue", "resumed", "taken-back", "summary-asked", "context-asked") or (r["type"] == "label" and r["body"]["on"] not in there) for r in copied):
             bad("the fork has what is the original's own")
 
+    def check_told(self, rows, tree, fork, bad):
+        """The model was told of each end once, on each branch that shows the start, before anything else that it was asked there."""
+        ended = {r["body"]["work"]: r for r in rows if r["type"] == "work-ended"}
+        for r in rows:
+            if r["type"] == "model-started" and r["body"]["purpose"] == "reply" and r["n"] > fork:
+                path = tree.path(r["id"])
+                told = collections.Counter(p["body"]["news"] for p in path if p["type"] == "work-told")
+                if any(n > 1 for n in told.values()):
+                    bad("request %d has news twice" % r["n"])
+                for p in path:
+                    e = p["type"] == "tool-result" and p["n"] > fork and ended.get(p["body"].get("work"))
+                    # What ends while the request is made up is told with the next.
+                    if e and e["n"] < path[-2]["n"] and path[-2]["type"] != "work-told" and not told[e["id"]]:
+                        bad("request %d was not told that %s had ended" % (r["n"], e["body"]["work"]))
+        counts["news"] += sum(r["type"] == "work-told" for r in rows)
+
     def check_session(self, s, lines, ledger, shared, log, whole):
         rows = self.a.records(s)
         tree = Tree(rows)
@@ -505,6 +570,7 @@ class Trial:
         taken = collections.Counter(n for r in rows if r["type"] == "model-started" for n in r["body"]["takes"])
         back = collections.Counter(n for r in rows if r["type"] in ("taken-back", "cancel") for n in r["body"]["messages"])
         acked = collections.Counter()
+        acks = {}
         on_path = {None: (frozenset(), frozenset())}  # what was taken and what was answered up to a record of the tree
         for r in rows:
             if r["type"] not in IN_TREE:
@@ -521,6 +587,9 @@ class Trial:
                         if now - shown:
                             bad("messages %s were answered on a branch that does not have them" % (now - shown))
                         answered |= now
+                        acks[r["id"]] = now
+            if r["type"] == "hidden":  # what a removed reply answered is open again
+                answered -= {m for i in r["body"]["records"] for m in acks.get(i, ())}
             on_path[r["id"]] = shown, answered
         for n, id in said.items():
             if taken[n] + back[n] != 1:
@@ -547,6 +616,15 @@ class Trial:
                 continue
             b = r["body"]
             name, outcome, t = b["name"], b["outcome"], json.loads(calls[b["call"]]["arguments"]).get("token")
+            if outcome == "running":
+                counts["%s goes on" % name] += 1
+                ends = [x["body"] for x in rows if x["type"] == "work-ended" and x["body"]["work"] == b["work"]]
+                if len(ends) != (r["n"] > fork):
+                    bad("%s ended %d times" % (b["work"], len(ends)))
+                if not ends:  # that is for the session which this is a copy of to know
+                    continue
+                b = dict(b, outcome=ends[0]["outcome"], parts=ends[0]["parts"])
+                outcome = b["outcome"]
             counts["%s %s" % (name, outcome)] += 1
             if name in ("bash", "eval"):
                 ran, ended = lines["start " + t], lines["end " + t]
@@ -568,10 +646,11 @@ class Trial:
                 there = shared[str(self.edits[t])] == t
                 if outcome not in ("done", "cancelled", "denied", "not-run") or (outcome == "done") > there or (there and outcome in ("denied", "not-run")):
                     bad("edit %s is %s: %s, and there: %s" % (t, outcome, text_of(b["parts"])[:200], there))
-            if outcome == "unknown" and r["n"] > fork:
+            if r["body"]["outcome"] == "unknown" and r["n"] > fork:
                 after = next((x for x in rows[r["n"]:] if x["type"] in ("model-started", "continue", "turn-ended")), None)
                 if after is None or after["type"] == "model-started":
                     bad("the unknown outcome of %s was passed over" % t)
+        self.check_told(rows, tree, fork, bad)
         counts["requests"] += len(log)
         for r in rows:
             counts["records: " + r["type"]] += 1
@@ -589,7 +668,7 @@ try:
             print("trial %d, %d kills, %.0f s" % (trials, kills, time.time() - start), flush=True)
             if agent:
                 agent.remove()
-            agent = Chai(faults=FAULTS, init="(import (chai engine client-tools))\n(client-patience '(1500 . 1500))")
+            agent = Chai(faults=FAULTS, init=INIT)
         t, before = Trial(agent, trials), len(problems)
         trials += 1
         try:
@@ -603,12 +682,14 @@ try:
                 kills += 1
                 if random.random() < 0.15:
                     t.rebooted()
+                if random.random() < 0.2:
+                    t.met_later()
             agent.serve()
             end = time.time() + 60
             while not t.run(end, False) and time.time() < end:
                 pass
-            if not all(v.state and idle(v) for v in t.views.values()):
-                problem("no rest: %s" % {s: (v.state and {k: v.state.get(k) for k in ("activity", "reason", "calls", "children", "queue")}) for s, v in t.views.items() if not (v.state and idle(v))})
+            if not all(v.state and rests(v) for v in t.views.values()):
+                problem("no rest: %s" % {s: (v.state and {k: v.state.get(k) for k in ("activity", "reason", "calls", "work", "children", "queue")}) for s, v in t.views.items() if not (v.state and rests(v))})
             t.tools.kill()
             agent.kill()
             t.check()

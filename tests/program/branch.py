@@ -4,9 +4,9 @@ import json
 
 
 IN_TREE = {"created", "context-opened", "model-started", "message", "message-abandoned", "tool-started", "tool-result", "instruction", "tools-changed", "effort-changed",
-           "request", "answer", "moved", "forked", "vendor-data-cut", "turn-ended", "plugin-data", "work-told", "user-command", "hidden"}
+           "request", "answer", "moved", "forked", "vendor-data-cut", "turn-ended", "plugin-data", "work-told", "user-command", "hidden", "later-in-the-tree"}
 OF_SESSION = {"settings", "tools-offered", "label", "user-message", "taken-back", "cancel", "continue", "resumed", "context-asked", "summary-asked", "work-ended",
-              "work-asked", "notice", "usage"}
+              "work-asked", "notice", "usage", "later"}
 
 
 def text_of(parts):
@@ -68,7 +68,7 @@ class Tree:
         return None
 
     def shown(self, id):
-        """What a model is sent there: (kind, id of the record that placed it, text)."""
+        """What a model is sent there: (kind, id of the record that placed it, text, id of the record that it comes from)."""
         path, out = self.path(id), []
         start = max((i for i, r in enumerate(path) if r["type"] == "context-opened"), default=None)
         if start is None:
@@ -82,31 +82,45 @@ class Tree:
                     at = next(k for k, x in enumerate(kept) if x[1] == b["kept"])
                     kept = kept[at:]
                 if i == start and b.get("summary"):
-                    out.append(("user", r["id"], "Summary of the conversation so far:\n" + b["summary"]))
+                    out.append(("user", r["id"], "Summary of the conversation so far:\n" + b["summary"], r["id"]))
                 if b.get("running"):
-                    kept.append(("told", r["id"], b["running"]))
+                    kept.append(("told", r["id"], b["running"], r["id"]))
             else:
-                kept += self.says(r)
+                kept = self.after(kept, r)
         for r in path[start + 1:]:
-            kept += self.says(r)
-        return out + kept
+            kept = self.after(kept, r)
+        turns, spoke = [], True
+        for x in out + kept:
+            if x[0] == "assistant" and spoke:
+                turns.append(("user", x[1], "What was said here was removed by the user.", x[1]))
+            spoke = x[0] == "assistant" or (spoke and x[0] == "told")
+            turns.append(x)
+        return turns
+
+    def after(self, kept, r):
+        if r["type"] != "hidden":
+            return kept + self.says(r)
+        ids = r["body"]["records"]
+        calls = {c for i in ids for c in self.calls(self.by[i])}
+        gone = lambda x: x[0] == "result" and self.by[x[1]]["body"]["call"] in calls or x[0] != "result" and x[3] in ids
+        return [(x[0], x[1], "This was removed by the user.", x[3]) if x[0] == "result" and x[3] in ids else x for x in kept if not gone(x)]
 
     def says(self, r):
         b, id = r["body"], r["id"]
         if r["type"] == "model-started":
-            return [("user", id, text_of(self.by[m]["body"]["parts"])) for m in b["takes"]]
+            return [("user", id, text_of(self.by[m]["body"]["parts"]), m) for m in b["takes"]]
         if r["type"] == "work-told":
-            return [("user", id, text_of(b["parts"]))]
+            return [("user", id, text_of(b["parts"]), id)]
         if r["type"] == "instruction":
-            return [("told", id, b["text"])]
+            return [("told", id, b["text"], id)]
         if r["type"] in ("moved", "forked") and b.get("told"):
-            return [("told", id, b["told"])]
+            return [("told", id, b["told"], id)]
         if r["type"] == "tool-result":
-            return [("result", id, text_of(b["parts"]))]
+            return [("result", id, text_of(b["parts"]), id)]
         if r["type"] == "message" or (r["type"] == "message-abandoned" and b["failure"]["kind"] == "cancelled" and self.purpose(b["asked"]) == "reply"):
             text = "".join(p["text"] for p in (b.get("reply") or {"parts": []})["parts"] if p["type"] == "text")
             # One that only calls tools has its place all the same.
-            return [("assistant", id, text)] if text or r["type"] == "message" else []
+            return [("assistant", id, text, id)] if text or r["type"] == "message" else []
         return []
 
     def purpose(self, asked):
@@ -169,6 +183,10 @@ class Tree:
             for m in b.get("takes", []) + b.get("messages", []):
                 if m not in seen or seen[m]["type"] != "user-message":
                     bad.append("%s %d takes what is not a message" % (t, r["n"]))
+            if t in ("work-ended", "work-asked") and not any(p["body"].get("work") == b["work"] for p in seen.values() if p["type"] == "tool-result"):
+                bad.append("%s %d is of work that nobody began" % (t, r["n"]))
+            if t == "work-told" and b["work"] not in {p["body"].get("work") for p in on.values() if p["type"] == "tool-result"}:
+                bad.append("work-told %d is of work that this branch does not show" % r["n"])
             if t == "label" and b["on"] not in seen:
                 bad.append("label %d is on nothing" % r["n"])
         return bad
@@ -185,7 +203,7 @@ def in_order(tree, id):
     def flush():
         out.extend(x for _, x in sorted(results, key=lambda r: r[0]))
         results.clear()
-    for kind, by, text in tree.shown(id):
+    for kind, by, text, _ in tree.shown(id):
         if kind == "result":
             results.append((int(tree.by[by]["body"]["call"].split("_")[-1]), [kind, short(text)] if text else None))
             continue

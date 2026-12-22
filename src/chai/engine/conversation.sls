@@ -7,6 +7,21 @@
     (make-tool (json-ref value "name") (json-ref value "description") (json-ref value "parameters")))
 
   (define summary-heading "Summary of the conversation so far:\n")
+  (define removed-text "What was said here was removed by the user.")
+
+  ;; Vendors refuse two replies in a row, and a conversation that begins with
+  ;; one, which a message that is hidden can leave.
+  (define (with-turns-of-the-user messages)
+    (let loop ([rest messages] [model-spoke? #t])
+      (cond
+        [(null? rest) '()]
+        [(reply? (car rest))
+         (if model-spoke?
+             (cons* (user-message removed-text) (car rest) (loop (cdr rest) #t))
+             (cons (car rest) (loop (cdr rest) #t)))]
+        [else
+         (cons (car rest)
+           (loop (cdr rest) (and model-spoke? (not (user-message? (car rest))) (not (tool-result? (car rest))))))])))
 
   ;; What the model is sent, of the records after number FROM and before
   ;; number TO; #f for no bound. FOLDER is where the files are.
@@ -35,7 +50,9 @@
     (let loop ([rest (state-items s)] [messages '()])
       (cond
         [(null? rest)
-         (if summary (cons (user-message (string-append summary-heading summary)) messages) messages)]
+         (let ([messages
+                (if summary (cons (user-message (string-append summary-heading summary)) messages) messages)])
+           (if from messages (with-turns-of-the-user messages)))]
         [(or (and to (>= (item-n (car rest)) to)) (and from (<= (item-n (car rest)) from)))
          (loop (cdr rest) messages)]
         [else (loop (cdr rest) (cons (message (car rest)) messages))])))

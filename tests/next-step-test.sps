@@ -808,7 +808,7 @@
     (state-offered s) (state-spent s) (state-data s) (state-tools s) (state-changes s) (state-cut s)
     (state-usage s) (state-effort s) (state-owed-here? s) (state-held s) (state-halted s) (map item-id (state-items s))))
 
-(define (state-chosen-facts s) (list (state-agent-mark s) (turn-settings s) (state-stale s) (state-work-count s)))
+(define (state-chosen-facts s) (list (state-agent-mark s) (turn-settings s) (state-stale s) (state-work-number s)))
 (define (entry-of-command e) (entry-n e))
 
 (define checks 0)
