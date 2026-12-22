@@ -1,4 +1,5 @@
 SCHEME ?= scheme
+PYTHON ?= python3
 CAP ?=
 AI_DIR ?= ../chez-ai
 JSON_DIR ?= ../chez-json
@@ -28,7 +29,7 @@ LIBDIRS := src::$(OBJ)/src:program::$(OBJ)/program:tests/lib::$(OBJ)/tests/lib:$
 TESTS := $(sort $(wildcard tests/*-test.sps))
 RUN = $(CAP) env SCHEME='$(SCHEME)' LIBDIRS='$(LIBDIRS)' OBJ='$(OBJ)' $(SCHEME) --libdirs '$(LIBDIRS)' --program
 
-.PHONY: deps build program test clean $(TESTS:%=run/%)
+.PHONY: deps build program test cases clean $(TESTS:%=run/%)
 
 deps:
 	$(MAKE) -C $(LIBCURL_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' curl
@@ -103,6 +104,15 @@ program: $(LAYOUTS) $(PROCESS_SHIM) $(EXE)/gen/sqlite/shared-object.sls $(EXE)/g
 	  $(CHEZ_DIR)/libkernel.a $(CHEZ_DIR)/liblz4.a $(CHEZ_DIR)/libz.a $(OPENSSL_LIBRARIES) $(SYSTEM_LIBRARIES)
 
 test: $(TESTS:%=run/%)
+
+build/tests/die.so: tests/program/die.c
+	@mkdir -p $(@D)
+	$(CC) -O2 -shared -fPIC -o $@ $< -ldl
+
+# The program itself, through its socket. ONLY=text runs the cases whose
+# name has it.
+cases: program $(if $(DARWIN),,build/tests/die.so)
+	$(CAP) $(PYTHON) tests/program/cases.py $(if $(ONLY),--only $(ONLY))
 
 # chez-test reports a failure on standard error and still exits 0, so a test
 # file that writes there fails.

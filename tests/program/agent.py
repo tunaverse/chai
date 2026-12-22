@@ -1,0 +1,254 @@
+"""Runs the program, and a client of it written apart from its Scheme code."""
+import json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+PROGRAM = os.environ.get("PROGRAM", os.path.join(ROOT, "build/bin/chez-agent"))
+DIE = os.path.join(ROOT, "build/tests/die.so")
+
+
+class Gone(Exception):
+    pass
+
+
+class Refused(Exception):
+    pass
+
+
+class Client:
+    def __init__(self, path, **hello):
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.socket.connect(path)
+        except OSError as e:
+            raise Gone(str(e))
+        self.held, self.next_id, self.notes = b"", 0, []
+        self.hello = self.call("hello", protocol=2, **hello)
+
+    def message(self, timeout=30):
+        while b"\n" not in self.held:
+            self.socket.settimeout(max(timeout, 0.001))
+            try:
+                got = self.socket.recv(1 << 16)
+            except (TimeoutError, socket.timeout):
+                raise TimeoutError()
+            except OSError as e:
+                raise Gone(str(e))
+            if not got:
+                raise Gone("end of file")
+            self.held += got
+        line, self.held = self.held.split(b"\n", 1)
+        return json.loads(line)
+
+    def send(self, method, **params):
+        self.next_id += 1
+        try:
+            self.socket.settimeout(30)
+            self.socket.sendall((json.dumps({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}) + "\n").encode())
+        except OSError as e:
+            raise Gone(str(e))
+        return self.next_id
+
+    def call(self, method, timeout=30, **params):
+        wanted = self.send(method, **params)
+        while True:
+            m = self.message(timeout)
+            if m.get("id") == wanted:
+                if "error" in m:
+                    raise Refused(m["error"]["code"], m["error"]["message"], m["error"].get("data"))
+                if method == "watch":  # what came before the reply is of an earlier watch
+                    self.notes = [n for n in self.notes if n.get("params", {}).get("session") != params["session"]]
+                return m["result"]
+            self.notes.append(m)
+
+    def go_on(self, session, **k):
+        return self.call("continue", session=session, turn=self.call("state", session=session)["turn"], **k)
+
+    def note(self, timeout=30):
+        return self.notes.pop(0) if self.notes else self.message(timeout)
+
+    def close(self):
+        self.socket.close()
+
+
+def text_of(parts):
+    return "".join(p.get("text", "") for p in parts if p["type"] == "text")
+
+
+class View:
+    """What a client that shows a session has: its records, its state and the text not yet in a record."""
+
+    def __init__(self):
+        self.records, self.state, self.live, self.problems, self.deleted = [], None, {}, [], False
+
+    def take(self, m):
+        p = m["params"]
+        if m["method"] == "record":
+            r = p["record"]
+            if r["n"] != len(self.records) + 1:
+                self.problems.append("record %d after %d" % (r["n"], len(self.records)))
+            self.records.append(r)
+            self.settle_live(r)
+        elif m["method"] == "state":
+            self.state = p["state"]
+            if self.state.get("through", 0) > len(self.records):
+                self.problems.append("a state ahead of the records")
+        elif m["method"] == "live":
+            text, _, _ = self.live.get(p["key"], ("", None, None))
+            if p["at"] > len(text) and p["kind"] != "output":
+                self.problems.append("a hole in live text")
+            self.live[p["key"]] = (text[:p["at"]] + p["text"], p["kind"], p.get("name"))
+        elif m["method"] == "deleted":
+            self.deleted = True
+
+    def settle_live(self, r):
+        b = r["body"]
+        if r["type"] == "message":
+            for i, part in enumerate(b["reply"]["parts"]):
+                shown = self.live.get("%s.%d" % (b["asked"], i))
+                whole = part.get("text", part.get("arguments", ""))
+                if shown and not whole.startswith(shown[0]):
+                    self.problems.append("shown text is not in the saved message")
+        if r["type"] == "tool-result":
+            self.live.pop(b["call"], None)
+        elif r["type"] in ("message", "message-abandoned", "context-opened", "model-started", "moved", "turn-ended"):
+            self.live = {k: v for k, v in self.live.items() if v[1] == "output"}
+
+    def place(self):
+        return {"after": len(self.records), "id": self.records[-1]["id"]} if self.records else {}
+
+
+class Vendor:
+    def __init__(self, folder, faults=0, delay=0.002):
+        self.log = os.path.join(folder, "vendor.jsonl")
+        self.process = subprocess.Popen([sys.executable, os.path.join(HERE, "vendor.py"), self.log], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, env=dict(os.environ, MOCK_FAULTS=str(faults), MOCK_DELAY=str(delay)))
+        self.port = int(self.process.stdout.readline())
+
+    def entries(self):
+        return [json.loads(l) for l in open(self.log)] if os.path.exists(self.log) else []
+
+    def stop(self):
+        self.process.stdin.close()
+        self.process.wait()
+
+
+class Agent:
+    """The program with folders of its own; SERVE runs it here, and COMMAND as its user would."""
+
+    def __init__(self, faults=0, delay=0.002, init=None, base=None, wrap=(), **environment):
+        self.base = base or tempfile.mkdtemp(prefix="chez-agent-", dir="/tmp")
+        self.vendor = Vendor(self.base, faults, delay)
+        self.home, self.work, self.run = (os.path.join(self.base, n) for n in ("home", "work", "run"))
+        for folder in (self.home, self.work, self.run):
+            os.makedirs(folder, exist_ok=True)
+        os.chmod(self.run, 0o700)
+        self.data = os.path.join(self.home, ".local/share/chez-agent")
+        self.settings = os.path.join(self.home, ".config/chez-agent")
+        os.makedirs(self.settings, exist_ok=True)
+        self.socket = os.path.join(self.run, "chez-agent", "socket")
+        self.wrap, self.process = list(wrap), None
+        self.environment = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
+        self.environment.update(HOME=self.home, XDG_RUNTIME_DIR=self.run, MOCK_PORT=str(self.vendor.port), **environment)
+        self.init(init or "")
+
+    def init(self, text):
+        with open(os.path.join(self.settings, "init.ss"), "w") as f:
+            f.write('(load-plugin "%s/init.ss")\n%s\n' % (HERE, text))
+
+    def command(self, *arguments, timeout=60, **extra):
+        return subprocess.run([PROGRAM, *arguments], env=dict(self.environment, **extra), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+
+    def serve(self, wait=True, die_at=None):
+        extra = {"LD_PRELOAD": DIE, "DIE_AT": die_at} if die_at else {}
+        self.log = open(os.path.join(self.base, "log"), "ab")
+        self.process = subprocess.Popen(self.wrap + [PROGRAM, "serve"], env=dict(self.environment, **extra),
+                                        stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, start_new_session=True)
+        if wait:
+            self.wait()
+        return self
+
+    def answers(self):
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(self.socket)
+            s.close()
+            return True
+        except OSError:
+            return False
+
+    def wait(self, seconds=30):
+        end = time.time() + seconds
+        while not self.answers():
+            if self.process.poll() is not None:
+                if self.process.returncode == -signal.SIGKILL:
+                    return
+                raise RuntimeError("the agent ended: " + self.logged()[-2000:])
+            if time.time() > end:
+                raise RuntimeError("the agent did not start")
+            time.sleep(0.002)
+
+    def client(self, **hello):
+        return Client(self.socket, **hello)
+
+    def kill(self, how=signal.SIGKILL):
+        if self.process:
+            if self.process.poll() is None:
+                self.process.send_signal(how)
+            self.process.wait()
+
+    def query(self, sql, *arguments):
+        db = sqlite3.connect(os.path.join(self.data, "sessions.db"), timeout=20)
+        try:
+            return db.execute(sql, arguments).fetchall()
+        finally:
+            db.close()
+
+    def records(self, session):
+        return [dict(dict(n=n, id=i, type=t, time=tm, body=json.loads(b)), **({"parent": p} if p else {})) for n, i, p, t, tm, b in
+                self.query("SELECT n, id, parent, type, time, body FROM record WHERE session = ? ORDER BY n", session)]
+
+    def sessions(self):
+        return [s for (s,) in self.query("SELECT id FROM session")]
+
+    def logged(self):
+        return open(os.path.join(self.base, "log"), errors="replace").read()
+
+    def remove(self):
+        self.kill()
+        self.vendor.stop()
+        shutil.rmtree(self.base, ignore_errors=True)
+
+
+def until(client, view, ready, timeout=20):
+    """Reads the client's notes into the view until ready(view)."""
+    end = time.time() + timeout
+    while view.state is None or not ready(view):
+        if time.time() > end:
+            raise TimeoutError("state %s, last %s" % (view.state, [r["type"] for r in view.records[-6:]]))
+        try:
+            view.take(client.note(max(0.001, end - time.time())))
+        except TimeoutError:
+            pass
+    return view
+
+
+def idle(view):
+    return view.state is not None and view.state["activity"] == "idle" and view.state["through"] == len(view.records) and not view.state["queue"]
+
+
+def script(id, *steps, **more):
+    return json.dumps(dict(id=id, steps=list(steps), **more))
+
+
+def tool(name, **args):
+    return {"name": name, "args": args}
+
+
+def kinds(records):
+    return [r["type"] for r in records]
+
+
+def results(records):
+    return [(r["body"]["name"], r["body"]["outcome"], text_of(r["body"]["parts"])) for r in records if r["type"] == "tool-result"]

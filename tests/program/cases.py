@@ -1,0 +1,690 @@
+"""The program through its socket and its commands, killed at chosen moments among them. cases.py [--only TEXT]"""
+import base64, stat, traceback
+from agent import *
+from branch import Tree, against_log, calls_of
+
+CASES = {}
+
+
+def case(f):
+    CASES[f.__name__] = f
+    return f
+
+
+def open_session(a, c, id="s", settings={}, **watch):
+    c.call("create", session=id, folder=a.work, settings=settings)
+    v = View()
+    c.call("watch", session=id, **watch)
+    return v
+
+
+def said(records):
+    return [text_of(r["body"]["reply"]["parts"]) for r in records if r["type"] == "message"]
+
+
+def acks(records):
+    return [x for t in said(records) for x in t[4:t.index(";")].split(",") if x]
+
+
+def turn(c, v, session, text, **k):
+    turns = v.state["turn"] if v.state else 1
+    c.call("send", session=session, text=text, **k)
+    return until(c, v, lambda v: idle(v) and v.state["turn"] > turns)
+
+
+def again(a, v, session="s", **hello):
+    """A client of the agent that has come after, which watches from where the view is."""
+    c = a.client(**hello)
+    v.live, v.state = {}, None
+    c.call("watch", session=session, **v.place())
+    return c
+
+
+def good(a):
+    whole = a.vendor.entries()
+    bad = [(e["verdict"], e.get("rule")) for e in whole if e.get("verdict") == "invalid"]
+    assert not bad, bad
+    for s in a.sessions():
+        rows = a.records(s)
+        wrong = Tree(rows).problems() + against_log(rows, [e for e in whole if e.get("session") == s], whole)[0]
+        assert not wrong, (s, wrong)
+    assert "xception" not in a.logged(), a.logged()[-2000:]
+
+
+def refused(code, client, method, **params):
+    try:
+        client.call(method, **params)
+    except Refused as e:
+        assert e.args[0] == code, e.args
+        return e.args[1]
+    raise AssertionError("%s was accepted" % method)
+
+
+def wait_for(ready, seconds=15):
+    end = time.time() + seconds
+    while not ready():
+        assert time.time() < end, "it never came"
+        time.sleep(0.005)
+
+
+def groups(a):
+    """The process groups of the commands that have not ended."""
+    found = []
+    for folder, _, files in os.walk(os.path.join(a.data, "calls")):
+        if "pid" in files and not open(os.path.join(folder, "status")).read().strip():
+            pid = open(os.path.join(folder, "pid")).read().strip()
+            if pid:
+                found.append(int(pid))
+    return found
+
+
+# ---------------------------------------------------------------- starting and stopping
+
+@case
+def starting_and_stopping(a):
+    first = [subprocess.Popen([PROGRAM, "start"], env=a.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(8)]
+    said_ = [p.communicate(timeout=60) for p in first]
+    assert {p.returncode for p in first} == {0} and {o for o, _ in said_} == {a.socket + "\n"}, said_
+    c = a.client()
+    pid = c.hello["pid"]
+    assert a.client().hello["pid"] == pid and a.command("start").stdout == a.socket + "\n"
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1"))
+    assert a.command("list").stdout.startswith("s  ")
+    exported = [json.loads(l) for l in a.command("export", "s").stdout.splitlines()]
+    assert exported == v.records == a.records("s")
+    r = a.command("restart")
+    assert r.returncode == 0 and a.client().hello["pid"] != pid, r
+    assert a.command("stop").returncode == 0 and not a.answers()
+    assert a.command("stop").stderr == "No agent runs.\n"
+    # What is saved can be read without an agent.
+    assert a.command("list").stdout.startswith("s  ") and len(a.command("export", "s").stdout.splitlines()) == len(exported)
+    r = a.command("export", "none")
+    assert r.returncode == 2 and "no such session: none" in r.stderr, r
+    assert not a.answers()
+    assert a.command("nonsense").returncode == 2
+
+
+@case
+def a_service_that_comes_back(a):
+    """Under systemd, which starts it again after a crash, and leaves its commands alone."""
+    real = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.exists(real + "/systemd/private"):
+        return "there is no systemd here"
+    for name in ("systemd", "bus"):
+        os.symlink(os.path.join(real, name), os.path.join(a.run, name))
+    r = a.command("start", GREETING="hello there")
+    assert r.returncode == 0, r
+    c = a.client()
+    pid = c.hello["pid"]
+    unit = open("/proc/%d/cgroup" % pid).read().strip().split("/")[-1]
+    try:
+        assert unit.startswith("chez-agent-"), unit
+        v = open_session(a, c)
+        c.call("send", session="s", text=script("m1", [tool("bash", command="sleep 1; echo $GREETING; echo x >> ran; umask")]))
+        until(c, v, lambda v: "tool-started" in kinds(v.records))
+        os.kill(pid, signal.SIGKILL)
+        wait_for(lambda: not os.path.exists("/proc/%d" % pid))
+        wait_for(a.answers)
+        c = again(a, v)
+        assert c.hello["pid"] != pid
+        until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+        mask = os.umask(0)
+        os.umask(mask)
+        assert results(v.records) == [("bash", "done", "hello there\n%04o\n" % mask)] and open(a.work + "/ran").read() == "x\n"
+        assert a.command("stop").returncode == 0
+        time.sleep(0.5)
+        assert not a.answers()
+    finally:
+        subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True)
+
+
+@case
+def a_restart_while_busy(a):
+    a.serve()
+    c = a.client()
+    r, v = open_session(a, c, "reply"), open_session(a, c, "command")
+    c.call("send", session="reply", text=script("m1", delay=0.02, words=60))
+    c.call("send", session="command", text=script("m2", [tool("bash", command="sleep 1; echo x >> ran; echo out")]))
+    end = time.time() + 10
+    while not (r.live and "tool-started" in kinds(v.records)) and time.time() < end:
+        m = c.note()
+        (r if m["params"]["session"] == "reply" else v).take(m)
+    c.call("stop")
+    assert a.process.wait(10) == 0
+    a.serve()
+    for id, w in (("reply", r), ("command", v)):
+        c = again(a, w, id)
+        until(c, w, lambda w: idle(w) and w.state["turn"] == 2)
+        assert "resumed" not in kinds(w.records) and w.records[-1]["body"]["reason"] == "done"
+    assert kinds(r.records).count("model-started") == 1  # it was let finish
+    assert open(a.work + "/ran").read() == "x\n" and results(v.records) == [("bash", "done", "out\n")]
+    # One that is told to stop now cuts the reply, which is asked for again.
+    c = again(a, r, "reply")
+    c.call("send", session="reply", text=script("m3", delay=0.05, words=60))
+    until(c, r, lambda r: r.live)
+    start = time.time()
+    assert a.command("stop", "--now").returncode == 0 and time.time() - start < 2
+    a.process.wait()
+    a.serve()
+    c = again(a, r, "reply")
+    until(c, r, lambda r: idle(r) and r.state["turn"] == 3)
+    assert acks(r.records) == ["m1", "m3"]
+    good(a)
+
+
+@case
+def the_folder_is_private(a):
+    a.serve()
+    c = a.client()
+    turn(c, open_session(a, c), "s", script("m1", [tool("bash", command="umask 0; true")]))
+    modes = {stat.S_IMODE(os.stat(p).st_mode) for p in (a.data, os.path.dirname(a.socket))}
+    assert modes == {0o700} and stat.S_IMODE(os.stat(a.socket).st_mode) == 0o600
+    shutil.rmtree(a.data)
+    assert a.process.wait(10) == 0
+
+
+@case
+def without_a_runtime_folder(a):
+    path = "/tmp/chez-agent-%d" % os.getuid()
+    if os.path.exists(path):
+        return "%s is there already" % path
+    try:
+        r = a.command("start", XDG_RUNTIME_DIR="")
+        assert r.stdout == path + "/socket\n" and stat.S_IMODE(os.stat(path).st_mode) == 0o700, r
+        assert a.command("stop", XDG_RUNTIME_DIR="").returncode == 0
+        os.chmod(path, 0o755)
+        r = a.command("start", XDG_RUNTIME_DIR="")
+        assert r.returncode == 2 and "yours alone" in r.stderr, r
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- init.ss
+
+@case
+def an_init_that_does_not_load(a):
+    a.init("(car 1)\n(register-hook! 'before-tool \"guard\" (lambda (call) (deny \"never\")))")
+    a.serve()
+    c = a.client()
+    assert "init.ss did not load: car: 1 is not a pair" in c.hello["problem"], c.hello
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", [tool("bash", command="touch ran")]))
+    until(c, v, lambda v: v.state["activity"] == "waiting" and "init.ss" in v.state["reason"] and v.state["queue"])
+    time.sleep(0.3)
+    assert "model-started" not in kinds(a.records("s"))
+    a.kill()
+    for bad in ("(exit)", "(set-default-settings! '((provider . \"nobody\")))", "(this is"):
+        a.init(bad)
+        r = a.command("start")
+        assert r.returncode == 0 and "init.ss" in r.stderr, r
+        assert a.command("stop").returncode == 0
+    a.init("")
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert os.path.exists(a.work + "/ran") and acks(v.records) == ["m1"]
+
+
+@case
+def an_init_in_several_files(a):
+    os.makedirs(a.settings + "/more")
+    open(a.settings + "/more/greet.ss", "w").write("""
+(import (json))
+(register-tool! (make-agent-tool "greet" "Greets" '() (lambda (call) (done (json->string (list (cons "to" (call-argument call "who"))))))))
+""")
+    a.init('(load-plugin "more/greet.ss")')
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("greet", who="you")]))
+    assert results(v.records) == [("greet", "done", '{"to":"you"}')]
+
+
+# ---------------------------------------------------------------- commands and files when the agent dies
+
+@case
+def commands_outlive_the_agent(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", [
+        tool("bash", command="echo a >> ran; echo before; sleep 0.8; echo after; exit 4"),
+        tool("bash", command="echo b >> ran; echo quick"),
+        tool("bash", command="echo c >> ran; echo slow; sleep 60", timeout=1.5)]))
+    wait_for(lambda: os.path.exists(a.work + "/ran") and len(open(a.work + "/ran").read()) == 6)
+    a.kill()
+    time.sleep(0.3)
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    found = {t.split("\n")[0]: (o, t) for _, o, t in results(v.records)}
+    assert found["before"] == ("failed", "before\nafter\n[exit status 4]") and found["quick"] == ("done", "quick\n"), found
+    assert found["slow"][0] == "failed" and "longer than 1.5 seconds" in found["slow"][1], found
+    assert sorted(open(a.work + "/ran").read().split()) == ["a", "b", "c"] and not groups(a)
+    good(a)
+
+
+@case
+def a_command_killed_with_the_agent(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", [tool("subagent", task=script("k1", [tool("bash", command="echo a | tee -a ran; sleep 60")]))]))
+    wait_for(lambda: os.path.exists(a.work + "/ran"))
+    a.kill()
+    [os.killpg(g, signal.SIGKILL) for g in groups(a)]
+    a.serve()
+    c = again(a, v)
+    # The child's stop shows in the parent.
+    until(c, v, lambda v: v.state["children"] and "not known" in v.state["children"][0].get("reason", ""))
+    time.sleep(0.3)
+    child = v.state["children"][0]["session"]
+    assert kinds(a.records(child))[-1] == "tool-result" and "a\n[The command was started and was then killed" in results(a.records(child))[0][2]
+    c.go_on(child)
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert open(a.work + "/ran").read() == "a\n" and results(a.records(child))[0][1] == "unknown"
+    good(a)
+
+
+@case
+def a_missing_command_folder(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", [tool("bash", command="echo x >> ran; sleep 1")]))
+    wait_for(lambda: os.path.exists(a.work + "/ran"))
+    a.kill()
+    shutil.rmtree(a.data + "/calls")
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: v.state["activity"] == "waiting")
+    time.sleep(0.3)
+    assert open(a.work + "/ran").read() == "x\n" and results(a.records("s"))[0][1] == "unknown"
+    c.go_on("s")
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    good(a)
+
+
+def dies_at(a, die_at, text):
+    """Runs the program until it ends at a system call, and gives what a client had seen, or None when it did not end."""
+    a.serve(die_at=die_at)
+    v = View()
+    try:
+        c = a.client()
+        v = open_session(a, c)
+        c.call("send", session="s", text=text, request="r")
+        until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+        a.kill()
+        return None
+    except Gone:
+        a.process.wait()
+        return v
+
+
+@case
+def a_kill_at_each_step_of_a_change(a):
+    if not os.path.exists(DIE):
+        return "only on Linux"
+    moments = [("write", "before", 1), ("write", "half", 1), ("write", "after", 1), ("fsync", "before", 1), ("fsync", "after", 1),
+               ("rename", "before", 1), ("rename", "after", 1), ("fsync", "after", 2), ("mkdir", "before", 8), ("mkdir", "after", 9)]
+    linked = [("write", w, n) for n in (1, 2, 3) for w in ("half", "after")] + [("fsync", "after", 3)]
+    text = script("m1", [tool("edit", path="f", old="one", new="1"), tool("edit", path="real/f", old="two", new="two and more")],
+                  [tool("write", path="new/folder/g", content="g\n" * 1000)])
+    died = 0
+    for hard, chosen in [(False, m) for m in moments] + [(True, m) for m in linked]:
+        what = ("linked" if hard else "plain", chosen)
+        for folder in (a.work, a.data):
+            shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(a.work + "/real")
+        real = a.work + "/real/f"
+        open(real, "w").write("one\ntwo\n")
+        os.chmod(real, 0o751)
+        os.symlink("real/f", a.work + "/f")
+        if hard:
+            os.link(real, a.work + "/other")
+        v = dies_at(a, "%s:%s:%d" % chosen, text)
+        if v is not None:
+            died += 1
+            if not hard:
+                assert open(real).read() in ("one\ntwo\n", "1\ntwo\n", "one\ntwo and more\n", "1\ntwo and more\n"), what
+            a.serve()
+            c = a.client()
+            v = open_session(a, c)
+            c.call("send", session="s", text=text, request="r")
+            until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+        assert open(real).read() == "1\ntwo and more\n", (what, open(real).read())
+        assert [r[1] for r in results(v.records)] == ["done"] * 3 if v else True, (what, results(v.records))
+        assert os.path.islink(a.work + "/f") and stat.S_IMODE(os.stat(real).st_mode) == 0o751, what
+        assert os.listdir(a.work + "/real") == ["f"] and os.listdir(a.work + "/new/folder") == ["g"], (what, os.listdir(a.work + "/real"))
+        if hard:
+            assert os.path.samefile(real, a.work + "/other"), what
+        a.kill()
+    assert died >= 14, died
+
+
+@case
+def a_file_someone_else_changes(a):
+    if not os.path.exists(DIE):
+        return "only on Linux"
+    open(a.work + "/f", "w").write("one\n")
+    v = dies_at(a, "rename:before:1", script("m1", [tool("write", path="f", content="two\n")]))
+    open(a.work + "/f", "w").write("three\n")
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: v.state["activity"] == "waiting" and "not known" in v.state["reason"])
+    c.call("cancel", session="s", turn=1)
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert open(a.work + "/f").read() == "three\n" and os.listdir(a.work) == ["f"]
+
+
+# ---------------------------------------------------------------- tools that a client has
+
+LOOK = {"name": "look", "description": "Looks", "parameters": {"type": "object"}, "rerunnable": True}
+EVAL = {"name": "eval", "description": "Evaluates", "parameters": {"type": "object"}}
+
+
+def called(c, method="tool-call"):
+    while True:
+        m = c.note(20)
+        if m["method"] == method:
+            return m["params"]
+
+
+@case
+def a_client_that_has_tools(a):
+    a.serve()
+    w = a.client()
+    v = open_session(a, w)
+    c = a.client(instance="editor", run="1")
+    c.call("offer-tools", session="s", tools=[EVAL, LOOK])
+    w.call("send", session="s", text=script("m1", [tool("eval", x=1)]))
+    first = called(c)
+    assert first["name"] == "eval" and first["arguments"] == {"x": 1}
+    c.close()  # the connection is lost, and the process goes on
+    time.sleep(0.2)
+    c = a.client(instance="editor", run="1")
+    assert called(c) == first
+    a.kill()  # so is the agent
+    a.serve()
+    w, c = again(a, v), a.client(instance="editor", run="1")
+    assert called(c) == first
+    parts = [{"type": "text", "text": "42"}]
+    assert c.call("tool-result", session="s", call=first["call"], parts=parts, details={"line": 7}) == {"wanted": True}
+    assert called(c, "tool-saved") == {"session": "s", "call": first["call"]}
+    assert c.call("tool-result", session="s", call=first["call"], text="43") == {"wanted": False}
+    until(w, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert results(v.records) == [("eval", "done", "42")]
+    assert [r["body"]["details"] for r in v.records if r["type"] == "tool-result"] == [{"line": 7}]
+    # A new process: only the call that is safe to run again may be.
+    w.call("send", session="s", text=script("m2", [tool("eval", x=2), tool("look", x=2)]))
+    called(c), called(c)
+    c.close()
+    for _ in range(200):
+        try:
+            c = a.client(instance="editor", run="2")
+            break
+        except Refused as e:  # until the agent has seen the old one go
+            assert e.args[0] == 5
+            time.sleep(0.02)
+    look = called(c)
+    assert look["name"] == "look"
+    c.call("tool-result", session="s", call=look["call"], text="seen")
+    until(w, v, lambda v: v.state["activity"] == "waiting")
+    assert sorted(r[:2] for r in results(v.records)[1:]) == [("eval", "unknown"), ("look", "done")]
+    w.go_on("s")
+    until(w, v, lambda v: idle(v) and v.state["turn"] == 3)
+    # A cancel reaches it, and what it gives then has no effect.
+    w.call("send", session="s", text=script("m3", [tool("eval", x=3), tool("look", x=3)]))
+    ids = {called(c)["call"], called(c)["call"]}
+    w.call("cancel", session="s", turn=3)
+    assert {called(c, "tool-cancel")["call"], called(c, "tool-cancel")["call"]} == ids
+    until(w, v, lambda v: idle(v) and v.state["turn"] == 4)
+    assert c.call("tool-result", session="s", call=ids.pop(), text="late") == {"wanted": False}
+    assert [r[1] for r in results(v.records)[-2:]] == ["cancelled"] * 2
+    # Its tools stay listed while it is away, and are not run.
+    c.close()
+    start = time.time()
+    turn(w, v, "s", script("m4", [tool("eval", x=4)]))
+    assert results(v.records)[-1][1] == "not-run" and 2 < time.time() - start < 8
+    good(a)
+
+
+@case
+def what_a_client_may_not_offer(a):
+    a.serve()
+    c, d, e = a.client(instance="one", run="1"), a.client(instance="two", run="1"), a.client()
+    v = open_session(a, e)
+    c.call("offer-tools", session="s", tools=[EVAL])
+    c.call("offer-tools", session="s", tools=[EVAL])
+    assert "eval" in refused(-32602, d, "offer-tools", session="s", tools=[EVAL])
+    assert "bash" in refused(-32602, d, "offer-tools", session="s", tools=[dict(EVAL, name="bash")])
+    refused(-32602, d, "offer-tools", session="s", tools=[LOOK, LOOK])
+    refused(-32602, d, "offer-tools", session="s", tools=[{"name": "a b"}])
+    refused(-32602, d, "offer-tools", session="s", tools="eval")
+    refused(2, e, "offer-tools", session="s", tools=[EVAL])
+    try:
+        a.client(instance="one", run="2")
+        raise AssertionError("it was let in")
+    except Refused as r:
+        assert r.args[0] == 5
+    c.call("offer-tools", session="s", tools=[])
+    d.call("offer-tools", session="s", tools=[EVAL])
+    assert kinds(a.records("s")).count("tools-offered") == 3
+    good(a)
+
+
+# ---------------------------------------------------------------- the protocol
+
+@case
+def clients_in_the_middle_of_a_reply(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    deaf = [a.client() for _ in range(5)]
+    for d in deaf:
+        d.call("watch", session="s")
+    c.call("send", session="s", text=script("m1", [tool("bash", command="yes | head -c 3000000")], delay=0.02, words=60))
+    until(c, v, lambda v: any(len(t[0]) > 60 for t in v.live.values()))
+    late = a.client()
+    got = late.call("watch", session="s", last=1)
+    assert [r["type"] for r in got["records"]] == ["user-message", "model-started"], got
+    m = late.note()
+    while m["method"] != "live" or m["params"]["kind"] != "text":
+        m = late.note()
+    assert m["params"]["at"] == 0 and len(m["params"]["text"]) > 40
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert not v.problems and not v.live and v.records == a.records("s"), (v.problems, v.live)
+    page = late.call("history", session="s", limit=2)
+    assert [r["type"] for r in page["records"]] == ["message", "turn-ended"], page
+    whole = late.call("history", session="s", limit=1000)
+    assert "before" not in whole and whole["records"] == Tree(v.records).branch()
+    good(a)
+
+
+@case
+def what_is_asked_wrongly(a):
+    a.serve()
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(a.socket)
+    f = s.makefile("rwb")
+
+    def ask(line):
+        f.write(line + b"\n")
+        f.flush()
+        return json.loads(f.readline())
+    assert ask(b"{")["error"]["code"] == -32700
+    assert ask(b"[]")["error"]["code"] == ask(b"5")["error"]["code"] == ask(b'{"id":1}')["error"]["code"] == -32600
+    assert ask(b'{"id":1,"method":"list"}')["error"]["code"] == 2
+    old = ask(b'{"id":1,"method":"hello","params":{"protocol":1}}')["error"]
+    assert old["code"] == 1 and old["data"]["protocol"] == 2 and old["data"]["pid"] == a.process.pid
+    # A notification is done and not answered.
+    f.write(b'{"method":"hello","params":{"protocol":2}}\n')
+    assert ask(b'{"id":"x","method":"list"}') == {"jsonrpc": "2.0", "id": "x", "result": {"sessions": []}}
+    c = a.client()
+    refused(-32601, c, "dance")
+    refused(-32602, c, "create", session="../x", folder=a.work)
+    refused(-32602, c, "create", session="s", folder="here")
+    assert "no such folder" in refused(-32603, c, "create", session="s", folder="/no/such")
+    refused(-32602, c, "create", session="s", folder=a.work, settings={"provider": "nobody"})
+    refused(-32602, c, "create", session="s", folder=a.work, environment={"A": 1})
+    c.call("create", session="s", folder=a.work)
+    c.call("create", session="s", folder=a.work)
+    refused(7, c, "send", session="none", text="x")
+    refused(-32602, c, "send", session="s")
+    refused(-32602, c, "send", session="s", text="x", mode="later")
+    refused(-32602, c, "send", session="s", parts=[{"type": "image", "media-type": "image/png", "data": "!!!!"}])
+    refused(-32602, c, "send", session="s", parts=[{"type": "image", "media-type": "image/png", "data": "AAAA"}])
+    refused(-32602, c, "send", session="s", parts=[{"type": "image", "media-type": "image/png", "file": "../sessions.db"}])
+    refused(3, c, "answer", session="s", id="x", value="allow")
+    refused(3, c, "move", session="s", to="x", **{"from": "y"})
+    refused(3, c, "label", session="s", id="x", text="y")
+    assert kinds(a.records("s")) == ["created"]
+
+
+def picture(width):
+    return b"\x89PNG\r\n\x1a\n" + bytes(8) + width.to_bytes(4, "big") + (1).to_bytes(4, "big")
+
+
+@case
+def images_over_the_socket(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", delay=0.03, words=30))
+    until(c, v, lambda v: v.live)
+    parts = [{"type": "text", "text": "See"}, {"type": "image", "media-type": "image/png", "data": base64.b64encode(picture(7)).decode()}]
+    c.call("send", session="s", parts=parts, request="r")
+    [back] = c.call("take-back", session="s", request="t")["messages"]
+    name = back["parts"][1]["file"]
+    assert open(c.hello["files"] + "/" + name, "rb").read() == picture(7) and "data" not in back["parts"][1]
+    assert c.call("take-back", session="s", request="t")["messages"] == [back]
+    # It can be sent as it was given back.
+    c.call("send", session="s", parts=back["parts"])
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 3)
+    assert [r["body"]["parts"] for r in v.records if r["type"] == "user-message"][-1] == back["parts"]
+    c.call("delete", session="s")
+    assert os.listdir(c.hello["files"]) == []
+
+
+@case
+def moving_over_the_socket(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    for i in range(3):
+        turn(c, v, "s", script("m%d" % i, [tool("bash", command="echo %d" % i)]))
+    first = next(r for r in v.records if r["type"] == "user-message")
+    third = [r for r in v.records if r["type"] == "user-message"][2]
+    end = v.state["end"]
+    wanted = dict(session="s", to=third["id"], request="mv", **{"from": end})
+    moved = c.call("move", **wanted)
+    assert moved == {"moved": "now", "messages": [{"id": third["id"], "parts": third["body"]["parts"]}]}
+    assert c.call("move", **wanted) == moved
+    refused(3, c, "move", session="s", to=first["id"], **{"from": end})
+    turn(c, v, "s", script("n"))
+    c.call("label", session="s", id=third["id"], text="left")
+    tree = c.call("tree", session="s")
+    assert [n["text"] for n in tree["nodes"] if n.get("label") == "left"] and tree["end"] == v.state["end"]
+    got = c.call("move", session="s", to=end, summary=True, instructions="Be brief.", **{"from": v.state["end"]})
+    assert got["moved"] == "after-summary"
+    until(c, v, lambda v: idle(v) and "summary" in v.records[-1]["body"])
+    turn(c, v, "s", script("o"))
+    assert c.call("fork", session="s", at=first["id"], to="f")["messages"][0]["id"] == first["id"]
+    f = View()
+    c.call("watch", session="f")
+    c.call("unwatch", session="s")
+    c.call("send", session="f", text=script("p"))
+    until(c, f, lambda f: idle(f) and acks(f.records) == ["p"])
+    good(a)
+
+
+@case
+def approvals_and_questions(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", [tool("bash", command="echo yes >> ran #approve"), tool("bash", command="echo no >> ran #approve"),
+                                                   tool("ask", question="Which?")]))
+    until(c, v, lambda v: len(v.state["requests"]) == 3)
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: len(v.state["requests"]) == 3 and v.state["activity"] == "waiting")
+    commands = {id: p["arguments"] for r in v.records for id, p in calls_of(r).items()}
+    for q in list(v.state["requests"]):
+        answer = {"value": "blue"} if q["kind"] == "question" else {"value": "allow"} if "yes" in commands[q["call"]] else {"value": "deny", "words": "Not that."}
+        c.call("answer", session="s", id=q["id"], **answer)
+        refused(3, c, "answer", session="s", id=q["id"], value="allow")
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert open(a.work + "/ran").read() == "yes\n"
+    assert sorted(r[1] for r in results(v.records)) == ["denied", "done", "done"] and ("ask", "done", "blue") in results(v.records)
+    assert any("Not that." in r[2] for r in results(v.records))
+    good(a)
+
+
+@case
+def subagents(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("subagent", task=script("k1"), model="claude-haiku-5-5"), tool("subagent", task=script("k2", fault="always-too-long")),
+                                  tool("subagent", task=5)]))
+    said_ = sorted(results(v.records), key=lambda r: r[1])
+    assert said_[0][1] == "done" and said_[0][2].startswith("ack:k1;"), said_
+    assert sorted(r[2] for r in said_[1:])[1] == "task must be a string" and "The subagent failed: " in sorted(r[2] for r in said_[1:])[0], said_
+    child = next(r["body"]["details"]["session"] for r in v.records if r["type"] == "tool-result" and r["body"]["outcome"] == "done")
+    assert [r["body"]["model"] for r in a.records(child) if r["type"] == "model-started"] == ["claude-haiku-5-5"]
+    turns = v.state["turn"]
+    c.call("send", session="s", text=script("m2", [tool("subagent", task=script("k3", [tool("bash", command="sleep 60")]))]))
+    until(c, v, lambda v: v.state["children"] and v.state["children"][0]["activity"] == "working" and groups(a))
+    start = time.time()
+    c.call("cancel", session="s", turn=turns)
+    until(c, v, lambda v: idle(v) and v.state["turn"] > turns)
+    assert time.time() - start < 4 and results(v.records)[-1][1] == "cancelled"
+    wait_for(lambda: not groups(a))
+
+
+@case
+def what_agents_files_say_reaches_the_model(a):
+    open(a.settings + "/AGENTS.md", "w").write("Say it in French.")
+    open(a.work + "/AGENTS.md", "w").write("Use tabs.")
+    os.makedirs(a.work + "/.agents/skills/deploy")
+    open(a.work + "/.agents/skills/deploy/SKILL.md", "w").write("---\nname: deploy\ndescription: How to deploy\n---\nRun it.\n")
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1"))
+    system = "\n".join(next(r["body"]["system"] for r in v.records if r["type"] == "context-opened"))
+    assert system.index("French") < system.index("tabs") < system.index("deploy: How to deploy"), system
+    open(a.work + "/AGENTS.md", "w").write("Use spaces.")
+    turn(c, v, "s", script("m2"))
+    c.call("reload", session="s")
+    until(c, v, lambda v: idle(v) and kinds(v.records).count("context-opened") == 2)
+    assert "Use spaces." in "\n".join(v.records[-2]["body"]["system"] if v.records[-2]["type"] == "context-opened" else
+                                      [r for r in v.records if r["type"] == "context-opened"][-1]["body"]["system"])
+
+
+def main(only):
+    failed, names = [], [n for n in CASES if not only or only in n]
+    for name in names:
+        a, start = Agent(), time.time()
+        try:
+            skipped = CASES[name](a)
+            print("%s %-42s %.1f s" % ("skip " if skipped else "ok   ", name, time.time() - start), skipped or "", flush=True)
+        except BaseException as e:
+            failed.append(name)
+            print("FAIL  %-42s %s: %s" % (name, type(e).__name__, str(e)[:900].replace("\n", " ")), flush=True)
+            if os.environ.get("TRACE"):
+                traceback.print_exc()
+                print(a.logged()[-3000:])
+        finally:
+            if a.answers():
+                a.command("stop", "--now")
+            a.remove()
+    print("%d of %d cases passed" % (len(names) - len(failed), len(names)))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main(sys.argv[2] if len(sys.argv) > 2 else None)

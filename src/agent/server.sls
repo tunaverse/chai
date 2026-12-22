@@ -63,7 +63,11 @@
       (define (tell kind value)
         (send!
           (notification-line (symbol->string kind)
-            (object (field "session" session) (if (eq? kind 'deleted) '() (field (symbol->string kind) value))))))
+            (object (field "session" session)
+              (case kind
+                [(deleted) '()]
+                [(live) value]
+                [else (field (symbol->string kind) value)])))))
       (unless (watch-news! (cdr entry) tell)
         (with-store store (client-watches-set! client (remq entry (client-watches client))))))
     (define (due) (filter (lambda (entry) (watch-due? (cdr entry))) (client-watches client)))

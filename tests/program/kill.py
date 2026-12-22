@@ -1,0 +1,562 @@
+"""Kills the agent, its commands and a client that owns tools at random, during sessions that do everything at once.
+kill.py SEED KILLS [FAULTS]"""
+import collections, random, traceback
+from agent import *
+from branch import IN_TREE, Tree, against_log
+
+SEED, KILLS = int(sys.argv[1]), int(sys.argv[2])
+FAULTS = float(sys.argv[3]) if len(sys.argv) > 3 else 0.04
+random.seed(SEED)
+POINTS = ["after-asked", "mid-stream", "before-message", "after-message", "after-intent", "after-spawn", "before-result", "after-result",
+          "half-written", "before-rename", "after-rename", "file-locked", "after-turn", "after-move", "after-move", "after-summary", "after-moved"]
+ACCOUNTS = [{"account": "claude", "model": "claude-opus-5-6"}, {"account": "gpt", "model": "gpt-5.5"}, {"account": "zai", "model": "glm"},
+            {"account": "expiring", "model": "claude-sonnet-5-6"}, {"account": "helper", "model": "m"}]
+counts, problems, windows = collections.Counter(), [], collections.Counter()
+serial = 0
+
+
+def problem(text):
+    problems.append(text)
+    print("PROBLEM", text[:500], flush=True)
+
+
+def token():
+    global serial
+    serial += 1
+    return "t%d" % serial
+
+
+class Trial:
+    def __init__(self, agent, number):
+        self.a, self.number = agent, number
+        self.work = os.path.join(agent.work, "w%d" % number)
+        os.mkdir(self.work)
+        self.effects = os.path.join(self.work, "effects")
+        open(self.effects, "w").close()
+        self.shared = os.path.join(self.work, "shared")
+        open(self.shared, "w").write("".join("slot %d free\n" % i for i in range(300)))
+        self.slots, self.edits = iter(range(300)), {}
+        self.control = os.path.join(self.work, "control")
+        self.offers, self.views, self.accepted, self.settings = {}, {}, {}, {}
+        self.outbox, self.busy, self.answered = [], True, set()
+        self.wants, self.moves, self.forks, self.told = {}, [], [], {}
+        for i in range(3):
+            s = "s%d-%d" % (number, i)
+            self.views[s] = View()
+            self.settings[s] = random.choice(ACCOUNTS)
+            self.outbox.append(("create", dict(session=s, folder=self.work, settings=self.settings[s])))
+            self.say(s, first=True)
+        self.offer()
+        self.client = None
+        self.tools = None
+        self.start_tools()
+
+    def start_tools(self):
+        self.tools = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests/toolclient.py"), self.a.socket, self.control, self.effects],
+                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def offer(self):
+        tools = [{"name": n, "description": "version %d" % random.randrange(2), "parameters": {"type": "object"}} for n in ("eval", "jump") if random.random() < 0.8]
+        s = random.choice(list(self.views))
+        self.offers[s] = tools
+        with open(self.control + ".new", "w") as f:
+            json.dump(self.offers, f)
+        os.rename(self.control + ".new", self.control)
+
+    def a_call(self, depth):
+        t = token()
+        kind = random.choice(["bash"] * 4 + ["edit", "edit", "ledger", "eval", "eval", "ask", "read", "subagent", "subagent", "missing"])
+        if kind == "bash":
+            approve = " #approve" if random.random() < 0.15 else ""
+            return tool("bash", command="echo start %s >> %s; echo working; sleep %.2f; echo end %s >> %s; echo result-of-%s%s"
+                        % (t, self.effects, random.choice([0, 0.01, 0.05, 0.2]), t, self.effects, t, approve), token=t)
+        if kind == "edit":
+            slot = next(self.slots, None)
+            if slot is None:
+                return tool("read", path=self.shared)
+            self.edits[t] = slot
+            return tool("edit", path=self.shared, old="slot %d free\n" % slot, new="slot %d %s\n" % (slot, t), token=t)
+        if kind == "ledger":
+            return tool("ledger", line=t, token=t)
+        if kind == "eval":
+            return tool("eval", token=t)
+        if kind == "ask":
+            return tool("ask", question="Which?")
+        if kind == "subagent" and depth < 2:
+            return tool("subagent", prompt=script(token(), *self.steps(depth + 1)))
+        if kind == "missing":
+            return tool("nothing", x=1)
+        return tool("read", path=self.shared)
+
+    def steps(self, depth=0):
+        return [[self.a_call(depth) for _ in range(random.choice([1, 1, 2, 3]))] for _ in range(random.choice([0, 1, 1, 2, 3]))]
+
+    def say(self, s, first=False):
+        more = {}
+        if not first and random.random() < 0.12:
+            more["refuse"] = True
+        if not first and random.random() < 0.12:
+            more["overflow"] = True
+        m = token()
+        self.outbox.append(("send", dict(session=s, text=script(m, *self.steps(), words=random.choice([5, 10, 40]), **more), request=m,
+                                         mode="follow-up" if first else random.choice(["steer", "follow-up"]))))
+
+    def disturb(self):
+        s = random.choice(list(self.views))
+        v = self.views[s]
+        what = random.choice(["say"] * 6 + ["take-back", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name"] + ["move"] * 7 + ["label"])
+        counts[what] += 1
+        if what == "say":
+            self.say(s)
+        elif what == "take-back":
+            self.outbox.append(("take-back", dict(session=s, request=token())))
+        elif what == "cancel" and v.state and v.state["open"]:
+            self.outbox.append(("cancel", dict(session=s, turn=v.state["turn"])))
+        elif what in ("compact", "reload"):
+            self.outbox.append((what, dict(session=s, request=token())))
+        elif what == "switch":
+            self.outbox.append(("settings", dict(session=s, settings=random.choice(ACCOUNTS), request=token())))
+        elif what == "name":
+            self.outbox.append(("settings", dict(session=s, settings={"name": token()}, request=token())))
+        elif what == "offer":
+            self.offer()
+        elif what == "move":
+            self.wants[s] = dict(summary=random.random() < 0.4)
+            if v.state and v.state["open"] and random.random() < 0.6:
+                self.outbox.append(("cancel", dict(session=s, turn=v.state["turn"])))
+        elif what == "label" and v.records:
+            r = random.choice(v.records)
+            self.outbox.append(("label", dict(session=s, id=r["id"], request=token(), **random.choice([{}, {"text": token()}, {"text": token()}]))))
+        elif what == "fork" and len(self.views) < 6:
+            tree = Tree(v.records)
+            at = [r["id"] for r in v.records if tree.place(r["id"]) and (r["type"] in IN_TREE or r["type"] == "user-message")]
+            if at:
+                new, at = "f%d-%d" % (self.number, len(self.views)), random.choice(at)
+                self.outbox.append(("fork", dict(session=s, at=at, to=new)))
+                self.forks.append((s, at, new))
+                self.views[new] = View()
+                self.say(new)
+        elif what == "tools":
+            self.tools.kill()
+            self.tools.wait()
+            self.start_tools()
+            counts["tool client killed"] += 1
+
+    def move_on(self):
+        """Moves the sessions that are to be moved and are at rest: to anything the user can see, on any branch."""
+        for s in list(self.wants):
+            v = self.views[s]
+            if v.state and not v.state.get("end") and idle(v):
+                del self.wants[s]  # nothing was ever said in it
+                continue
+            if not (v.state and s in self.watched and (idle(v) or "the move failed" in v.state.get("reason", "")) and v.state["through"] == len(v.records) and v.state.get("end")):
+                continue
+            tree, want = Tree(v.records), self.wants.pop(s)
+            old_ends = [r["body"]["from"] for r in v.records if r["type"] == "moved" and r["body"]["from"] in tree.by]
+            to = random.choice(old_ends) if old_ends and random.random() < 0.4 else \
+                random.choice([r["id"] for r in v.records if r["type"] in IN_TREE or (r["type"] == "user-message" and tree.place(r["id"]))])
+            if not tree.place(to):
+                continue
+            m = dict({"session": s, "to": to, "from": v.state["end"], "request": token()}, **({"summary": True, "instructions": random.choice(["Be brief."] * 3 + ["MOCK:fail", "MOCK:cut"])} if want["summary"] else {}))
+            self.outbox.append(("move", m))
+            if random.random() < 0.8:
+                self.say(s)
+
+    def respond(self, s, state):
+        """Answers what a session, or a child of it, waits for."""
+        for q in state.get("requests", []):
+            if (s, q["id"]) not in self.answered:
+                self.answered.add((s, q["id"]))
+                self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(),
+                                                   value=random.choice(["allow", "allow", "deny"]) if q["kind"] == "approval" else "blue")))
+        why = state.get("reason", "")
+        if state["activity"] == "waiting" and ("not known" in why or "crashed" in why or "the move failed" in why):
+            key = (s, "go on", state.get("through", state.get("turn")), why)
+            if "through" not in state or key not in self.answered:
+                self.answered.add(key)
+                self.outbox.append(("continue", dict(session=s, turn=state["turn"], request=token())) if "move" not in why or random.random() < 0.6 else ("take-back", dict(session=s, request=token())))
+                counts["continue: " + why[:20]] += 1
+        for child in state.get("children", []):
+            self.respond(child["session"], child)
+
+    def flush(self):
+        while self.outbox:
+            method, params = self.outbox[0]
+            try:
+                result = self.client.call(method, **params)
+                if method == "send":
+                    self.accepted[params["session"], params["request"]] = result["n"]
+                if method == "move":
+                    self.moves.append((params, result))
+                    counts["moved " + result["moved"]] += 1
+                counts["did " + method] += 1
+            except Refused as e:
+                if method == "move" and e.args[0] in (3, 6):
+                    self.wants[params["session"]] = dict(summary="summary" in params)
+                elif e.args[0] not in (3,):
+                    problem("%s %s refused: %s" % (method, params, e.args))
+                counts["refused " + method] += 1
+            self.outbox.pop(0)
+
+    def run(self, until, disturb):
+        """Plays the user until the time, or until all is at rest when nothing more is to be done."""
+        try:
+            if not self.client:
+                self.client = self.a.client()
+                self.watched = set()
+            last = 0
+            while time.time() < until:
+                self.flush()
+                self.move_on()
+                for s, v in self.views.items():
+                    if s not in self.watched:
+                        try:
+                            r = self.client.call("watch", session=s, **v.place())
+                            if r["from"] != len(v.records):
+                                problem("%s: told to start again from %d at %d" % (s, r["from"], len(v.records)))
+                            self.watched.add(s)
+                            v.live, v.state = {}, None  # both last as long as the connection
+                        except Refused:
+                            pass
+                try:
+                    m = self.client.note(0.01)
+                    if "session" in m.get("params", {}):
+                        s = m["params"]["session"]
+                        self.views[s].take(m)
+                        if m["method"] == "state":
+                            self.respond(s, m["params"]["state"])
+                except TimeoutError:
+                    if not disturb and not self.outbox and not self.wants and all(v.state and idle(v) for v in self.views.values()):
+                        # What was just sent may not have reached the views yet.
+                        if any((lambda t: t["activity"] != "idle" or t["through"] != len(v.records))(self.client.call("state", session=s)) for s, v in self.views.items()):
+                            continue
+                        for s in self.views:
+                            self.told[s] = [self.pages(s), self.client.call("tree", session=s), self.client.call("state", session=s)]
+                        return True
+                if time.time() - last > 1 and not disturb:  # a child's wait can look the same twice
+                    last = time.time()
+                    for s, v in self.views.items():
+                        if v.state:
+                            self.respond(s, v.state)
+                if disturb and random.random() < 0.15:
+                    self.disturb()
+        except Gone:
+            self.client = None
+            return False
+        return False
+
+    def pages(self, s):
+        records, more = [], {}
+        while True:
+            page = self.client.call("history", session=s, limit=random.choice([5, 50, 500]), **more)
+            records = page["records"] + records
+            if "before" not in page:
+                return records
+            more = {"end": page["before"]}
+
+    def kill(self):
+        groups = []
+        if random.random() < 0.25:
+            for folder, _, files in os.walk(os.path.join(self.a.data, "files")):
+                try:
+                    if "status" in files and not open(folder + "/status").read().strip():
+                        groups.append(int(open(folder + "/pid").read()))
+                except ValueError:
+                    pass
+        self.a.process.send_signal(signal.SIGKILL)
+        for g in groups:
+            try:
+                os.killpg(g, signal.SIGKILL)
+                counts["command killed"] += 1
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.a.process.wait()
+        self.client = None
+        for s in self.a.sessions():
+            if s.split(".")[0] in self.views:
+                rows = self.a.records(s)
+                windows[rows[-1]["type"]] += 1
+
+    def check(self):
+        number = self.number
+        lines = collections.Counter(open(self.effects).read().splitlines())
+        ledger = collections.Counter(l.split()[1] for l in open(self.work + "/ledger").read().splitlines()) if os.path.exists(self.work + "/ledger") else {}
+        shared = dict(l.split(" ")[1:] for l in open(self.shared).read().splitlines())
+        log = [e for e in self.a.vendor.entries() if e.get("session", "?").split(".")[0] in self.views]
+        for e in log:
+            if e.get("verdict") == "invalid":
+                problem("%s: %s refused a request: %s" % (e["session"], e["account"], e["rule"]))
+        for t, n in lines.items():
+            if n > 1:
+                problem("%s happened %d times" % (t, n))
+        for t, n in ledger.items():
+            if n > 1:
+                problem("the ledger has %s %d times" % (t, n))
+        for s in self.a.sessions():
+            if s.split(".")[0] in self.views:
+                counts["sessions"] += 1
+                self.check_session(s, lines, ledger, shared, [e for e in log if e["session"] == s], log)
+                if s in self.views:
+                    self.check_moves(s)
+        for f in self.forks:
+            self.check_fork(*f)
+        for (s, id), n in self.accepted.items():
+            r = self.a.records(s)[n - 1]
+            if r["type"] != "user-message" or json.loads(r["body"]["text"])["id"] != id:
+                problem("%s: the accepted message %s is not record %d" % (s, id, n))
+
+    def check_moves(self, s):
+        """Each move the user was told of was made, once, to where he chose; and what a client is told of the tree is so."""
+        rows, bad = self.a.records(s), lambda text: problem("%s: %s" % (s, text))
+        tree, own = Tree(rows), max([r["n"] for r in rows if r["type"] == "forked"] or [0])
+        plain = [r for r in rows if r["type"] == "moved" and r["n"] > own and "asked" not in r["body"]]
+        asked = [r for r in rows if r["type"] == "summary-asked"]
+        told = collections.Counter()
+        for params, result in self.moves:
+            if params["session"] != s:
+                continue
+            place = tree.place(params["to"])
+            told[result["moved"]] += 1
+            if not place:
+                bad("a move to %s was accepted" % params["to"])
+                continue
+            if [m["id"] for m in result["messages"]] != place[1] or any(m["text"] != tree.by[m["id"]]["body"]["text"] for m in result["messages"]):
+                bad("a move gave back the wrong text")
+            if result["moved"] == "nowhere":
+                if not tree.same(params["from"], place[0]):
+                    bad("a move that was needed was not made")
+            elif result["moved"] == "now":
+                made = len([r for r in plain if r["parent"] == place[0] and
+                            (r["body"]["from"] == params["from"] or tree.by.get(r["body"]["from"], {}).get("parent") == place[0])])
+                if not made:
+                    bad("a move %s: %s" % ("left an end the user had not seen" if any(r["parent"] == place[0] for r in plain) else "was lost", params))
+            elif result["moved"] == "after-summary":
+                of = [r for r in asked if r["body"]["to"] == place[0] and tree.by.get(params["from"], {"n": 1e9})["n"] < r["n"]]
+                if not of:
+                    bad("a move with a summary was lost: %s" % params)
+        for x in plain:
+            if any(r["body"]["from"] == x["id"] and r["parent"] == x["parent"] for r in plain):
+                bad("the move of %d was made twice" % x["n"])
+        if told["now"] != len(plain) or told["after-summary"] != len(asked):
+            bad("moves %s were made %d and %d times" % (dict(told), len(plain), len(asked)))
+        for r in asked:
+            end = next((x for x in rows[r["n"]:] if x["type"] in ("moved", "turn-ended")), None)
+            if end is None or (end["type"] == "moved") != (end["body"].get("reason") is None) or end["body"].get("reason") == "done" \
+                    or (end["type"] == "moved" and (end["parent"] != r["body"]["to"] or not end["body"].get("summary"))):
+                bad("the move asked for in %d ended with %s" % (r["n"], end))
+            counts["move with a summary: " + (end["body"].get("reason") or "made")] += 1
+        for r in rows:
+            if r["type"] in ("moved", "forked") and r["n"] > own:
+                after = [x for x in rows if tree.by[r["parent"]]["n"] < x["n"] < r["n"]]
+                changed = any(x["type"] == "tool-started" or (x["n"] <= own and x["type"] in ("moved", "forked") and x["body"].get("told")) for x in after)
+                if changed != ("not changed back" in r["body"].get("told", "")):
+                    bad("moved %d told the model %s of files" % (r["n"], "nothing" if changed else "needlessly"))
+        counts["branches"] += len({r["id"] for r in rows if r["type"] in IN_TREE} - {r.get("parent") for r in rows})
+        history, drawn, state = self.told[s]
+        if history != tree.branch():
+            bad("history is not the branch")
+        if state.get("end") != tree.end or drawn.get("end") != tree.end:
+            bad("the end is not where it is said to be")
+        choose = {n["id"]: n for n in drawn["nodes"]}
+        labels = {}
+        for r in rows:
+            if r["type"] == "label":
+                labels[r["body"]["on"]] = r["body"].get("text")
+            if r["type"] in ("message", "tool-result") and r["id"] not in choose:
+                bad("the tree lacks %s %d" % (r["type"], r["n"]))
+        if {k: v for k, v in labels.items() if v and k in choose} != {k: n["label"] for k, n in choose.items() if "label" in n}:
+            bad("the tree's labels are wrong")
+        for n in drawn["nodes"]:
+            above = {r["id"] for r in tree.branch(n["id"] if tree.by[n["id"]]["type"] in IN_TREE else next(r["id"] for r in rows if n["id"] in r["body"].get("takes", [])))}
+            if n.get("parent") and n["parent"] not in above:
+                bad("a node hangs from another branch")
+        spent = collections.Counter()
+        for r in rows:
+            b = r["body"]
+            for u in ((b.get("reply") or {}).get("usage"), b.get("usage") if r["type"] in ("moved", "context-opened") else None):
+                if u and r["n"] > own:
+                    spent["input"] += u.get("uncached") or 0
+                    spent["output"] += u.get("output") or 0
+        if (sum(x["uncached"] for x in state["spent"]), sum(x["output"] for x in state["spent"])) != (spent["input"], spent["output"]):
+            bad("what was spent is wrong: %s, %s" % (state["spent"], spent))
+
+    def check_fork(self, s, at, new):
+        """A fork has the branch it was made from and nothing of another."""
+        if new not in self.a.sessions():
+            return
+        rows, original, bad = self.a.records(new), Tree(self.a.records(s)), lambda text: problem("%s: %s" % (new, text))
+        forked = next(r for r in rows if r["type"] == "forked" and r["body"]["from"] == s)
+        place = original.place(at)[0]
+        body = lambda rs: [(r["id"], r.get("parent"), r["type"], r["body"]) for r in rs]
+        copied = [r for r in rows if r["n"] < forked["n"]]
+        path = original.path(place)
+        if forked["parent"] != place or body(r for r in copied if r["type"] in IN_TREE) != body(path):
+            bad("the fork is not the branch it was made from")
+        if {r["id"] for r in copied if r["type"] == "user-message"} != {m for r in path for m in r["body"].get("takes", [])}:
+            bad("the fork has other messages than its branch took")
+        there = {r["id"] for r in copied}
+        if any(r["type"] in ("cancel", "continue", "resumed", "taken-back", "summary-asked", "context-asked") or (r["type"] == "label" and r["body"]["on"] not in there) for r in copied):
+            bad("the fork has what is the original's own")
+
+    def check_session(self, s, lines, ledger, shared, log, whole):
+        rows = self.a.records(s)
+        tree = Tree(rows)
+        for text in tree.problems():
+            problem("%s: %s" % (s, text))
+        wrong, after_moves, compared = against_log(rows, log, whole)
+        for text in wrong:
+            problem("%s: %s" % (s, text))
+        counts["requests after a move that go on"] += after_moves
+        counts["requests that go on"] += compared
+        bad = lambda text: problem("%s: %s" % (s, text))
+        counts["records"] += len(rows)
+        if [r["n"] for r in rows] != list(range(1, len(rows) + 1)):
+            bad("a number is missing")
+        if s in self.views:
+            v = self.views[s]
+            if v.records != rows:
+                bad("the client's records are not the store's")
+            for p in v.problems:
+                bad("the client: " + p)
+            if v.live:
+                bad("live text is left: %s" % list(v.live))
+        fork = max([r["n"] for r in rows if r["type"] == "forked"] or [0])
+        # Every message was shown to the model once, or taken back; and was answered once, unless its turn did not get to it.
+        said = {r["id"]: json.loads(r["body"]["text"])["id"] for r in rows if r["type"] == "user-message"}
+        taken = collections.Counter(n for r in rows if r["type"] == "model-started" for n in r["body"]["takes"])
+        back = collections.Counter(n for r in rows if r["type"] == "taken-back" for n in r["body"]["messages"])
+        acked = collections.Counter()
+        on_path = {None: (frozenset(), frozenset())}  # what was taken and what was answered up to a record of the tree
+        for r in rows:
+            if r["type"] not in IN_TREE:
+                continue
+            shown, answered = on_path[r.get("parent")]
+            shown |= {said[m] for m in r["body"].get("takes", [])}
+            if r["type"] == "message" or (r["type"] == "message-abandoned" and r["body"]["failure"]["kind"] == "cancelled"):
+                for p in (r["body"].get("reply") or {"parts": []})["parts"]:
+                    if p["type"] == "text" and p["text"].startswith("ack:") and ";" in p["text"]:
+                        now = {x for x in p["text"][4:p["text"].index(";")].split(",") if x}
+                        acked.update(now)
+                        if now & answered:
+                            bad("messages %s were answered twice on one branch" % (now & answered))
+                        if now - shown:
+                            bad("messages %s were answered on a branch that does not have them" % (now - shown))
+                        answered |= now
+            on_path[r["id"]] = shown, answered
+        for n, id in said.items():
+            if taken[n] + back[n] != 1:
+                bad("message %s was taken %d times and taken back %d times" % (id, taken[n], back[n]))
+            if taken[n]:
+                at = next(r["n"] for r in rows if r["type"] == "model-started" and n in r["body"]["takes"])
+                end = next((r for r in rows if r["n"] > at and r["type"] in ("turn-ended", "moved", "forked")), None)
+                if end is None:
+                    bad("message %s is in a turn that never ended" % id)
+                elif not acked[id] and end["body"].get("reason") == "done":
+                    bad("message %s was not answered" % id)
+                counts["messages " + (end["body"].get("reason", "?") if end else "?")] += 1
+            else:
+                counts["messages taken back"] += 1
+                if acked[id]:
+                    bad("message %s was taken back and answered" % id)
+        calls = {p["id"]: p for r in rows if r["type"] == "message" for p in r["body"]["reply"]["parts"] if p["type"] == "tool-call"}
+        results = collections.Counter(r["body"]["call"] for r in rows if r["type"] == "tool-result")
+        started = {r["body"]["call"] for r in rows if r["type"] == "tool-started"}
+        if set(results) != set(calls) or any(n != 1 for n in results.values()):
+            bad("calls and results do not match")
+        for r in rows:
+            if r["type"] != "tool-result":
+                continue
+            b = r["body"]
+            name, outcome, t = b["name"], b["outcome"], json.loads(calls[b["call"]]["arguments"]).get("token")
+            counts["%s %s" % (name, outcome)] += 1
+            if name in ("bash", "eval"):
+                ran, ended = lines["start " + t], lines["end " + t]
+                if outcome == "done" and (ran, ended) != (1, 1):
+                    bad("%s %s is done and ran %d/%d" % (name, t, ran, ended))
+                if outcome == "done" and "result-of-" + t not in b["text"]:
+                    bad("%s lost its output" % t)
+                if (outcome in ("denied", "not-run") or b["call"] not in started) and ran:
+                    bad("%s %s is %s and ran" % (name, t, outcome))
+            if name == "ledger" and ledger.get(t, 0) != (outcome == "done") and outcome != "cancelled":
+                bad("ledger %s is %s, and there %d times" % (t, outcome, ledger.get(t, 0)))
+            if name == "edit":
+                there = shared[str(self.edits[t])] == t
+                if outcome not in ("done", "cancelled") or (outcome == "done") > there:
+                    bad("edit %s is %s: %s, and there: %s" % (t, outcome, b["text"][:200], there))
+            if outcome == "unknown" and r["n"] > fork:
+                after = next((x for x in rows[r["n"]:] if x["type"] in ("model-started", "continue", "turn-ended")), None)
+                if after is None or after["type"] == "model-started":
+                    bad("the unknown outcome of %s was passed over" % t)
+        counts["requests"] += len(log)
+        for r in rows:
+            counts["records: " + r["type"]] += 1
+            if r["type"] == "turn-ended" and r["body"]["reason"] == "failed":
+                # The mock's faults, four in a row, or a conversation it calls too long; nothing else.
+                if not re.search("too long|Overloaded|^no$|closed|reset|Recv failure|helper program ended|the summary is not whole", r["body"].get("message", ""), re.I):
+                    bad("a turn failed: " + r["body"].get("message", "")[:200])
+                counts["failed: " + re.sub(r"\d+", "#", r["body"].get("message", ""))[:70]] += 1
+
+
+start, kills, trials, agent = time.time(), 0, 0, None
+try:
+    while kills < KILLS and len(problems) < 6:
+        if trials % 25 == 0:
+            print("trial %d, %d kills, %.0f s" % (trials, kills, time.time() - start), flush=True)
+            if agent:
+                agent.remove()
+            agent = Agent(faults=FAULTS, init=os.path.join(ROOT, "tests/init-plugins.ss"), SLICE=ROOT, AGENT_CLIENT_MS="1500", AGENT_CLIENT_GONE_MS="1500",
+                          HELPER_PROGRAM=os.path.join(ROOT, "tests/helper.py"))
+        t, before = Trial(agent, trials), len(problems)
+        trials += 1
+        try:
+            for _ in range(random.choice([1, 2, 2, 3, 4])):
+                held, point = agent.environment["AGENT_HELD"], random.choice(POINTS) if random.random() < 0.5 else None
+                if os.path.exists(held):
+                    os.remove(held)
+                agent.serve(**({"AGENT_HOLD": point + ":60"} if point else {}))
+                t.run(time.time() + random.uniform(0.05, 1.2), True)
+                if point:
+                    end = time.time() + 1
+                    while time.time() < end and not os.path.exists(held):
+                        t.run(time.time() + 0.005, False)
+                    time.sleep(random.uniform(0, 0.05))
+                t.kill()
+                kills += 1
+            agent.serve()
+            end = time.time() + 60
+            while not t.run(end, False) and time.time() < end:
+                pass
+            if not all(v.state and idle(v) for v in t.views.values()):
+                problem("no rest: %s" % {s: (v.state and {k: v.state.get(k) for k in ("activity", "reason", "calls", "children", "queue")}) for s, v in t.views.items() if not (v.state and idle(v))})
+            t.tools.kill()
+            agent.kill()
+            t.check()
+            if len(problems) > before:
+                keep = "/tmp/kept-%d-%d" % (SEED, t.number)
+                os.makedirs(keep + "/data", exist_ok=True)
+                sqlite3.connect(agent.data + "/sessions.db").execute("VACUUM INTO ?", (keep + "/data/sessions.db",))
+                shutil.copy(agent.vendor.log, keep)
+        finally:
+            t.tools.kill()
+            t.tools.wait()
+        if trials % 25 == 0:
+            db = sqlite3.connect(agent.data + "/sessions.db")
+            if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                problem("the database is damaged")
+            db.close()
+except BaseException:
+    traceback.print_exc()
+    problems.append("the test itself failed")
+print("seed %d: %d trials, %d kills, %.0f s, %d problems" % (SEED, trials, kills, time.time() - start, len(problems)))
+print("last record when killed:", dict(windows.most_common()))
+print("counts:", dict(sorted(counts.items())))
+if agent:
+    agent.kill()
+    noise = collections.Counter(re.sub(r"[0-9a-f]{6,}|\d+", "#", l)[:140] for l in agent.logged().splitlines())
+    print("log:", noise.most_common(8))
+    if problems:
+        agent.vendor.stop()
+        print("kept", agent.base)
+    else:
+        agent.remove()
+sys.exit(1 if problems else 0)
