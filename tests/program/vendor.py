@@ -398,7 +398,7 @@ def handle(c, path, headers, body):
         delay = (script or {}).get("delay", DELAY)
         if replies < len(steps):
             calls = steps[replies]
-        if not PLAIN:
+        if not (script or {}).get("mute"):
             calls = calls + [{"name": "work", "args": {"action": "message", "work": w, "text": json.dumps({"id": "w%x" % random.getrandbits(48)})}} for w in asked_by_work(turns)]
     with lock:
         k = (session, account)

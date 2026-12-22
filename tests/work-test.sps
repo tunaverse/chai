@@ -171,7 +171,7 @@
   (with-script (script engine s) lines (bash (tool "ask" (lambda (call) (done (ask-user! call "?"))) #f #f '(needs-user)))
     (forget!)
     (send! engine s "wait")
-    (eventually "it runs" (lambda () (pair? (bodies engine s "tool-started"))))
+    (eventually "it runs" (lambda () (equal? '("started") (map (lambda (c) (get c "status")) (vector->list (get (session-state engine s) "calls"))))))
     (let ([call (get (last-body engine s "tool-started") "call")])
       (check-equal? 'out-of-date (call-refused (lambda () (send-to-background! engine s "c1"))))
       (check-equal? "bash-1" (send-to-background! engine s call))

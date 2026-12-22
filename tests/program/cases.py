@@ -993,7 +993,7 @@ def a_child_that_asks_its_parent(a):
     c.call("unwatch", session=child)
     c.notes = []
     c = again(a, v)
-    c.call("send", session="s", text=script("m3", [tool("subagent", task=script("k2", [tool("ask", parent=True, questions=[{"text": "Which?"}])]))]))
+    c.call("send", session="s", text=script("m3", [tool("subagent", task=script("k2", [tool("ask", parent=True, questions=[{"text": "Which?"}])]))], mute=True))
     until(c, v, lambda v: v.state["children"] and v.state["children"][0]["requests"] and "work-asked" in kinds(v.records))
     a.kill()
     a.serve()
