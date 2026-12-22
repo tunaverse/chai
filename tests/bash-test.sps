@@ -1,0 +1,97 @@
+;;; The program's bash, in an agent that lives. What becomes of a command when
+;;; the agent dies is tested with the program itself.
+(import (chezscheme) (test) (support) (scripted) (agent)
+  (only (agent system) path-join pause! monotonic-milliseconds) (chez-agent bash))
+
+(define (with-commands commands procedure)
+  (let ([folder (new-folder)]
+        [script
+         (make-script
+           (list
+             (cons "go"
+               (append
+                 (map (lambda (c)
+                        `((call "bash" ("command" . ,(if (pair? c) (car c) c))
+                            ,@(if (pair? c) `(("timeout" . ,(cadr c))) '()))))
+                      commands)
+                 '("end")))))])
+    (dynamic-wind
+      void
+      (lambda ()
+        (call-with-agent folder (scripted-plugins script (lambda () (register-tool! bash-tool)))
+          (lambda (agent) (procedure agent (create-session! agent (work-folder-of folder) '() "s") folder))))
+      (lambda () (remove-folder folder)))))
+
+(define (run . commands)
+  (with-commands commands
+    (lambda (agent s folder)
+      (say agent s "go")
+      (map cdr (results agent s)))))
+
+(test "a command gives its output and its exit status"
+  (check-equal?
+    '(("done" "a\nb\n") ("failed" "no\n[exit status 3]") ("done" "(no output)") ("failed" "x\n[exit status 1]")
+      ("done" "2") ("failed" "Terminated\n[exit status 143]"))
+    (run "echo a; echo b >&2" "echo no; exit 3" "true" "printf x; false" "cat; echo $((1+1)) | tr -d '\\n'"
+      "kill $$")))
+
+(test "a command runs in the session's folder, with the session's environment over the agent's"
+  (with-commands '("pwd; echo $GREETING; test -n \"$PATH\" && echo path")
+    (lambda (agent s folder)
+      (change-settings! agent s '((environment . (("GREETING" . "hello")))))
+      (say agent s "go")
+      (check-equal? (list "bash" "done" (format "~a\nhello\npath\n" (work-folder-of folder)))
+        (car (results agent s))))))
+
+(define (took thunk)
+  (let ([start (monotonic-milliseconds)]) (thunk) (- (monotonic-milliseconds) start)))
+
+(define (alive? marker)
+  (= 0 (system (format "ps -eo args | grep -q '^sleep ~a$'" marker))))
+
+(test "a command that runs too long is stopped with all it started, and its output is kept"
+  (let ([result (car (run '("echo before; sleep 47.11 & sleep 47.11" 0.3)))])
+    (check-equal? "failed" (car result))
+    (check (contains? (cadr result) "before\n[The command was stopped: it ran longer than 0.3 seconds"))
+    (check (not (alive? "47.11"))))
+  (let ([result (car (run '("trap '' TERM; echo deaf; while true; do sleep 0.01; done" 0.2)))])
+    (check (contains? (cadr result) "deaf\n[The command was stopped")))
+  (check (contains? (cadr (car (run '("true" 0)))) "timeout must be")))
+
+(test "a command returns although a process it leaves behind still has its output"
+  (check (< (took (lambda () (check-equal? '(("done" "started\n")) (run "sleep 4 & echo started")))) 3500)))
+
+(test "a command that writes without end is stopped, and what is kept of much output has both its ends"
+  (parameterize ([most-output 20000000])
+    (let ([result (car (run "echo first; yes"))])
+      (check-equal? "failed" (car result))
+      (check (contains? (cadr result) "first\ny\n"))
+      (check (contains? (cadr result) "wrote more than 20000000 bytes"))))
+  (let ([result (car (run "echo first; yes | head -c 12000000; echo last"))])
+    (check-equal? "done" (car result))
+    (check (contains? (cadr result) "first\n"))
+    (check (contains? (cadr result) "last\n"))))
+
+(test "a cancel ends a command and all that it started"
+  (with-commands '("echo on; sleep 48.12 & sleep 48.12")
+    (lambda (agent s folder)
+      (send! agent s "go")
+      (eventually "it runs" (lambda () (alive? "48.12")))
+      (check (< (took (lambda () (cancel-turn! agent s) (wait agent s))) 3000))
+      (check-equal? '("cancelled") (outcomes agent s))
+      (check (not (alive? "48.12"))))))
+
+(test "output is shown as it comes, and never half a character"
+  (with-commands '("for i in 1 2 3 4 5 6; do printf '\\xe2'; sleep 0.06; printf '\\x82\\xac'; sleep 0.06; done")
+    (lambda (agent s folder)
+      (let* ([texts '()]
+             [stop!
+              (watch-session agent s
+                (lambda (kind value)
+                  (when (and (eq? kind 'live) (equal? (get value "kind") "output"))
+                    (set! texts (cons (get value "text") texts)))))])
+        (say agent s "go")
+        (stop!)
+        (check (> (length texts) 2))
+        (check (for-all (lambda (c) (char=? c #\€)) (string->list (apply string-append texts))))
+        (check-equal? "€€€€€€" (caddr (car (results agent s))))))))
