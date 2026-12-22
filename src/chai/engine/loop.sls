@@ -314,18 +314,24 @@
               [else (hook-trouble (car hooks) result)])))))
 
   ;; What the model is to be told since the session has another agent than the
-  ;; one it knows: drafts; or #f when only a new context can say it, as an
+  ;; one it knows, or other words of its own: drafts; or #f when only a new context can say it, as an
   ;; agent whose text stands in place of the prompt takes away what was sent.
   (define (told-of-agent engine session s)
     (define (replaces? agent) (equal? (json-ref (or agent '()) "prompt") "replace"))
     (define (agent-of mark)
       (and mark (json-ref (record-body (engine-store engine) session (json-ref mark "set")) "settings" "agent")))
     (cond
-      [(equal? (state-agent-told s) (state-agent-mark s)) '()]
+      [(equal? (state-agent-told s) (state-agent-mark s))
+       (let ([added (setting s "prompt")])
+         (changes->drafts
+           (filter (lambda (section) (string=? (car section) "added")) (state-sections s))
+           (if added (list (cons "added" added)) '())))]
       [(or (replaces? (state-agent s)) (replaces? (agent-of (state-agent-told s)))) #f]
       [else
        (let-values ([(sections problems) (prompt-sections engine session s)])
-         (map (lambda (body) (draft "instruction" body)) (section-changes (state-sections s) sections)))]))
+         (changes->drafts (state-sections s) sections))]))
+  (define (changes->drafts told wanted)
+    (map (lambda (body) (draft "instruction" body)) (section-changes told wanted)))
 
   (define (news->draft engine session news)
     (define parts (news-parts news (record-body (engine-store engine) session (news-id news))))

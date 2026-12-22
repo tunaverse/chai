@@ -260,7 +260,7 @@
 
   ;; What a command prints is saved, and sent to a provider.
   (define (command-environment engine state)
-    (without-keys (engine-registry engine)
+    (without-keys (registry-of engine state)
       (replace-fields (environment-variables) (session-environment state))))
 
   ;; What run-apart gives.

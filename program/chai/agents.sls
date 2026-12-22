@@ -72,17 +72,20 @@
     (and (pair? found)
          (apply string-append "The agents that subagent can start:\n" (map line found))))
 
-  (define (start-tool names)
-    (lambda (session offered)
-      (define may-start? (or (pair? (startable session)) (not (or (session-parent session) (json-ref (session-agent session) "subagents")))))
-      (define chosen (session-setting session 'tools))
-      (define (asked-for? name) (and chosen (member name (vector->list chosen))))
-      (remp
-        (lambda (name)
-          (or (and (string=? name "subagent") (not may-start?))
-              ;; They are for an agent without a shell.
-              (and (member name names) (member "bash" offered) (not (asked-for? name)))))
-        offered)))
+  ;; What a shell does better, and is offered beside one only when it is asked
+  ;; for by name.
+  (define for-want-of-a-shell '("grep" "find" "ls"))
+
+  (define (fitting-tools session offered)
+    (define chosen (session-setting session 'tools))
+    (define (asked-for? name) (and chosen (member name (vector->list chosen))))
+    (define limited? (or (session-parent session) (json-ref (session-agent session) "subagents")))
+    (define starts-none? (and limited? (null? (startable session))))
+    (remp
+      (lambda (name)
+        (or (and (string=? name "subagent") starts-none?)
+            (and (member name for-want-of-a-shell) (member "bash" offered) (not (asked-for? name)))))
+      offered))
 
   (define (add-agents! folder)
     (define files (agents-in folder folder #f))
@@ -98,4 +101,4 @@
       [text "Find what you are asked about and answer with it, and with where it is: the file and the line. Search widely first, then read only what matters. Say what you did not find."])
     (register-source! "agents" (lambda (session-folder) (list (files))))
     (register-prompt-section! "agents" subagents-told)
-    (register-hook! 'tools "agents" (start-tool '("grep" "find" "ls")))))
+    (register-hook! 'tools "agents" fitting-tools)))

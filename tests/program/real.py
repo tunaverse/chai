@@ -97,6 +97,7 @@ def move(name, client, view, session, to, **more):
 try:
     a.serve()
     c, v = a.client(instance="editor", run="1"), View()
+    c.call("trust", folder=a.work, trusted=True)
     c.call("create", session="s", folder=a.work)
     c.call("watch", session="s")
     say("tools", c, v, "s", "Write a file notes.txt that holds the word alpha and a newline. Then use edit to make it beta. Then run `cat notes.txt; echo $((17*23))` and tell me what it printed.", "391")

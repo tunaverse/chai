@@ -75,7 +75,7 @@
       (lambda (path)
         (exists (lambda (pattern) (or (matches? pattern path) (matches? pattern (string-append path "/")))) patterns)))
     (make-subject action path
-      (string-append (if (within? path session-folder) session-folder (path-parent path)) "/*") #t
+      (in-folder (if (within? path session-folder) session-folder (path-parent path)) "*") #t
       (lambda (pattern folder) (exists (one-of? (forms pattern folder)) readings))
       (lambda (pattern folder) (for-all (one-of? (forms pattern folder)) readings))))
 
@@ -123,37 +123,35 @@
                    ((if (string=? (effect rule) "allow") (subject-covered? subject) (subject-hit? subject)) pattern folder)))))
       (reverse rules)))
 
-  ;; (EFFECT RULE FROM MODE?) of all that has a say on SUBJECT in SESSION. Of a
-  ;; source only its last match counts; the defaults only where the user has
-  ;; none, and the mode only where no rule matches, but for what it forbids.
-  (define (says session subject call)
-    (define all (session-rules session))
-    (define matching
-      (filter cdr (map (lambda (s) (cons s (last-match (cdddr s) (caddr s) subject call))) all)))
-    (define (kind m) (caar m))
-    (define users? (exists (lambda (m) (memq (kind m) '(user session message))) matching))
-    (define counting (if users? (remp (lambda (m) (eq? (kind m) 'default)) matching) matching))
-    ;; Nothing tells whether a rule about commands is about this one.
-    (define unsure
-      (if (subject-clear? subject)
-          '()
-          (filter cdr
-            (map (lambda (s)
-                   (cons s
-                     (find (lambda (rule) (and (of-action? rule subject call) (json-ref rule "pattern") (not (string=? (effect rule) "allow"))))
-                       (cdddr s))))
-                 all))))
+  ;; effect: allow, ask or deny. from: whose rule it is. by-mode?: whether only
+  ;; the mode has it.
+  (define-record-type saying (nongenerative) (sealed #t) (fields subject effect rule from by-mode?))
+
+  ;; All that has a say on SUBJECT in SESSION. Of a source only its last match
+  ;; counts; the defaults only where the user has none; and the mode only
+  ;; where no rule matches, but for what it forbids.
+  (define (sayings session subject call)
+    (define (pattern-that-stops rule)
+      (and (of-action? rule subject call) (not (string=? (effect rule) "allow")) (json-ref rule "pattern")))
+    (define by-rules
+      (apply append
+        (map (lambda (source)
+               (define rules (cdddr source))
+               (define (say effect rule) (cons (car source) (make-saying subject effect rule (cadr source) #f)))
+               (define match (last-match rules (caddr source) subject call))
+               ;; Nothing tells whether a rule about commands is about this one.
+               (define unsure (and (not (subject-clear? subject)) (find pattern-that-stops rules)))
+               (append (if match (list (say (effect match) match)) '()) (if unsure (list (say "ask" unsure)) '())))
+             (session-rules session))))
+    (define users? (exists (lambda (s) (memq (car s) '(user session message))) by-rules))
+    (define counting (map cdr (if users? (remp (lambda (s) (eq? (car s) 'default)) by-rules) by-rules)))
     (define mode (session-mode session))
-    (define by-mode
-      (and mode
-           (last-match (vector->list (or (json-ref mode "rules") '#())) (session-folder session) subject call)))
-    (define (from-mode) (format "the mode ~a" (json-ref mode "name")))
-    (append
-      (map (lambda (m) (list (effect (cdr m)) (cdr m) (cadar m) #f)) counting)
-      (map (lambda (m) (list "ask" (cdr m) (cadar m) #f)) unsure)
-      (if (and by-mode (or (null? counting) (string=? (effect by-mode) "deny")))
-          (list (list (effect by-mode) by-mode (from-mode) #t))
-          '())))
+    (define match
+      (and mode (last-match (vector->list (or (json-ref mode "rules") '#())) (session-folder session) subject call)))
+    (if (and match (or (null? counting) (string=? (effect match) "deny")))
+        (append counting
+          (list (make-saying subject (effect match) match (string-append "the mode " (json-ref mode "name")) #t)))
+        counting))
 
   (define (session-line session)
     (let ([parent (session-parent session)]) (cons session (if parent (session-line parent) '()))))
@@ -166,8 +164,8 @@
                  (exists (lambda (pattern) ((subject-covered? subject) pattern folder)) (texts (json-ref answer "patterns"))))))
       answers))
 
-  (define (rule-record said)
-    (append (cadr said) (list (cons "from" (caddr said)))))
+  (define (rule-record s)
+    (append (saying-rule s) (list (cons "from" (saying-from s)))))
 
   (define (described subject)
     (if (string=? (subject-text subject) "")
@@ -177,42 +175,42 @@
   (define (distinct items)
     (fold-right (lambda (item kept) (cons item (remove item kept))) '() items))
 
+  ;; #f when nothing is said of it. A session that another one's call began
+  ;; has all that stops that one, as it is now.
   (define (judged call)
     (define session (call-session call))
     (define line (session-line session))
     (define answers (apply append (map session-answers line)))
     (define unknown-mode
       (find (lambda (mode) (and mode (not (json-ref mode "rules")))) (map session-mode line)))
-    (define subjects (subjects-of call))
-    ;; (SUBJECT . what is said of it) ..., the session's own first.
     (define all
       (apply append
-        (map (lambda (subject)
-               (map (lambda (said) (cons subject said))
-                    (apply append (map (lambda (session) (says session subject call)) line))))
-             subjects)))
-    (define (those wanted) (filter (lambda (s) (string=? (cadr s) wanted)) all))
+        (map (lambda (subject) (apply append (map (lambda (session) (sayings session subject call)) line)))
+             (subjects-of call))))
+    (define (those wanted) (filter (lambda (s) (string=? (saying-effect s) wanted)) all))
     (define denied (those "deny"))
     (define asking
-      (remp (lambda (s) (answered? answers (car s) (session-folder session))) (those "ask")))
+      (remp (lambda (s) (answered? answers (saying-subject s) (session-folder session))) (those "ask")))
+    (define allowed (those "allow"))
     (cond
       [unknown-mode (deny (format "There is no mode named ~a, so nothing may run." (json-ref unknown-mode "name")))]
-      [(pair? denied)
-       (let ([subject (caar denied)] [said (cdar denied)])
-         (deny
-           (if (cadddr said)
-               (format "~a does not allow this: ~a" (capital (caddr said)) (described subject))
-               (format "The rule \"~a\" of ~a does not allow this: ~a" (rule-text (cadr said)) (caddr said) (described subject)))))]
-      [(pair? asking) (question call (distinct (map car asking)) (find (lambda (s) (not (cadddr (cdr s)))) asking))]
-      [(null? (those "allow")) #f]
-      [else (allowed-by (rule-record (cdar (those "allow"))))]))
+      [(pair? denied) (deny (refusal (car denied)))]
+      [(pair? asking)
+       (question call (distinct (map saying-subject asking)) (find (lambda (s) (not (saying-by-mode? s))) asking))]
+      [(pair? allowed) (allowed-by (rule-record (car allowed)))]
+      [else #f]))
+
+  (define (refusal s)
+    (define what (described (saying-subject s)))
+    (if (saying-by-mode? s)
+        (format "~a does not allow this: ~a" (capital (saying-from s)) what)
+        (format "The rule \"~a\" of ~a does not allow this: ~a" (rule-text (saying-rule s)) (saying-from s) what)))
 
   (define (capital text)
     (string-append (string (char-upcase (string-ref text 0))) (substring text 1 (string-length text))))
 
-  ;; Longer than once is offered with what it would let through. For always it
-  ;; is only offered where no rule asked, as a rule saved could not lift that
-  ;; one.
+  ;; BY-RULE is what a rule says that asks, or #f when only the mode does.
+  ;; Always is offered only then, as a rule saved could not lift the other.
   (define (question call subjects by-rule)
     (define patterns (map subject-pattern subjects))
     (define action (subject-action (car subjects)))
@@ -221,12 +219,12 @@
       (apply string-append (described (car subjects))
         (append (map (lambda (s) (string-append "\n" (described s))) (cdr subjects))
           (if by-rule
-              (list (format "\nThe rule \"~a\" of ~a asks about this." (rule-text (caddr by-rule)) (cadddr by-rule)))
+              (list (format "\nThe rule \"~a\" of ~a asks about this." (rule-text (saying-rule by-rule)) (saying-from by-rule)))
               '())))
       (append
         (list (cons "action" action) (cons "resources" (list->vector (remove "" (map subject-text subjects))))
           (cons "patterns" (list->vector (distinct (filter values patterns)))))
-        (if by-rule (list (cons "rule" (rule-record (cdr by-rule)))) '())
+        (if by-rule (list (cons "rule" (rule-record by-rule))) '())
         (if (and (not by-rule) (for-all values patterns))
             (list
               (cons "proposed"

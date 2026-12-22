@@ -13,6 +13,8 @@ POINTS = [("fdatasync", 200)] * 5 + [("fsync", 12), ("rename", 6), ("write", 40)
 WHENS = ["before", "after", "half"]
 ACCOUNTS = [{"provider": "claude", "model": "claude-opus-5-6"}, {"provider": "gpt", "model": "gpt-5.6"}, {"provider": "zai", "model": "glm"},
             {"provider": "expiring", "model": "claude-sonnet-5-6"}]
+# The last two may not run every command.
+AGENTS = ["chai", "chai", "plan", {"name": "careful", "rules": [{"action": "bash", "pattern": "*denied*", "effect": "deny"}]}]
 counts, problems, windows = collections.Counter(), [], collections.Counter()
 serial = 0
 
@@ -37,6 +39,11 @@ def token():
     return "t%d" % serial
 
 
+def agent_at(rows, n):
+    chosen = [r["body"]["settings"]["agent"] for r in rows if r["n"] < n and r["type"] == "settings" and r["body"]["layer"] == "chosen" and "agent" in r["body"]["settings"]]
+    return (chosen or [None])[-1] and chosen[-1].get("name")
+
+
 class Trial:
     def __init__(self, agent, number):
         self.a, self.number = agent, number
@@ -50,6 +57,7 @@ class Trial:
         self.control = os.path.join(self.work, "control")
         self.offers, self.views, self.accepted, self.settings = {}, {}, {}, {}
         self.outbox, self.busy, self.answered = [], True, set()
+        self.always, self.saved = {}, []
         self.wants, self.moves, self.forks, self.told, self.cut_off = {}, [], [], {}, set()
         for i in range(3):
             s = "s%d-%d" % (number, i)
@@ -78,7 +86,7 @@ class Trial:
         t = token()
         kind = random.choice(["bash"] * 4 + ["edit", "edit", "ledger", "eval", "eval", "ask", "read", "subagent", "subagent", "missing"])
         if kind == "bash":
-            approve = " #approve" if random.random() < 0.15 else ""
+            approve = random.choice([" #approve", " #approve", "; : denied"] + [""] * 9)
             return tool("bash", command="echo start %s >> %s; echo working; sleep %.2f; echo end %s >> %s; echo result-of-%s%s"
                         % (t, self.effects, random.choice([0, 0.01, 0.05, 0.2]), t, self.effects, t, approve), token=t)
         if kind == "edit":
@@ -115,7 +123,7 @@ class Trial:
     def disturb(self):
         s = random.choice(list(self.views))
         v = self.views[s]
-        what = random.choice(["say"] * 6 + ["take-back", "delete", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name"] + ["move"] * 7 + ["label"])
+        what = random.choice(["say"] * 6 + ["take-back", "delete", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name", "agent", "agent", "mode", "mode"] + ["move"] * 7 + ["label"])
         counts[what] += 1
         if what == "say":
             self.say(s)
@@ -129,6 +137,10 @@ class Trial:
             self.outbox.append((what, dict(session=s, request=token())))
         elif what == "switch":
             self.outbox.append(("settings", dict(session=s, settings=random.choice(ACCOUNTS), request=token())))
+        elif what == "agent":
+            self.outbox.append(("settings", dict(session=s, settings={"agent": random.choice(AGENTS)}, request=token())))
+        elif what == "mode":
+            self.outbox.append(("settings", dict(session=s, settings={"mode": random.choice(["allow", "ask", "ask", None])}, request=token())))
         elif what == "name":
             self.outbox.append(("settings", dict(session=s, settings={"name": token()}, request=token())))
         elif what == "offer":
@@ -180,8 +192,11 @@ class Trial:
         for q in state.get("requests", []):
             if (s, q["id"]) not in self.answered:
                 self.answered.add((s, q["id"]))
-                self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(),
-                                                   **({"value": random.choice(["allow", "allow", "deny"])} if q["kind"] == "approval" else {"answers": {"1": "blue"}}))))
+                scopes = ["once"] + (["session"] if "resources" in q else []) + (["always"] if "proposed" in q else [])
+                answer = {"answers": {"1": "blue"}} if q["kind"] == "question" else random.choice([{"value": "allow", "scope": random.choice(scopes)}] * 3 + [{"value": "deny"}])
+                self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(), **answer)))
+                if answer.get("scope") == "always":
+                    self.always[s, q["id"]] = q["proposed"]
         why = state.get("reason", "")
         if ("restarted" in why or "crashed" in why) and s in self.views and len(self.views) > 2 and random.random() < 0.3:
             self.outbox.append(("delete", dict(session=s)))
@@ -237,6 +252,10 @@ class Trial:
                     self.moves.append((params, result))
                     counts["moved " + result["moved"]] += 1
                 counts["did " + method] += 1
+                if method == "answer" and params.get("scope", "once") != "once":
+                    counts["answers for " + params["scope"]] += 1
+                    if params["scope"] == "always":
+                        self.saved.append(self.always[params["session"], params["id"]])
                 if method == "delete":
                     self.forget(params["session"])
             except Refused as e:
@@ -346,6 +365,12 @@ class Trial:
         for t, n in ledger.items():
             if n > 1:
                 problem("the ledger has %s %d times" % (t, n))
+        path = self.a.settings + "/allowed.rules"
+        allowed = open(path).read() if os.path.exists(path) else ""
+        for proposed in self.saved:
+            for r in proposed["rules"]:
+                if '  "%s %s": allow\n' % (r["action"], r["pattern"]) not in allowed or '"%s":\n' % proposed["folder"] not in allowed:
+                    problem("a rule that was to hold for always is not saved: %s" % r)
         for s in self.a.sessions():
             if s.split(".")[0] in self.views:
                 counts["sessions"] += 1
@@ -531,11 +556,17 @@ class Trial:
                     bad("%s lost its output" % t)
                 if (outcome in ("denied", "not-run") or b["call"] not in started) and ran:
                     bad("%s %s is %s and ran" % (name, t, outcome))
+            if name == "bash" and ran and "denied" in calls[b["call"]]["arguments"]:
+                # The agent can have been another one when the model called, or when the call was judged.
+                began = [x["n"] for x in rows if b["call"] in calls_of(x)] + [x["n"] for x in rows if x["type"] == "tool-started" and x["body"]["call"] == b["call"]]
+                if all(agent_at(rows, n) == "careful" for n in began):
+                    bad("%s ran, which its agent may not run" % t)
+                counts["commands that some agents may not run"] += 1
             if name == "ledger" and ledger.get(t, 0) != (outcome == "done") and outcome != "cancelled":
                 bad("ledger %s is %s, and there %d times" % (t, outcome, ledger.get(t, 0)))
             if name == "edit":
                 there = shared[str(self.edits[t])] == t
-                if outcome not in ("done", "cancelled") or (outcome == "done") > there:
+                if outcome not in ("done", "cancelled", "denied", "not-run") or (outcome == "done") > there or (there and outcome in ("denied", "not-run")):
                     bad("edit %s is %s: %s, and there: %s" % (t, outcome, text_of(b["parts"])[:200], there))
             if outcome == "unknown" and r["n"] > fork:
                 after = next((x for x in rows[r["n"]:] if x["type"] in ("model-started", "continue", "turn-ended")), None)
