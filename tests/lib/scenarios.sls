@@ -1,0 +1,119 @@
+;;; What an agent was doing when it was killed. The program in
+;;; tests/recovery runs one until it kills itself; the test then opens the
+;;; same folder with the same plugins, in which nothing kills.
+(library (scenarios)
+  (export scenario-plugins begin-scenario! kill-self! ran)
+  (import (chezscheme) (ai) (agent) (agent plugin) (scripted) (support)
+    (only (agent system) path-join pause!))
+
+  (define (kill-self!)
+    (load-shared-object #f)
+    ((foreign-procedure "kill" (int int) int) ((foreign-procedure "getpid" () int)) 9)
+    (sleep (make-time 'time-duration 0 60)))
+
+  (define (note! folder text)
+    (call-with-port (open-file-output-port (path-join folder "ran") (file-options no-fail no-truncate append)
+                      (buffer-mode none))
+      (lambda (out) (put-bytevector out (string->utf8 (string-append text "\n"))))))
+
+  ;; What the tools did, in order.
+  (define (ran folder)
+    (let ([path (path-join folder "ran")])
+      (if (file-exists? path)
+          (call-with-input-file path
+            (lambda (in)
+              (let loop ([lines '()])
+                (let ([line (get-line in)]) (if (eof-object? line) (reverse lines) (loop (cons line lines)))))))
+          '())))
+
+  ;; DIE! is kill-self! in the agent that dies, and void in the one after.
+  (define (scenario-plugins folder die!)
+    (define (kill-at place call) (when (equal? (call-argument call "die") place) (die!)))
+    (define (run call)
+      (kill-at "before" call)
+      (when (call-argument call "lock") (call-lock! call (call-argument call "lock")))
+      (intend! call '(("x" . 1)))
+      (kill-at "intended" call)
+      (note! folder (call-argument call "text"))
+      (kill-at "ran" call)
+      (done (call-argument call "text")))
+    (define (settle call data)
+      (cond
+        [(member (call-argument call "text") (ran folder)) (done "settled")]
+        [else 'not-started]))
+    (define (child call)
+      (let ([child (create-child-session! call)])
+        (send-message! child "child" "task")
+        (when (call-cancelled? call) (cancel-session! child))
+        (let-values ([(reason why) (wait-for-session child)]) (done (session-last-reply child)))))
+    (scripted-plugins
+      (make-script
+        `(("reply" ("half" (do ,die!) "whole"))
+          ("reply2" ((slowly 40 5)))
+          ("before" ((call "act" ("text" . "a") ("die" . "before"))) "end")
+          ("intended" ((call "act" ("text" . "a") ("die" . "intended"))) "end")
+          ("ran" ((call "act" ("text" . "a") ("die" . "ran"))) "end")
+          ("lost" ((call "lost" ("text" . "a") ("die" . "ran"))) "end")
+          ("hook" ((call "act" ("text" . "a") ("die" . "hook"))) "end")
+          ("between" ((call "act" ("text" . "a"))) ((do ,die!) "end"))
+          ("asks" ((call "asks")) "end")
+          ("locked" ((call "act" ("text" . "a") ("die" . "ran") ("lock" . "f"))) "end")
+          ("waits" ((call "late" ("text" . "b") ("lock" . "f"))) "end")
+          ("parent" ((call "child")) "end")
+          ("child" ((call "act" ("text" . "a") ("die" . "ran"))) "found")
+          ("cancelled" ((call "deaf")) "end"))
+        `("SUM" (do ,die!) "MARY"))
+      (tool "act" run settle)
+      (tool "late" run settle)
+      (tool "lost" run)
+      (tool "asks" (lambda (call) (done (ask-user! call "?"))))
+      (tool "deaf"
+        (lambda (call) (intend! call '()) (let loop () (pause! 5) (unless (eq? die! void) (loop))) (done "x")))
+      (tool "child" (lambda (call) (create-child-session! call) (intend! call '()) (child call))
+        (lambda (call data) (child call)) (lambda (call data) (cancel-session! (child-session call))))
+      (hook 'after-tool "dies" (lambda (call outcome) (kill-at "hook" call) outcome))
+      (hook 'turn-ended "notes" (lambda (session reason) (note! folder "ended") (die-at-end folder die!)))))
+
+  (define (die-at-end folder die!) (when (file-exists? (path-join folder "die-at-end")) (die!)))
+
+  (define (busy? agent session what) (equal? what (get (session-state agent session) "reason")))
+
+  ;; Does what NAME says until the agent is killed.
+  (define (begin-scenario! agent folder name)
+    (define work (work-folder-of folder))
+    (unless (exists (lambda (e) (equal? (get e "session") "s")) (list-sessions agent))
+      (create-session! agent work '() "s")
+      (case name
+        [("branch-summary")
+         (say agent "s" "m0" "m1")
+         (move! agent "s" (said-id agent "s" "m1") #f #t)
+         (send! agent "s" "n")]
+        [("compaction")
+         (say agent "s" "m0" "m1" "m2")
+         (compact! agent "s")]
+        [("asks")
+         (send! agent "s" "asks")
+         (eventually "it asks" (lambda () (busy? agent "s" "question")))
+         (kill-self!)]
+        [("queue")
+         (send! agent "s" "reply2")
+         (eventually "it replies" (lambda () (busy? agent "s" "replying")))
+         (send! agent "s" "f1")
+         (send! agent "s" "f2")
+         (kill-self!)]
+        [("cancelled")
+         (send! agent "s" "cancelled")
+         (eventually "it runs" (lambda () (pair? (bodies agent "s" "tool-started"))))
+         (cancel-turn! agent "s")
+         (kill-self!)]
+        [("locked")
+         (create-session! agent work '() "t")
+         (send! agent "s" "locked")]
+        [("ended")
+         (call-with-output-file (path-join folder "die-at-end") (lambda (out) (display "x" out)))
+         (send! agent "s" "x")]
+        [("held")
+         (send! agent "s" "reply")]
+        [else (send! agent "s" name)]))
+    (pause! 20000)
+    (error 'begin-scenario! "nothing killed the agent" name)))

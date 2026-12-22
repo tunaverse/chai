@@ -174,11 +174,14 @@
         (store-orders-set! store (cons order (store-orders store)))
         (condition-signal (store-work store))
         (let loop ()
-          (unless (order-outcome order)
+          (unless (or (order-outcome order) (eq? (store-stage store) 'closed))
             (condition-wait (store-changed store) (store-mutex store))
             (loop))))
       (let ([outcome (order-outcome order)])
-        (if (eq? (car outcome) 'done) (cdr outcome) (raise (cdr outcome))))))
+        (cond
+          [(not outcome) (refuse 'closed "the agent is closed")]
+          [(eq? (car outcome) 'done) (cdr outcome)]
+          [else (raise (cdr outcome))]))))
 
   (define-record-type (draft-record new-draft draft?) (nongenerative) (sealed #t)
     (fields (immutable type draft-type) (immutable text draft-text) (immutable body draft-body)
@@ -387,12 +390,15 @@
   (define (write-loop store)
     (define (finish! c)
       (with-store store
+        (store-stage-set! store 'closing)
         (fail-orders! (store-orders store) c)
-        (store-orders-set! store '())
-        (store-stage-set! store 'closed)
-        (condition-broadcast (store-changed store)))
+        (store-orders-set! store '()))
+      ;; Whoever waits for the end may open the folder again at once.
       (close-storage! (store-storage store))
-      (close-port (store-lock store)))
+      (close-port (store-lock store))
+      (with-store store
+        (store-stage-set! store 'closed)
+        (condition-broadcast (store-changed store))))
     (define closed (guard (c [#t c]) (refuse 'closed "the agent is closed")))
     ;; Whoever waits for this thread would wait for ever.
     (guard (c [#t (report 'chez-agent c) (finish! c)])
