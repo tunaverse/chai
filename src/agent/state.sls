@@ -99,7 +99,7 @@
                     ; "branch-summary", or #f
     asked asked-at  ; the id and number of the last model-started
     owed?           ; this turn's last question has no whole reply yet
-    left?           ; the turn before ended with one owed
+    left?           ; an earlier turn ended with one owed
     stop            ; why this turn's last reply stopped
     steps           ; replies since the user last said to go on
     tries failure retry-at compacted?
@@ -333,7 +333,8 @@
               [reply? (equal? (get "purpose") "reply")]
               [s (state-with s
                    [asking (get "purpose")] [asked (entry-id e)] [asked-at n] [open? #t]
-                   [retry-at #f] [owed? (or (state-owed? s) reply?)] [left? #f])])
+                   [retry-at #f] [owed? (or (state-owed? s) reply?)]
+                   [left? (and (state-left? s) (not reply?))])])
          (if reply?
              (apply add-items
                (state-with s [calls '()] [tools (current-tools s)] [changes '()])
@@ -409,7 +410,7 @@
       [("cancel") (state-with s [cancelled? #t])]
       [("continue")
        (cond
-         [(and (state-left? s) (memv (state-held s) '(#f failed)))
+         [(and (not (state-open? s)) (state-left? s) (memv (state-held s) '(#f failed)))
           (state-with s [open? #t] [owed? #t] [left? #f] [failure #f] [tries 0] [steps 0] [held #f])]
          [(state-held s) (state-with s [held #f] [resumes 0])]
          [(state-unknown? s)
@@ -433,9 +434,8 @@
        ;; What waits was sent in the belief that this turn would end well, or
        ;; that the user would be elsewhere by then.
        (let ([held (and (not (member (get "reason") '("done" "cancelled"))) (pair? (state-pending s))
-                        (if (state-moving s) 'move 'failed))]
-             [left? (or (state-owed? s) (pair? (state-calls s)))])
-         (state-with (close-turn s) [left? left?] [held held]))]
+                        (if (state-moving s) 'move 'failed))])
+         (state-with (close-turn s) [held held]))]
       [("moved" "forked")
        (let ([s (close-turn s)] [told (get "told")])
          (if told (add-items s (item-of (if (get "summary") 'left 'told) e told)) s))]
