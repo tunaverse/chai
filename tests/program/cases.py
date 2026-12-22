@@ -626,6 +626,51 @@ def what_a_client_may_not_offer(a):
     good(a)
 
 
+@case
+def a_tool_that_a_client_and_a_plugin_have(a):
+    plugin = '(register-tool! (make-agent-tool "look" "Looks harder" \'(("type" . "object")) (lambda (call) (done "from the plugin"))))'
+    a.serve()
+    c = a.client(instance="editor", run="1")
+    v = open_session(a, c)
+    c.call("offer-tools", session="s", tools=[LOOK])
+
+    def look(id, answer=None):
+        turns = v.state["turn"]
+        c.call("send", session="s", text=script(id, [tool("look")]))
+        if answer:
+            while True:
+                m = c.note(20)
+                if m["method"] == "tool-call":
+                    break
+                v.take(m)
+            c.call("tool-result", session="s", call=m["params"]["call"], text=answer)
+        while not (idle(v) and v.state["turn"] > turns):
+            m = c.note(20)
+            if m["method"] != "tool-saved":
+                v.take(m)
+        assert v.state["last-turn"]["reason"] == "done", v.state
+        return results(v.records)[-1]
+    until(c, v, idle)
+    assert look("m1", "from the client") == ("look", "done", "from the client")
+    a.kill()
+    a.init(plugin)
+    a.serve()
+    c = again(a, v, instance="editor", run="1")
+    until(c, v, idle)
+    assert look("m2") == look("m3") == ("look", "done", "from the plugin")
+    assert kinds(v.records).count("tools-changed") == 1
+    c.call("reload", session="s")
+    until(c, v, lambda v: idle(v) and kinds(v.records).count("context-opened") == 2)
+    assert look("m4") == ("look", "done", "from the plugin")
+    a.kill()
+    a.init("")
+    a.serve()
+    c = again(a, v, instance="editor", run="1")
+    until(c, v, idle)
+    assert look("m5", "again") == ("look", "done", "again")
+    good(a)
+
+
 # ---------------------------------------------------------------- the protocol
 
 @case

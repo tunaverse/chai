@@ -18,10 +18,13 @@
       (field "parameters" (agent-tool-parameters tool))))
 
   ;; The agent's own, and those that clients have given this session, whatever
-  ;; branch it is on.
+  ;; branch it is on. A plugin can have come to have a name since a client
+  ;; offered it.
   (define (offered-tools agent state)
-    (append (map tool->json (registered-tools (agent-registry agent)))
-      (apply append (map cdr (state-offered state)))))
+    (define registry (agent-registry agent))
+    (append (map tool->json (registered-tools registry))
+      (remp (lambda (t) (find-tool registry (json-ref t "name")))
+        (apply append (map cdr (state-offered state))))))
 
   (define (tool-of agent state name)
     (let ([told (tool-named name (state-tools state))])
