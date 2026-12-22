@@ -1,6 +1,6 @@
 (library (chez-agent places)
   (export data-folder settings-folder socket-path log-path set-variable skills-folders)
-  (import (chezscheme) (host))
+  (import (chezscheme) (host) (only (agent system) absolute-path?))
 
   (define (set-variable name)
     (let ([value (getenv name)]) (and value (not (string=? value "")) value)))
@@ -11,7 +11,7 @@
   ;; The specification of these variables has a relative path ignored.
   (define (folder-from variable default)
     (let ([given (set-variable variable)])
-      (string-append (if (and given (path-absolute? given)) given (string-append (home) default))
+      (string-append (if (and given (absolute-path? given)) given (string-append (home) default))
         "/chez-agent")))
 
   (define (data-folder) (folder-from "XDG_DATA_HOME" "/.local/share"))
@@ -26,7 +26,7 @@
   (define (socket-path)
     (let ([given (set-variable "XDG_RUNTIME_DIR")])
       (string-append
-        (if (and given (path-absolute? given)) (string-append given "/chez-agent") (own-temporary-folder))
+        (if (and given (absolute-path? given)) (string-append given "/chez-agent") (own-temporary-folder))
         "/socket")))
 
   (define own-user (begin (load-shared-object #f) (foreign-procedure "geteuid" () unsigned-32)))

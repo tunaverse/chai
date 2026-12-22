@@ -35,18 +35,21 @@
     (chmod folder #o700)
     (let ([lock (lock-file! (path-join folder "lock"))])
       (and lock
-           (let* ([storage
-                   (guard (c [#t (close-port lock) (raise c)])
-                     (open-database (path-join folder "sessions.db")))]
-                  [store
-                   (make-store folder storage lock (make-mutex) (make-condition) (make-condition) '()
-                     (string-table) (string-table) (string-table) #f 'open)])
-             (make-files-folder! folder)
-             ;; What was written for a record that was then not saved.
-             (delete-files! folder
-               (remp (lambda (name) (file-used? storage name)) (kept-files folder)))
-             (fork-thread (lambda () (write-loop store)))
-             store))))
+           (guard (c [#t (close-port lock) (raise c)])
+             (let ([storage (open-database (path-join folder "sessions.db"))])
+               (guard (c [#t (close-storage! storage) (raise c)])
+                 (make-files-folder! folder)
+                 ;; What was written for a record that was then not saved. Files
+                 ;; older than the database are those of another that was put
+                 ;; aside.
+                 (delete-files! folder
+                   (remp (lambda (name) (file-used? storage name))
+                     (files-since folder (string->number (stored-meta storage "made")))))
+                 (let ([store
+                        (make-store folder storage lock (make-mutex) (make-condition) (make-condition) '()
+                          (string-table) (string-table) (string-table) #f 'open)])
+                   (fork-thread (lambda () (write-loop store)))
+                   store)))))))
 
   ;; What was ordered before is saved, unless the disk takes nothing.
   (define (close-store! store)

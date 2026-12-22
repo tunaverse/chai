@@ -1,7 +1,7 @@
 (import (chezscheme) (test) (support) (scripted) (sqlite) (ai) (agent) (agent plugin) (agent json)
   (agent system) (agent state) (agent files)
   (rename (agent storage) (open-storage open-database))
-  (only (agent engine) agent-store) (only (agent store) storage))
+  (only (agent engine) agent-store) (only (agent store) storage) (only (agent errors) condition-text))
 
 (define-syntax with-folder
   (syntax-rules ()
@@ -119,7 +119,49 @@
     '("INSERT INTO record(session, n, id, type, version, time, body) VALUES ('a', 9, 'x', 'from-later', 1, 0, '{}')"
       "UPDATE record SET version = 2 WHERE session = 'a' AND n = 2"
       "UPDATE record SET body = '{\"parts\":' WHERE session = 'a' AND n = 2"
-      "DELETE FROM record WHERE session = 'a' AND n = 4")))
+      "DELETE FROM record WHERE session = 'a' AND n = 4"
+      "UPDATE record SET body = '{\"turn\":' WHERE session = 'a' AND type = 'turn-ended'"
+      "UPDATE record SET body = 'x' WHERE session = 'a' AND type = 'user-message'")))
+
+(test "a reply that cannot be read, on a branch left behind, stops its own session only"
+  (with-folder folder
+    (made folder)
+    (call-with-agent folder plugins
+      (lambda (agent)
+        (say agent "a" "more")
+        (move! agent "a" (said-id agent "a" "hello"))
+        (say agent "a" "other")))
+    (with-database folder
+      (lambda (c) (sqlite-execute c "UPDATE record SET body = '{' WHERE session = 'a' AND type = 'message' AND n < 8")))
+    (call-with-agent folder plugins
+      (lambda (agent)
+        (let ([refused? (lambda (thunk) (check-equal? 'unreadable (call-refused thunk)))])
+          (refused? (lambda () (send! agent "a" "x")))
+          (refused? (lambda () (fork-session! agent "a")))
+          (refused? (lambda () (session-tree agent "a"))))
+        (say agent "b" "again")
+        (delete-session! agent "a")
+        (check-equal? 1 (length (list-sessions agent)))))))
+
+(test "what a session that cannot be read had begun is kept for when it can"
+  (with-folder folder
+    (made folder)
+    (with-database folder (lambda (c) (sqlite-execute c "UPDATE record SET body = '{' WHERE session = 'a' AND type = 'turn-ended'")))
+    (ensure-folder! (path-join folder "data/calls/a/c1"))
+    (ensure-folder! (path-join folder "data/calls/b/c1"))
+    (call-with-agent folder plugins
+      (lambda (agent) (check-equal? '("a") (directory-list (path-join folder "data/calls")))))))
+
+(test "a folder whose agent could not be opened is free for the next"
+  (with-folder folder
+    (made folder)
+    (for-each
+      (lambda (table)
+        (with-database folder (lambda (c) (sqlite-execute-script c (format "ALTER TABLE ~a RENAME TO away" table))))
+        (check-raises (lambda (c) (not (contains? (condition-text c) "another agent"))) (open-agent (path-join folder "data") plugins))
+        (with-database folder (lambda (c) (sqlite-execute-script c (format "ALTER TABLE away RENAME TO ~a" table)))))
+      '("meta" "session" "session"))
+    (call-with-agent folder plugins (lambda (agent) (check-equal? 2 (length (list-sessions agent)))))))
 
 (define (set-room! agent pages)
   (call-with-changes (storage (agent-store agent))
@@ -204,6 +246,29 @@
       (for-each (lambda (f) (delete-file (path-join data "files" f))) (directory-list (path-join data "files")))
       (let ([back (parts->content data (parts-of content))])
         (check-equal? "(the image is no longer there)" (text-content (cadr back)))))))
+
+(test "files that another database names are kept while it is put aside"
+  (with-folder folder
+    (define (kept) (length (directory-list (path-join folder "data/files"))))
+    (define (aside) (path-join folder "aside"))
+    (define (move-database! from to)
+      (for-each (lambda (end) (when (file-exists? (string-append from end)) (rename-file (string-append from end) (string-append to end))))
+        '("" "-wal" "-shm")))
+    (call-with-agent folder plugins
+      (lambda (agent)
+        (create-session! agent folder '() "s")
+        (say agent "s" (list (make-image "image/png" (tiny-png 9))))))
+    (move-database! (database folder) (aside))
+    ;; Times are in seconds.
+    (pause! 1100)
+    (call-with-agent folder plugins (lambda (agent) (create-session! agent folder '() "new")))
+    (check-equal? 1 (kept))
+    (call-with-agent folder plugins (lambda (agent) (void)))
+    (check-equal? 1 (kept))
+    (delete-file (database folder))
+    (move-database! (aside) (database folder))
+    (call-with-agent folder plugins (lambda (agent) (check-equal? "ok <image>" (string-append (last-reply agent "s") "<image>"))))
+    (check-equal? 1 (kept))))
 
 (test "bytes of every length come through"
   (with-folder folder

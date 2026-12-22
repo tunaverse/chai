@@ -1,6 +1,6 @@
 (library (agent system)
   (export random-id seconds-now milliseconds-now monotonic-milliseconds pause! deadline-after
-    boot-id lock-file! path-join ensure-folder! remove-tree! sync-folder!)
+    boot-id lock-file! absolute-path? path-join ensure-folder! remove-tree! sync-folder!)
   (import (chezscheme) (host))
 
   (define c-getentropy
@@ -66,6 +66,10 @@
       (if (fx= 0 (c-flock fd lock-exclusive-nonblocking))
           port
           (begin (close-port port) #f))))
+
+  ;; Chez's own is true of "~/x", which the system takes for a relative one.
+  (define (absolute-path? path)
+    (and (string? path) (> (string-length path) 0) (char=? (string-ref path 0) #\/)))
 
   (define (path-join first . rest)
     (fold-left (lambda (whole part) (string-append whole "/" part)) first rest))

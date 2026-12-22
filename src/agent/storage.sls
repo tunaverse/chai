@@ -53,7 +53,8 @@
       session TEXT NOT NULL,
       record TEXT NOT NULL,
       PRIMARY KEY(name, session, record)) STRICT, WITHOUT ROWID;
-    CREATE INDEX file_use_session ON file_use(session);")
+    CREATE INDEX file_use_session ON file_use(session);
+    INSERT INTO meta VALUES ('made', unixepoch());")
 
   ;; Each takes the database from the version that is its place here to the
   ;; next.
@@ -130,6 +131,10 @@
   ;; A connection reads one snapshot for as long as any of its queries is
   ;; unfinished, so two threads that shared one could miss a committed record.
   (define (rows from sql . arguments)
+    (guard (c [(and (sqlite-error? c) (= (primary-code c) wrong))
+               (refuse 'unreadable (format "a record cannot be read: ~a" (condition-text c)))])
+      (rows-of from sql arguments)))
+  (define (rows-of from sql arguments)
     (if (storage? from)
         (let ([connection (take-reader! from)])
           (guard (c [#t (sqlite-close connection) (raise c)])
@@ -143,6 +148,8 @@
   (define (first-value from sql . arguments)
     (let ([row (apply first-row from sql arguments)]) (and row (vector-ref row 0))))
 
+  ;; What a query that is known to work gives when JSON in a record is not.
+  (define wrong 1)
   (define busy 5) (define interrupted 8) (define failed-disk 10) (define corrupt 11) (define full 13)
   (define cannot-open 14)
 
@@ -175,7 +182,8 @@
       (rows from "SELECT id FROM session WHERE parent = ?" session)))
 
   ;; Without reading the rest of a session whose last record leaves nothing
-  ;; to do. A label can come at any moment, so it says nothing of that.
+  ;; to do. A label can come at any moment, so it says nothing of that. One
+  ;; whose last record is no JSON is among them, as nothing is known of it.
   (define (unfinished-sessions from)
     (map (lambda (row) (vector-ref row 0))
       (rows from
@@ -183,7 +191,8 @@
          JOIN record r ON r.session = s.id AND r.n =
            (SELECT n FROM record WHERE session = s.id AND type <> 'label' ORDER BY n DESC LIMIT 1)
          WHERE NOT (r.type = 'created'
-           OR (r.type IN ('turn-ended', 'moved', 'forked') AND json_extract(r.body, '$.waiting') = '[]'))")))
+           OR (r.type IN ('turn-ended', 'moved', 'forked') 
+             AND CASE WHEN json_valid(r.body) THEN json_extract(r.body, '$.waiting') END IS '[]'))")))
 
   (define (insert-session! changes session time)
     (sqlite-execute changes "INSERT INTO session(id, created, active, about) VALUES (?1, ?2, ?2, '{}')"
@@ -246,14 +255,15 @@
   (define (stored-session-facts from session to)
     (rows from
       "SELECT n, id, parent, type, version, time,
-         CASE WHEN type IN ('message', 'message-abandoned')
+         CASE WHEN type IN ('tool-started', 'instruction', 'tools-changed', 'effort-changed', 'request',
+                            'answer', 'plugin-data') THEN '{}'
+              WHEN NOT json_valid(body) THEN body
+              WHEN type IN ('message', 'message-abandoned')
                 THEN json_object('reply', json_object('usage', json_extract(body, '$.reply.usage'),
                                                       'cost', json_extract(body, '$.reply.cost')))
               WHEN type IN ('context-opened', 'moved')
                 THEN json_object('usage', json_extract(body, '$.usage'), 'cost', json_extract(body, '$.cost'))
               WHEN type = 'tool-result' THEN json_object('spent', json_extract(body, '$.spent'))
-              WHEN type IN ('tool-started', 'instruction', 'tools-changed', 'effort-changed', 'request',
-                            'answer', 'plugin-data') THEN '{}'
               ELSE body END
        FROM record WHERE session = ? AND n < ? ORDER BY n"
       session to))

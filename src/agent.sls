@@ -42,7 +42,7 @@
   ;; ADD-PLUGINS calls register-provider! and its like. When it raises,
   ;; nothing has been opened.
   (define (open-agent folder add-plugins)
-    (check 'open-agent "a path" (and (string? folder) (path-absolute? folder)) folder)
+    (check 'open-agent "a path" (absolute-path? folder) folder)
     (check 'open-agent "a procedure" (procedure? add-plugins) add-plugins)
     (let ([registry (make-registry)])
       (call-with-registry registry add-plugins)
@@ -74,7 +74,7 @@
       [(agent path) (serve-agent! agent path #f)]
       [(agent path idle-limit)
        (check-agent 'serve-agent! agent)
-       (check 'serve-agent! "an absolute path" (and (string? path) (path-absolute? path)) path)
+       (check 'serve-agent! "an absolute path" (absolute-path? path) path)
        (check-or-false 'serve-agent! "a number of milliseconds" count? idle-limit)
        (serve agent path idle-limit)]))
 
@@ -112,7 +112,7 @@
       [(agent folder settings) (create-session! agent folder settings (random-id))]
       [(agent folder settings id)
        (check-agent 'create-session! agent)
-       (check 'create-session! "an absolute path" (and (string? folder) (path-absolute? folder)) folder)
+       (check 'create-session! "an absolute path" (absolute-path? folder) folder)
        (check-session-id 'create-session! id)
        (let ([settings (checked-settings 'create-session! agent settings)])
          (create! agent id folder settings '())

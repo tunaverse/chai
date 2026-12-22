@@ -254,9 +254,7 @@
                (sessions agent (or (optional-count params "limit") most-sessions) (json-ref before "active")
                  (json-ref before "session"))))))]
       [("create")
-       (let ([folder
-              (param params "folder" "an absolute path"
-                (lambda (f) (and (string? f) (path-absolute? f))))])
+       (let ([folder (param params "folder" "an absolute path" absolute-path?)])
          (create! agent (new-session "session") folder (settings) (given-environment params))
          (object))]
       [("delete") (delete! agent (text params "session")) (object)]

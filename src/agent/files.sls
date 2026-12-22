@@ -2,7 +2,7 @@
 ;;; contents, so that a fork can share it and one sent twice is kept once.
 (library (agent files)
   (export content->parts parts->content given->content bounded-parts
-    files-folder make-files-folder! write-files! delete-files! kept-files work-folder remove-work-folder!)
+    files-folder make-files-folder! write-files! delete-files! files-since work-folder remove-work-folder!)
   (import (chezscheme) (digest) (host) (ai) (agent json) (agent system))
 
   (define (files-folder folder) (path-join folder "files"))
@@ -202,5 +202,7 @@
         (let ([path (file-path folder name)]) (when (file-exists? path) (delete-file path))))
       names))
 
-  (define (kept-files folder)
-    (directory-list (files-folder folder))))
+  (define (files-since folder seconds)
+    (filter
+      (lambda (name) (>= (time-second (file-modification-time (file-path folder name))) seconds))
+      (directory-list (files-folder folder)))))

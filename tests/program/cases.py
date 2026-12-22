@@ -306,6 +306,43 @@ def a_missing_command_folder(a):
     good(a)
 
 
+def restarted_machine(a):
+    """What the agent finds after the machine was started again."""
+    for g in groups(a):
+        os.killpg(g, signal.SIGKILL)
+    db = sqlite3.connect(a.data + "/sessions.db", isolation_level=None)
+    db.execute("UPDATE meta SET value = 'another' WHERE key = 'boot'")
+    db.close()
+
+
+@case
+def a_kill_in_the_first_start_after_a_reboot(a):
+    if not os.path.exists(DIE):
+        return "only on Linux"
+    names = ["s", "t"]
+    for save in range(1, 7):
+        shutil.rmtree(a.data, ignore_errors=True)
+        a.serve()
+        c = a.client()
+        for n in names:
+            v = open_session(a, c, n)
+            c.call("send", session=n, text=script("m" + n, delay=0.05, words=60))
+        wait_for(lambda: all("model-started" in kinds(a.records(n)) for n in names))
+        a.kill()
+        restarted_machine(a)
+        a.serve(die_at="fdatasync:after:%d" % save, wait=False)
+        time.sleep(0.5)
+        a.kill()
+        a.serve()
+        c = a.client()
+        time.sleep(0.2)
+        for n in names:
+            state = c.call("state", session=n)
+            assert state["activity"] == "waiting" and "restarted" in state["reason"], (save, n, state["activity"], state.get("reason"))
+            assert kinds(a.records(n)).count("model-started") == 1, (save, n)
+        a.kill()
+
+
 def dies_at(a, die_at, text):
     """Runs the program until it ends at a system call, and gives what a client had seen, or None when it did not end."""
     a.serve(die_at=die_at)
@@ -552,6 +589,7 @@ def what_is_asked_wrongly(a):
     refused(-32601, c, "dance")
     refused(-32602, c, "create", session="../x", folder=a.work)
     refused(-32602, c, "create", session="s", folder="here")
+    refused(-32602, c, "create", session="s", folder="~/work")
     assert "no such folder" in refused(-32603, c, "create", session="s", folder="/no/such")
     refused(-32602, c, "create", session="s", folder=a.work, settings={"provider": "nobody"})
     refused(-32602, c, "create", session="s", folder=a.work, environment={"A": 1})

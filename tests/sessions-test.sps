@@ -207,6 +207,15 @@
       (delete-session! agent s)
       (eventually "it is gone" (lambda () (equal? '("s") (seen 'deleted)))))))
 
+(test "a folder is given by its whole path, and ~ does not begin one"
+  (with-script (script agent s) '() ()
+    (for-each
+      (lambda (path)
+        (check-raises assertion-violation? (create-session! agent path))
+        (check-raises assertion-violation? (serve-agent! agent path))
+        (check-raises assertion-violation? (open-agent path void)))
+      '("~/x" "~" "x" ""))))
+
 ;;; ---------------------------------------------------------------- serving
 
 (define (serve-in-thread agent path limit)
