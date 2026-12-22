@@ -63,6 +63,8 @@ FAULTS = [
     ("the model is not told that files stayed", "tree.sls",
      "(define changed? (changed-after? (storage store) session (state-end branch)))", "(define changed? #f)",
      ["tree"]),
+    ("a call that has just ended is asked what became of it", "calls.sls",
+     "(when (as-it-was? agent session c)\n            (let", "(when #t\n            (let", ["tools"]),
     ("a crash looks like a clean stop", "opening.sls",
      '[else "crash"]', '[else "stop"]', ["recovery"]),
     ("a session whose last record is a label is taken for finished", "storage.sls",

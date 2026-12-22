@@ -1,6 +1,7 @@
 (import (chezscheme) (test) (support) (scripted) (ai) (agent) (agent plugin)
   (only (ai format) request-messages) (only (agent system) pause! path-join)
-  (only (agent engine) hook-limit))
+  (only (agent engine) hook-limit state-of)
+  (only (agent state) state-calls call-state-status) (agent calls))
 
 (define echo (tool "echo" (lambda (call) (done (or (call-argument call "text") "nothing")))))
 
@@ -269,6 +270,27 @@
        (lambda (call data) (done (format "settled ~a" (get data "n"))))))
     (say agent s "go")
     (check-equal? '(("settles" "done" "settled 1")) (results agent s))))
+
+;; The session's thread can have read its state just before a call ended.
+(test "a call that has its result is neither asked what became of it nor told to end"
+  (let ([asked '()] [earlier #f] [agent-of #f])
+    (define (note what) (lambda (call data) (set! asked (cons what asked)) (done "again")))
+    (with-script (script agent s) '(("go" ((call "quick")) "end"))
+      ((tool "quick"
+         (lambda (call)
+           (intend! call '())
+           (set! earlier (state-of agent-of "s"))
+           (done "once"))
+         (note 'settled) (note 'cancelled)))
+      (set! agent-of agent)
+      (say agent s "go")
+      (let ([c (car (state-calls earlier))])
+        (check-equal? 'started (call-state-status c))
+        (start-call! agent s earlier c 'settle)
+        (cancel-call! agent s earlier c)
+        (pause! 100)
+        (check-equal? '() asked)
+        (check-equal? '("done") (outcomes agent s))))))
 
 (test "live output is shown until the result is saved"
   (define-gate open! wait-at)

@@ -180,9 +180,9 @@
       (unless (valid? value) (wrong-param (format "~a must be ~a" name what)))
       value))
   (define (text params name) (param params name "a string" string?))
-  (define (text? params name)
+  (define (optional-text params name)
     (param params name "a string" (lambda (value) (or (not value) (string? value)))))
-  (define (count? params name)
+  (define (optional-count params name)
     (param params name "a whole number"
       (lambda (value) (or (not value) (and (fixnum? value) (fx>= value 0))))))
   (define (name-and-values params name)
@@ -190,7 +190,7 @@
 
   (define (greet! server client params)
     (define agent (server-agent server))
-    (define instance (text? params "instance"))
+    (define instance (optional-text params "instance"))
     (define about (object (field "protocol" protocol-version) (field "pid" (own-pid))))
     (unless (eqv? (json-ref params "protocol") protocol-version)
       (rpc-refuse other-protocol-code (format "the agent speaks version ~a of the protocol" protocol-version)
@@ -228,8 +228,8 @@
         (unless (stored-session-exists? (storage store) id)
           (refuse 'no-session "there is no such session" id))
         id))
-    (define request (text? params "request"))
-    (define (author) (or (text? params "author") "user"))
+    (define request (optional-text params "request"))
+    (define (author) (or (optional-text params "author") "user"))
     (define (new-session name)
       (param params name "an id for a session: letters, digits, dots, - and _" session-id?))
     (define (settings)
@@ -251,7 +251,7 @@
          (object
            (field "sessions"
              (list->vector
-               (sessions agent (or (count? params "limit") most-sessions) (json-ref before "active")
+               (sessions agent (or (optional-count params "limit") most-sessions) (json-ref before "active")
                  (json-ref before "session"))))))]
       [("create")
        (let ([folder
@@ -265,7 +265,7 @@
       [("history")
        (call-with-values
          (lambda ()
-           (history-of agent (session) (text? params "end") (or (count? params "limit") page)))
+           (history-of agent (session) (optional-text params "end") (or (optional-count params "limit") page)))
          records->json)]
       [("watch") (watch! agent client (session) params records->json)]
       [("unwatch")
@@ -275,7 +275,7 @@
              (remp (lambda (entry) (string=? (car entry) id)) (client-watches client))))
          (object))]
       [("send")
-       (let ([mode (or (text? params "mode") "follow-up")])
+       (let ([mode (or (optional-text params "mode") "follow-up")])
          (unless (member mode '("steer" "follow-up")) (wrong-param "mode must be steer or follow-up"))
          (place->json (send-message! agent (session) (content) mode (author) request)))]
       [("take-back")
@@ -288,25 +288,25 @@
       [("answer")
        (place->json
          (answer-request! agent (session) (text params "id") (text params "value")
-           (text? params "words") (author) request))]
+           (optional-text params "words") (author) request))]
       [("settings") (place->json (change! agent (session) (settings) request))]
       [("compact") (place->json (ask-for-context! agent (session) "summary" request))]
       [("reload") (place->json (ask-for-context! agent (session) "reload" request))]
       [("move")
        (let-values ([(moved messages)
                      (move-to! agent (session) (text params "to") (text params "from")
-                       (and (json-ref params "summary") (or (text? params "instructions") #t)) request)])
+                       (and (json-ref params "summary") (or (optional-text params "instructions") #t)) request)])
          (object (field "moved" (symbol->string moved)) (field "messages" (places->json messages))))]
       [("fork")
        (object
          (field "messages"
-           (places->json (fork! agent (session) (text? params "at") (new-session "to")))))]
+           (places->json (fork! agent (session) (optional-text params "at") (new-session "to")))))]
       [("label")
        (place->json
-         (label-record! agent (session) (text params "id") (text? params "text") request))]
+         (label-record! agent (session) (text params "id") (optional-text params "text") request))]
       [("offer-tools") (offer-tools! agent client (session) params)]
       [("tool-result")
-       (let* ([kind (or (text? params "outcome") "done")]
+       (let* ([kind (or (optional-text params "outcome") "done")]
               [outcome
                (begin
                  (unless (member kind '("done" "failed" "not-run"))
@@ -330,12 +330,12 @@
           (wrong-param "environment must be an object of strings"))))
 
   (define (watch! agent client session params records->json)
-    (define last (count? params "last"))
+    (define last (optional-count params "last"))
     (define state (state-of agent session))
     (define watch
       (if last
           (make-watch agent session (state-n state))
-          (watch-from agent session (or (count? params "after") 0) (text? params "id"))))
+          (watch-from agent session (or (optional-count params "after") 0) (optional-text params "id"))))
     (define from (field "from" (watch-place watch)))
     (define reply
       (if last

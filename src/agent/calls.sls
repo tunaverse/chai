@@ -35,6 +35,10 @@
     (let* ([state (state-of agent session)] [c (find-call state id)])
       (and c (not (call-state-done? c)) (cons state c))))
 
+  (define (as-it-was? agent session c)
+    (let ([now (current agent session (call-state-id c))])
+      (and now (eq? (call-state-status (cdr now)) (call-state-status c)))))
+
   (define (ended-or-cancelled? agent session id)
     (let ([now (current agent session id)]) (or (not now) (state-cancelled? (car now)))))
 
@@ -72,14 +76,16 @@
              (loop)])))))
 
   ;; HOW: check, start or settle. All of it is on a thread of its own, unless
-  ;; one is at it already.
+  ;; one is at it already. That one may have ended since STATE was read, and
+  ;; the call's locks be another's by now.
   (define (start-call! agent session state c how)
     (define id (call-state-id c))
     (when (begin-call! agent session id)
       (start-thread
         (lambda ()
-          (let ([outcome (outcome-of agent session state c how)])
-            (when outcome (finish-call! agent session c outcome))))
+          (when (as-it-was? agent session c)
+            (let ([outcome (outcome-of agent session state c how)])
+              (when outcome (finish-call! agent session c outcome)))))
         (lambda (c)
           (when (and c (not (session-gone? c))) (report id c))
           (end-call! agent session id)))))
@@ -249,7 +255,7 @@
     (when (begin-cancel! agent session id)
       (start-thread
         (lambda ()
-          (when (and tool (agent-tool-cancel tool))
+          (when (and tool (agent-tool-cancel tool) (as-it-was? agent session c))
             ((agent-tool-cancel tool)
              (the-call agent session state c (services-to-cancel agent session c))
              (call-state-data c))))

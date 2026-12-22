@@ -202,6 +202,10 @@ class Agent:
         db = sqlite3.connect(os.path.join(self.data, "sessions.db"), timeout=20)
         try:
             return db.execute(sql, arguments).fetchall()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e):  # it was killed before it had made any
+                return []
+            raise
         finally:
             db.close()
 
