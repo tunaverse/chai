@@ -237,6 +237,29 @@
           (get (last-body engine (session-id other) "model-started") "model")
           (get (last-body engine (session-id other) "user-message") "label"))))))
 
+(test "a plugin changes its session's settings, and keeps Chai running"
+  (let ([release #f] [folder (new-folder)])
+    (define path (path-join folder "socket"))
+    (call-with-engine folder
+      (scripted-plugins (make-script '(("go" ((call "act")) "end")))
+        (tool "act"
+          (lambda (call)
+            (change-session-settings! (call-session call) '((name . "Mine")))
+            (set! release (keep-running!))
+            (done "x"))))
+      (lambda (engine)
+        (define why #f)
+        (create-session! engine folder '() "s")
+        (say engine "s" "go")
+        (check-equal? "Mine" (get (session-state engine "s") "settings" "name"))
+        (fork-thread (lambda () (set! why (serve-engine! engine path 100))))
+        (pause! 1500)
+        (check-equal? #f why)
+        (release)
+        (eventually "it ends" (lambda () why))
+        (check-equal? 'idle why)))
+    (remove-folder folder)))
+
 (test "a message can wait for a turn that something else begins, and a plugin's is not taken for the user's"
   (with-script (script engine s) '()
     ((hook 'request "adds"

@@ -1,7 +1,7 @@
 ;;; Settings by layer, agents, what one message has for itself, the queue, and
 ;;; when room is made.
 (import (chezscheme) (test) (support) (scripted) (json) (ai) (chai engine) (chai plugin)
-  (only (ai format) request-messages request-system request-tools request-effort)
+  (only (ai format) request-messages request-system request-tools request-cache)
   (only (chai engine system) path-join) (only (chai engine json) json-ref)
   (chai engine settings) (chai engine patterns))
 
@@ -150,6 +150,23 @@
     (change-settings! engine s '((tools . ()) (without-tools . #f)))
     (say engine s "b")
     (check (member '(tools () ("echo" "tuna_read")) (shown (last-request script))))))
+
+(test "the folder, the cache and a branch's summary are as the session has them set"
+  (with-script (script engine s) '(("go" ((call "where")) "end")) ((tool "where" (lambda (call) (done (call-folder call)))))
+    (change-settings! engine s '((folder . "/usr") (cache . long) (branch-summary . on) (compaction-instructions . "In rhyme.")))
+    (say engine s "go" "two")
+    (check-equal? '(("where" "done" "/usr")) (results engine s))
+    (check-equal? 'long (request-cache (last-request script)))
+    (let-values ([(moved messages) (move! engine s (said-id engine s "two"))]) (check-equal? 'after-summary moved))
+    (wait engine s)
+    (say engine s "three")
+    (compact! engine s)
+    (wait engine s)
+    (check (exists (lambda (r) (let ([m (car (shown r))]) (and (string? m) (contains? m "In rhyme.")))) (script-requests script)))
+    (change-settings! engine s '((cache . off) (branch-summary . #f)))
+    (say engine s "four")
+    (check-equal? #f (request-cache (last-request script)))
+    (let-values ([(moved messages) (move! engine s (said-id engine s "four"))]) (check-equal? 'now moved))))
 
 (test "a * in a pattern stands for any text"
   (for-each

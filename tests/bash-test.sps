@@ -112,6 +112,18 @@
     (check (not (file-exists? marker)))
     (remove-folder folder)))
 
+(test "a command has the time that the session gives it, unless the call says otherwise"
+  (let ([folder (new-folder)]
+        [script
+         (make-script
+           '(("go" ((call "bash" ("command" . "sleep 0.6; echo a")) (call "bash" ("command" . "sleep 0.6; echo b") ("timeout" . 5))) "end")))])
+    (call-with-engine folder (scripted-plugins script (lambda () (register-tool! bash-tool)))
+      (lambda (engine)
+        (create-session! engine folder '((command-time . 1/5)) "s")
+        (say engine "s" "go")
+        (check-equal? '("done" "failed") (sort string<? (outcomes engine "s")))))
+    (remove-folder folder)))
+
 (test "a command does not get the keys of the providers, and they are not saved with a session"
   (putenv "CHAI_TEST_KEY" "secret-1")
   (let ([folder (new-folder)]

@@ -75,8 +75,8 @@
 
   ;; What the next turn begins with, in the order in which it was sent, or ()
   ;; when nothing begins one. Follow-ups go one a turn unless the user wants
-  ;; otherwise: "then do this" must not merge with "then do that". Those with
-  ;; settings of their own never do.
+  ;; otherwise: "then do this" must not merge with "then do that". Only those
+  ;; with the same settings can go together, as a turn has one set of them.
   (define (starting-messages s)
     (define starter (find starts? (state-pending s)))
     (define others (remq starter (state-pending s)))
