@@ -11,8 +11,9 @@
   (define runner "
     printf '%-10s' $$ 1<> \"$1/pid\"
     mkdir \"$1/claim\" 2>/dev/null || exit 125
-    bash -c \"$2\" < /dev/null
-    printf '%-4s' $? 1<> \"$1/status\"")
+    folder=\"$1\"; shift
+    \"$@\" < /dev/null
+    printf '%-4s' $? 1<> \"$folder/status\"")
 
   (define (in folder name) (string-append folder "/" name))
   (define (claim folder) (in folder "claim"))
@@ -60,7 +61,7 @@
     (guard (c [(i/o-file-does-not-exist-error? c) #t])
       (call-with-port (host-open-regular-file (output folder)) lock!)))
 
-  (define (spawn! call folder command)
+  (define (spawn! call folder words)
     ;; Any other way to open it would let a command that starts at this moment
     ;; inherit it, and hold its lock.
     (let ([port (host-open-new-file (output folder) #o600 (buffer-mode none))])
@@ -68,7 +69,7 @@
         void
         (lambda ()
           (lock! port)
-          (spawn-process "/bin/sh" (list "-c" runner "sh" folder command)
+          (spawn-process "/bin/sh" (cons* "-c" runner "sh" folder words)
             (process-options [new-session #t] [directory (call-folder call)]
               [environment (call-environment call)] [stdin 'null] [stdout port]
               [stderr 'stdout])))
@@ -222,13 +223,14 @@
       [(not (and (real? timeout) (> timeout 0))) (failed "timeout must be a number of seconds")]
       [else
        (let* ([try (new-try call)] [folder (in (call-work-folder call) try)]
+              [words (wrapped-command call (list "bash" "-c" command))]
               [data (list (cons "try" try) (cons "timeout" timeout) (cons "began" (seconds-now))
                 (cons "boot" (boot-id)))])
          (prepare! folder)
          (intend! call data)
          (if (file-exists? (cancelled folder))
              (not-run "The user stopped this before it began.")
-             (wait call folder data (spawn! call folder command))))]))
+             (wait call folder data (spawn! call folder words))))]))
 
   (define (try-folder call data) (in (call-work-folder call) (cdr (assoc "try" data))))
 
@@ -264,4 +266,4 @@
           ("command" ("type" . "string") ("description" . "The command"))
           ("timeout" ("type" . "number") ("description" . "Seconds after which to stop it")))
         ("required" . #("command")))
-      start settle cancel)))
+      start settle cancel '((touches (action . bash) (commands "command"))))))

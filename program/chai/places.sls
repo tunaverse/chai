@@ -1,5 +1,5 @@
 (library (chai places)
-  (export data-folder settings-folder socket-path log-path set-variable skills-folders)
+  (export data-folder settings-folder socket-path log-path set-variable skills-folders home)
   (import (chezscheme) (digest) (host) (only (chai engine system) absolute-path?))
 
   (define (set-variable name)

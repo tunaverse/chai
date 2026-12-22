@@ -193,7 +193,7 @@ def without_a_runtime_folder(a):
 
 @case
 def an_init_that_does_not_load(a):
-    a.init("(car 1)\n(register-hook! 'call \"guard\" (lambda (call) (deny \"never\")))")
+    a.init("(car 1)\n(register-hook! 'call \"guard\" (lambda (call judged) (deny \"never\")))")
     a.serve()
     c = a.client()
     assert "init.ss did not load: car: 1 is not a pair" in c.hello["problem"], c.hello
@@ -642,6 +642,8 @@ def what_a_client_may_not_offer(a):
     refused(-32602, d, "offer-tools", session="s", tools=[LOOK, LOOK])
     refused(-32602, d, "offer-tools", session="s", tools=[{"name": "a b"}])
     refused(-32602, d, "offer-tools", session="s", tools="eval")
+    for touches in ({"paths": ["path"]}, {"action": "edit", "paths": "path"}, {"action": "edit", "files": ["path"]}, "edit"):
+        assert "touches" in refused(-32602, d, "offer-tools", session="s", tools=[dict(LOOK, touches=touches)])
     refused(2, e, "offer-tools", session="s", tools=[EVAL])
     try:
         a.client(instance="one", run="2")
@@ -852,7 +854,7 @@ def approvals_and_questions(a):
     c = a.client()
     v = open_session(a, c)
     c.call("send", session="s", text=script("m1", [tool("bash", command="echo yes >> ran #approve"), tool("bash", command="echo no >> ran #approve"),
-                                                   tool("ask", question="Which?")]))
+                                                   tool("ask", questions=[{"text": "Which?", "choices": ["red", "green"]}])]))
     until(c, v, lambda v: len(v.state["requests"]) == 3)
     a.kill()
     a.serve()
@@ -860,7 +862,7 @@ def approvals_and_questions(a):
     until(c, v, lambda v: len(v.state["requests"]) == 3 and v.state["activity"] == "waiting")
     commands = {id: p["arguments"] for r in v.records for id, p in calls_of(r).items()}
     for q in list(v.state["requests"]):
-        answer = {"answers": {"answer": "blue"}} if q["kind"] == "question" else {"value": "allow"} if "yes" in commands[q["call"]] else {"value": "deny", "words": "Not that."}
+        answer = {"answers": {"1": "blue"}} if q["kind"] == "question" else {"value": "allow"} if "yes" in commands[q["call"]] else {"value": "deny", "words": "Not that."}
         c.call("answer", session="s", id=q["id"], **answer)
         refused(3, c, "answer", session="s", id=q["id"], value="allow")
     until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
@@ -901,6 +903,7 @@ def what_agents_files_say_reaches_the_model(a):
     open(a.work + "/.agents/skills/deploy/SKILL.md", "w").write("---\nname: deploy\ndescription: How to deploy\n---\nRun it.\n")
     a.serve()
     c = a.client()
+    assert c.call("trust", folder=a.work, trusted=True) == {"trusted": True}
     v = open_session(a, c)
     turn(c, v, "s", script("m1"))
     prompts = lambda: ["\n".join(s["text"] for s in r["body"]["sections"]) for r in v.records if r["type"] == "context-opened"]
@@ -935,6 +938,116 @@ def one_of_what_waits(a):
     good(a)
 
 
+def answer(c, session, request, value, **k):
+    c.call("answer", session=session, id=request["id"], value=value, **k)
+
+
+@case
+def answers_that_last(a):
+    """Yes for this session and for always, to questions that outlive Chai, and what a client's tool touches."""
+    a.init('(set-default-settings! \'((mode . ask) (rules (edit "*.lock" deny) (bash "git push*" ask))))')
+    a.serve()
+    c = a.client(instance="editor", run="1")
+    v = open_session(a, c)
+    editor = dict(EVAL, name="change", touches={"action": "edit", "paths": ["file"]})
+    c.call("offer-tools", session="s", tools=[editor])
+    c.call("send", session="s", text=script("m1", [tool("bash", command="echo a >> ran && echo b >> ran2")]))
+    until(c, v, lambda v: v.state["requests"])
+    a.kill()
+    a.serve()
+    c = again(a, v, instance="editor", run="1")
+    until(c, v, lambda v: v.state["requests"])
+    [q] = v.state["requests"]
+    assert q["kind"] == "approval" and q["action"] == "bash" and q["resources"] == ["echo a >> ran", "echo b >> ran2"] and "proposed" not in q, q
+    refused(3, c, "answer", session="s", id=q["id"], value="allow", scope="always")
+    answer(c, "s", q, "allow", scope="session")
+    until(c, v, idle)
+    turn(c, v, "s", script("m2", [tool("bash", command="echo a >> ran && echo b >> ran2")]))
+    assert open(a.work + "/ran").read() == "a\na\n"
+    c.call("send", session="s", text=script("m3", [tool("bash", command="mkdir made")]))
+    until(c, v, lambda v: v.state["requests"])
+    a.kill()
+    a.serve()
+    c = again(a, v, instance="editor", run="1")
+    until(c, v, lambda v: v.state["requests"])
+    [q] = v.state["requests"]
+    assert q["proposed"] == {"folder": a.work, "rules": [{"action": "bash", "pattern": "mkdir *", "effect": "allow"}]}, q
+    answer(c, "s", q, "allow", scope="always")
+    until(c, v, idle)
+    assert '"%s":\n  "bash mkdir *": allow\n' % a.work in open(a.settings + "/allowed.rules").read()
+    a.kill()
+    a.serve()
+    c = again(a, v, instance="editor", run="1")
+    until(c, v, idle)
+    turn(c, v, "s", script("m4", [tool("bash", command="mkdir made2")]))
+    [started] = [r for r in v.records if r["type"] == "tool-started" and "rule" in r["body"]]
+    assert started["body"]["rule"] == {"action": "bash", "pattern": "mkdir *", "effect": "allow", "from": "allowed.rules"}
+    assert os.path.isdir(a.work + "/made2")
+    # The client's tool never sees a call that a rule forbids.
+    turn(c, v, "s", script("m5", [tool("change", file="x.lock")]))
+    assert results(v.records)[-1][1] == "denied" and '"edit *.lock" of your settings' in results(v.records)[-1][2]
+    c.call("send", session="s", text=script("m6", [tool("change", file="x"), tool("bash", command="git push")]))
+    until(c, v, lambda v: len(v.state["requests"]) == 2)
+    ask = {q["action"]: q for q in v.state["requests"]}
+    assert ask["edit"]["resources"] == [a.work + "/x"] and ask["edit"]["patterns"] == [a.work + "/*"]
+    assert ask["bash"]["rule"]["from"] == "your settings" and "proposed" not in ask["bash"]
+    answer(c, "s", ask["edit"], "stop")
+    until(c, v, idle)
+    assert {r[1] for r in results(v.records)[-2:]} == {"cancelled"}
+    good(a)
+
+
+@case
+def a_project_that_is_trusted(a):
+    os.makedirs(a.work + "/.chai/agents")
+    open(a.work + "/.chai/agents/tester.md", "w").write("---\ndescription: Tests\ntools: [read]\n---\nTest it.\n")
+    open(a.work + "/.chai/init.ss", "w").write('(register-tool! (make-agent-tool "local" "Of here" \'(("type" . "object")) (lambda (call) (done "local"))))')
+    a.serve()
+    c = a.client()
+    names = lambda **k: {x["name"] for x in c.call("agents", **k)["agents"]}
+    assert names() == names(folder=a.work) == {"chai", "plan", "explore"}
+    assert [m["name"] for m in c.call("modes")["modes"]] == ["allow", "ask", "read-only"]
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", [tool("local")]))
+    until(c, v, lambda v: v.state["requests"] and v.state["queue"])
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: v.state["requests"] and v.state["activity"] == "waiting" and v.state["reason"] == "trust")
+    assert "model-started" not in kinds(v.records)
+    answer(c, "s", v.state["requests"][0], "allow")
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert results(v.records) == [("local", "done", "local")]
+    assert names(folder=a.work) == names(session="s") == names() | {"tester"}
+    c.call("create", session="t", folder=a.work, settings={"agent": "tester"})
+    assert c.call("state", session="t")["settings"]["tools"] == ["read"]
+    refused(-32602, c, "create", session="u", folder=a.base, settings={"agent": "tester"})
+    # Taken back, it counts no more; the session keeps the agent that it has.
+    assert c.call("trust", folder=a.work, trusted=False) == {"trusted": False}
+    assert "tester" not in names(session="s") and c.call("state", session="t")["agent"] == "tester"
+    turn(c, v, "s", script("m2", [tool("local")]))
+    assert results(v.records)[-1][1] == "not-run"
+    good(a)
+
+
+@case
+def switching_agents(a):
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("bash", command="echo a >> ran")]))
+    assert v.state["agent"] == "chai"
+    c.call("settings", session="s", settings={"agent": "plan"})
+    turn(c, v, "s", script("m2", [tool("bash", command="echo b >> ran"), tool("ls")]))
+    assert sorted(r[:2] for r in results(v.records)[1:]) == [("bash", "not-run"), ("ls", "done")]
+    c.call("settings", session="s", settings={"agent": "chai"})
+    turn(c, v, "s", script("m3", [tool("bash", command="echo c >> ran")]))
+    assert open(a.work + "/ran").read() == "a\nc\n" and kinds(v.records).count("context-opened") == 1
+    [told, withdrawn] = [r["body"] for r in v.records if r["type"] == "instruction"]
+    assert told["section"] == withdrawn["section"] == "agent" and "reads" in told and "reads" not in withdrawn, (told, withdrawn)
+    good(a)
+
+
 @case
 def the_list_of_sessions_is_watched(a):
     a.serve()
@@ -954,7 +1067,7 @@ def the_list_of_sessions_is_watched(a):
     c.call("settings", session="s", settings={"metadata": {"yours": 2}, "name": "N"})
     entry = listed("s", lambda e: e.get("name") == "N")
     assert entry["metadata"] == {"mine": 1, "yours": 2} and entry["folder"] == a.work and entry["activity"] == "idle"
-    c.call("send", session="s", text=script("m1", [tool("ask", question="Which?")]))
+    c.call("send", session="s", text=script("m1", [tool("ask", questions=[{"text": "Which?", "choices": ["red", "green"]}])]))
     assert listed("s", lambda e: e["activity"] == "waiting")["reason"] == "question"
     assert {e["session"]: e["activity"] for e in c.call("list")["sessions"]} == {"s": "waiting", "old": "idle"}
     c.call("cancel", session="s", turn=1)
@@ -982,7 +1095,8 @@ def agents_and_a_plugins_own_methods(a):
 (register-method! "fails" (lambda (params) (car 1)))""")
     a.serve()
     c, d = a.client(), a.client()
-    assert c.call("agents") == {"agents": [{"name": "plan", "description": "Only plans"}]}
+    agents = {x["name"]: x for x in c.call("agents")["agents"]}
+    assert set(agents) == {"chai", "plan", "explore"} and agents["plan"] == {"name": "plan", "description": "Only plans"}, agents
     assert c.call("count", n=2) == {"n": 3}
     assert d.note(10) == {"jsonrpc": "2.0", "method": "event", "params": {"name": "counted", "value": 1}}
     refused(-32603, c, "fails")

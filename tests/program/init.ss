@@ -43,9 +43,9 @@
       (and (<= (+ i m) n) (or (string=? (substring text i (+ i m)) part) (loop (+ i 1)))))))
 
 (register-hook! 'call "approval"
-  (lambda (call)
+  (lambda (call judged)
     (let ([command (call-argument call "command")])
-      (if (and (string? command) (contains? command "#approve")) (ask "May this run?") allow))))
+      (if (and (string? command) (contains? command "#approve")) (ask "May this run?") #f))))
 
 ;; Adds a line to a ledger once, whatever is killed when: the line holds the
 ;; call's name, so the ledger itself says whether it was added.

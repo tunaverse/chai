@@ -92,8 +92,8 @@ class Trial:
         if kind == "eval":
             return tool("eval", token=t)
         if kind == "ask":
-            return tool("ask", question="Which?")
-        if kind == "subagent" and depth < 2:
+            return tool("ask", questions=[{"text": "Which?"}])
+        if kind == "subagent" and depth < 1:
             return tool("subagent", task=script(token(), *self.steps(depth + 1)))
         if kind == "missing":
             return tool("nothing", x=1)
@@ -181,7 +181,7 @@ class Trial:
             if (s, q["id"]) not in self.answered:
                 self.answered.add((s, q["id"]))
                 self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(),
-                                                   **({"value": random.choice(["allow", "allow", "deny"])} if q["kind"] == "approval" else {"answers": {"answer": "blue"}}))))
+                                                   **({"value": random.choice(["allow", "allow", "deny"])} if q["kind"] == "approval" else {"answers": {"1": "blue"}}))))
         why = state.get("reason", "")
         if ("restarted" in why or "crashed" in why) and s in self.views and len(self.views) > 2 and random.random() < 0.3:
             self.outbox.append(("delete", dict(session=s)))

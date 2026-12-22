@@ -4,27 +4,12 @@
 ;;; comes after a crash how far it got.
 (library (chai tools files)
   (export read-tool write-tool edit-tool)
-  (import (chezscheme) (digest) (host) (chai plugin))
-
-  ;; As the session's commands would find it.
-  (define (home call)
-    (cond
-      [(assoc "HOME" (call-environment call)) => cdr]
-      [else (or (host-user-home) (error 'path "you have no home folder"))]))
-
-  ;; Chez's path-absolute? is true of "~/x", which nothing below it expands.
-  (define (absolute call path)
-    (define n (string-length path))
-    (cond
-      [(char=? (string-ref path 0) #\/) path]
-      [(and (char=? (string-ref path 0) #\~) (or (= n 1) (char=? (string-ref path 1) #\/)))
-       (string-append (home call) (substring path 1 n))]
-      [else (string-append (call-folder call) "/" path)]))
+  (import (chezscheme) (digest) (host) (chai plugin) (chai paths))
 
   (define (given-path call)
     (let ([path (call-argument call "path")])
       (unless (and (string? path) (not (string=? path ""))) (error 'path "path must be a string"))
-      (absolute call path)))
+      (expanded-path path (call-folder call) (home-of (call-environment call)))))
 
   ;; The file itself, behind any links, or where it would be made. Two names
   ;; of one file must give one lock.
@@ -242,12 +227,6 @@
 
   (define (kept call name) (string-append (call-work-folder call) "/" name))
 
-  (define (make-parents! path)
-    (let ([folder (path-parent path)])
-      (unless (file-directory? folder)
-        (make-parents! folder)
-        (guard (c [(file-directory? folder) (void)]) (mkdir folder)))))
-
   (define (written path details)
     (done (format "~a is written." path) (cons (cons "path" path) details)))
 
@@ -280,7 +259,7 @@
              (failed (format "~a was changed by something else just now. Read it again." path)))
            (define (replace!)
              (intend! call (data (cons "temporary" temporary)))
-             (make-parents! path)
+             (make-folder! (path-parent path))
              (write-new! temporary after (if before #o600 #o666))
              (cond
                [(and before (not (take-owner! temporary stat)))
@@ -445,14 +424,17 @@
     (make-agent-tool "read" "Reads a text file, up to 2000 lines at a time."
       (schema '("path") path-property '("from" "integer" "The number of the first line, from 1")
         '("lines" "integer" "How many lines"))
-      read-file #f #f '(reads-only)))
+      read-file #f #f '(reads-only (touches (action . read) (paths "path")))))
+  ;; To write a file is to edit it, or a rule against edits would let it
+  ;; through.
+  (define touches-a-file '((touches (action . edit) (paths "path"))))
   (define write-tool
     (make-agent-tool "write" "Writes a whole text file, and the folders it is in. To change a part of one, use edit."
       (schema '("path" "content") path-property '("content" "string" "All of the file"))
-      write-file settle))
+      write-file settle #f touches-a-file))
   (define edit-tool
     (make-agent-tool "edit" "Replaces text that is in a file exactly once."
       (schema '("path" "old" "new") path-property
         '("old" "string" "The text there now, with enough around it to be found only once")
         '("new" "string" "The text to put in its place"))
-      edit-file settle)))
+      edit-file settle #f touches-a-file)))

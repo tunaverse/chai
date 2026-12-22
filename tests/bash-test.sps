@@ -103,9 +103,9 @@
   (let* ([folder (new-folder)] [marker (path-join folder "ran")])
     (define call
       (make-call "c" "bash" (list (cons "command" (format "sleep 2; echo x > '~a'" marker)) (cons "timeout" 10))
-        (make-session #f "s" (work-folder-of folder)) '(("PATH" . "/usr/bin:/bin"))
+        (make-session #f "s" (work-folder-of folder)) '(("PATH" . "/usr/bin:/bin")) '()
         (make-services (lambda (data) ((agent-tool-cancel bash-tool) call data)) void (lambda (text) (void)) void
-          (lambda () #f) (lambda () folder))))
+          (lambda () #f) (lambda () folder) (lambda (call words) words))))
     (let ([ms (took (lambda () (check (not (eq? 'done (outcome-kind ((agent-tool-start bash-tool) call)))))))])
       (check (< ms 1500)))
     (pause! 2200)
@@ -144,4 +144,17 @@
             (check (not (contains? out "secret"))))
           (change-settings! engine s given)
           (check-equal? '#t (for-all (lambda (r) (not (contains? (format "~s" r) "secret"))) (records engine s))))))
+    (remove-folder folder)))
+
+(test "a registered environment wraps what a command runs in"
+  (let ([folder (new-folder)] [script (make-script '(("go" ((call "bash" ("command" . "echo $GREETING \"$0\""))) "end")))])
+    (call-with-engine folder
+      (scripted-plugins script
+        (lambda ()
+          (register-tool! bash-tool)
+          (register-environment! "greets" (lambda (call words) (cons* "env" "GREETING=hello" words)))))
+      (lambda (engine)
+        (create-session! engine folder '() "s")
+        (say engine "s" "go")
+        (check-equal? '(("bash" "done" "hello bash\n")) (results engine "s"))))
     (remove-folder folder)))

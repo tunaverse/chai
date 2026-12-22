@@ -137,7 +137,8 @@ class Chai:
     """The program with folders of its own; SERVE runs it here, and COMMAND as its user would."""
 
     def __init__(self, faults=0, delay=0.002, init=None, base=None, wrap=(), **environment):
-        self.base = base or tempfile.mkdtemp(prefix="chai-", dir="/tmp")
+        # Not in /tmp, where others can have put skills, which Chai would ask about.
+        self.base = base or tempfile.mkdtemp(prefix="chai-", dir="/var/tmp")
         self.vendor = Vendor(self.base, faults, delay)
         self.home, self.work, self.run = (os.path.join(self.base, n) for n in ("home", "work", "run"))
         for folder in (self.home, self.work, self.run):

@@ -1,14 +1,14 @@
 (library (chai main)
   (export main)
   (import (chezscheme) (json) (ai) (chai engine) (chai plugin) (chai engine json)
-    (chai engine apart) (only (chai engine errors) condition-text)
+    (chai engine apart)
     (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file!)
     (only (chai engine registry) make-registry call-with-registry registry-problem)
     (only (chai engine opening) start-engine!)
     (only (chai engine store) open-store close-store! storage)
     (only (chai engine storage) storage-trouble? stored-session-exists? stored-session-list stored-records)
-    (only (chai engine tree) record->json) (chai places) (chai tools bash) (chai tools files)
-    (chai tools conversing) (chai instructions) (chai launch) (prefix (chai client) engine:))
+    (only (chai engine tree) record->json) (chai places) (chai tools bash) (chai tools files) (chai tools search)
+    (chai tools conversing) (chai rules) (chai agents) (chai projects) (chai instructions) (chai launch) (prefix (chai client) engine:))
 
   (define usage
     "usage: chai start          connect to Chai, or start it, and print its socket
@@ -26,10 +26,14 @@
     (register-provider! "anthropic" (anthropic (key-from-variable "ANTHROPIC_API_KEY")))
     (register-provider! "openai" (openai (key-from-variable "OPENAI_API_KEY")))
     (for-each register-tool!
-      (list bash-tool read-tool edit-tool write-tool ask-tool subagent-tool))
-    (register-prompt-section! "introduction" introduction)
-    (register-prompt-section! "AGENTS.md" (agents-files (settings-folder)))
-    (register-prompt-section! "skills" (skills-list (skills-folders))))
+      (list bash-tool read-tool edit-tool write-tool grep-tool find-tool ls-tool ask-tool subagent-tool))
+    (add-rules! (path-join (settings-folder) "allowed.rules") (home))
+    (register-prompt-section! "identity" identity)
+    (register-prompt-section! "environment" surroundings)
+    (register-prompt-section! "context-files" (context-files (settings-folder)))
+    (add-agents! (path-join (settings-folder) "agents"))
+    (register-prompt-section! "skills" (skills-list (skills-folders) (add-projects! (home))))
+    (set-default-settings! '((agent . "chai") (mode . "allow"))))
 
   ;; The engine's own come first, so that init.ss can replace one. Whatever it
   ;; does, clients must be able to see what is wrong with it.
