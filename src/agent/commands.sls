@@ -40,17 +40,41 @@
           (if (null? settings) '() (list (draft "settings" (settings-to-save agent settings))))))
       (void)))
 
+  ;; A turn that has ended can still have its last hooks to run.
+  (define hooks-patience 15000)
+
+  (define (refuse-working session) (refuse 'working "the session is working; cancel it first" session))
+
+  ;; One that waits for its user can have begun what would go on without it: a
+  ;; command, or a change to a file that it has locked.
+  (define (end-calls! agent session)
+    (define store (agent-store agent))
+    (define end (+ (monotonic-milliseconds) hooks-patience))
+    (define (begun?)
+      (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'unreadable)) #f])
+        (exists (lambda (c) (eq? (call-state-status c) 'started)) (state-calls (state-of agent session)))))
+    (when (begun?)
+      (when (agent-problem agent)
+        (refuse 'working (string-append "what the session began cannot be ended: " (agent-problem agent)) session))
+      (end-turn! agent session #f #f)
+      (let loop ()
+        (let ([version (version-of agent session)] [left (- end (monotonic-milliseconds))])
+          (when (or (begun?) (session-busy? agent session))
+            (unless (> left 0) (refuse-working session))
+            (wait-store! store (lambda () (not (= version (session-version store session)))) left)
+            (loop))))))
+
   ;; The children go too, so none of them may be at work either.
   (define (delete! agent session)
     (define (family session)
       (cons session (apply append (map family (stored-children (from agent) session)))))
+    (define (check-at-rest sessions)
+      (for-each (lambda (session) (when (session-busy? agent session) (refuse-working session))) sessions))
     (when (stored-session-exists? (from agent) session)
       (let ([sessions (family session)])
-        (for-each
-          (lambda (session)
-            (when (session-busy? agent session)
-              (refuse 'working "the session is working; cancel it first" session)))
-          sessions)
+        (check-at-rest sessions)
+        (for-each (lambda (session) (end-calls! agent session)) sessions)
+        (check-at-rest sessions)
         (for-each
           (lambda (session)
             (delete-session! (agent-store agent) session)
@@ -162,9 +186,6 @@
       (refuse 'out-of-date "there is no such record" id))
     (save-one! agent session "label" (object (field "on" id) (optional "text" text)) request))
 
-  ;; A turn that has ended can still have its last hooks to run.
-  (define hooks-patience 15000)
-
   ;; FROM is the end that the client saw. It must still be the end, or a move
   ;; sent twice would leave what came between. SUMMARY is #f, #t, or what the
   ;; summary is to look for. Gives now, after-summary or nowhere, and the
@@ -173,7 +194,6 @@
     (define store (agent-store agent))
     (define place (place-of store session to))
     (define until (+ (monotonic-milliseconds) hooks-patience))
-    (define (working) (refuse 'working "the session is working; cancel it first" session))
     (define (worth-a-summary? s)
       (let ([since (left-since store session (state-end s) (place-id place))])
         (exists (lambda (i) (and (> (item-n i) since) (memq (item-kind i) '(user reply result left))))
@@ -196,9 +216,9 @@
         [before (if (string=? (json-ref before "type") "moved") 'now 'after-summary)]
         [(not (equal? (or end (state-end s)) (state-end s)))
          (refuse 'out-of-date "the session has gone on since" end)]
-        [(not (or (idle? s) (and (state-held s) (state-stopped? s) (not (state-halted s))))) (working)]
+        [(not (or (idle? s) (and (state-held s) (state-stopped? s) (not (state-halted s))))) (refuse-working session)]
         [(session-busy? agent session)
-         (when (> (monotonic-milliseconds) until) (working))
+         (when (> (monotonic-milliseconds) until) (refuse-working session))
          (pause! 5)
          (try)]
         [(same-conversation? s (place-branch place)) 'nowhere]

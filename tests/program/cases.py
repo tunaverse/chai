@@ -448,6 +448,38 @@ def dies_at(a, die_at, text):
 
 
 @case
+def deleting_a_session_that_waits(a):
+    if not os.path.exists(DIE):
+        return "only on Linux"
+    open(a.work + "/f", "w").write("one\n")
+    assert dies_at(a, "rename:before:1", script("m1", [tool("write", path="f", content="two\n")])) is not None
+    assert len(os.listdir(a.work)) == 2
+    a.reboot()
+    a.serve()
+    c = a.client()
+    t = open_session(a, c, "t")
+    c.call("send", session="t", text=script("m2", [tool("write", path="f", content="three\n")]))
+    until(c, t, lambda t: t.state["activity"] == "working" and t.state["calls"])
+    c.call("delete", session="s")
+    until(c, t, lambda t: idle(t) and t.state["turn"] == 2)
+    assert results(t.records)[0][1] == "done" and open(a.work + "/f").read() == "three\n" and os.listdir(a.work) == ["f"]
+    # A command that still runs is ended.
+    c.call("create", session="u", folder=a.work)
+    c.call("send", session="u", text=script("m3", [tool("subagent", task=script("k1", [tool("bash", command="echo a >> ran; sleep 3; echo late >> ran")]))]))
+    wait_for(lambda: os.path.exists(a.work + "/ran"))
+    for _ in range(2):
+        a.kill()
+        a.serve()
+    c = a.client()
+    wait_for(lambda: "crashed twice" in c.call("state", session="u").get("reason", ""))
+    assert a.groups()
+    c.call("delete", session="u")
+    assert not a.groups() and os.listdir(a.data + "/calls") in ([], ["t"]) and a.sessions() == ["t"]
+    time.sleep(3)
+    assert open(a.work + "/ran").read() == "a\n"
+
+
+@case
 def a_kill_at_each_step_of_a_change(a):
     if not os.path.exists(DIE):
         return "only on Linux"
