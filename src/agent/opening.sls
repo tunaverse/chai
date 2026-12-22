@@ -50,12 +50,13 @@
                  (or (string=? after "reboot") (null? (state-requests state))))
         (agent-save! agent session #f (draft "resumed" (object (field "after" after)))))))
 
-  ;; #f when another agent has the folder. PROBLEM is why no turn may run, or
-  ;; #f.
-  (define (start-agent! folder registry problem)
+  ;; #f when another agent has the folder. LOAD! fills the registry once this
+  ;; one has it, and gives why no turn may run, or #f.
+  (define (start-agent! folder registry load!)
     (let ([store (open-store folder)])
       (and store
-           (let* ([agent (make-agent folder registry store run-session!)] [boot (boot-id)]
+           (let* ([problem (guard (c [#t (close-store! store) (raise c)]) (load!))]
+                  [agent (make-agent folder registry store run-session!)] [boot (boot-id)]
                   [after (last-end (storage store) boot)] [sessions (sessions-to-finish agent)])
              (agent-problem-set! agent problem)
              (set-meta! store "boot" boot)

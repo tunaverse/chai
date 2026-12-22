@@ -1,6 +1,6 @@
 (library (agent)
   (export
-    open-agent close-agent wait-until-idle last-reply
+    open-agent close-agent serve-agent! wait-until-idle last-reply
 
     create-session! delete-session! fork-session! list-sessions
     send! take-back! cancel-turn! continue! answer!
@@ -13,7 +13,7 @@
     set-default-settings! load-plugin)
   (import (chezscheme) (agent errors) (agent system) (agent files) (agent settings) (agent state)
     (only (agent store) with-store wait-store! session-version touch!) (agent registry)
-    (agent engine) (agent status) (agent opening) (agent commands) (only (agent sessions) last-words)
+    (agent engine) (agent status) (agent opening) (agent commands) (agent server) (only (agent sessions) last-words)
     (only (agent apart) start-thread))
 
   (define (check who what valid? value)
@@ -36,12 +36,6 @@
         (when problem (assertion-violation who problem)))
       json))
 
-  ;; It names a folder too.
-  (define (session-id? id)
-    (define (plain? c)
-      (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9) (memv c '(#\. #\- #\_))))
-    (and (string? id) (<= 1 (string-length id) 200) (for-all plain? (string->list id))
-         (not (char=? (string-ref id 0) #\.))))
   (define (check-session-id who id)
     (check who "an id for a session: letters, digits, dots, - and _" (session-id? id) id))
 
@@ -54,7 +48,7 @@
       (call-with-registry registry add-plugins)
       (let ([problem (registry-problem registry)])
         (when problem (error 'open-agent (string-append "in the default settings, " problem))))
-      (or (start-agent! folder registry #f)
+      (or (start-agent! folder registry (lambda () #f))
           (error 'open-agent "another agent has this folder open" folder))))
 
   (define reply-patience 600000)
@@ -68,6 +62,20 @@
        (check-agent 'close-agent agent)
        (check 'close-agent "a number of milliseconds" (count? patience) patience)
        (stop-agent! agent patience)]))
+
+  ;; Answers clients at the Unix socket PATH until one of them asks it to
+  ;; stop, and gives stop, or stop-now when replies are not to be waited for;
+  ;; or idle once IDLE-LIMIT milliseconds have gone by without a client or
+  ;; work, gone when the agent's folder has gone, or closed. The agent stays
+  ;; open, and those connected stay so until it is closed.
+  (define serve-agent!
+    (case-lambda
+      [(agent path) (serve-agent! agent path #f)]
+      [(agent path idle-limit)
+       (check-agent 'serve-agent! agent)
+       (check 'serve-agent! "an absolute path" (and (string? path) (path-absolute? path)) path)
+       (check-or-false 'serve-agent! "a number of milliseconds" count? idle-limit)
+       (serve agent path idle-limit)]))
 
   ;; idle, or waiting when only the user can say how it goes on, or working
   ;; when MS milliseconds were not enough.
@@ -106,7 +114,6 @@
        (check 'create-session! "an absolute path" (and (string? folder) (path-absolute? folder)) folder)
        (check-session-id 'create-session! id)
        (let ([settings (checked-settings 'create-session! agent settings)])
-         (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
          (create! agent id folder settings '())
          id)]))
 

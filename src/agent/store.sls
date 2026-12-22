@@ -6,7 +6,7 @@
     open-store close-store! store-trouble storage
     draft save! save-when! copy-session! delete-session! set-meta!
     session-state branch-at forget-states!
-    session-version touch! wait-store! with-store)
+    session-version touch! wake-waiters! wait-store! with-store)
   (import (chezscheme) (json) (agent json) (agent errors) (agent system) (agent files) (agent state)
     (rename (agent storage) (open-storage open-database)))
 
@@ -91,6 +91,9 @@
   ;; Something about the session changed that is not a record.
   (define (touch! store session)
     (with-store store (bump! store session) (condition-broadcast (store-changed store))))
+
+  (define (wake-waiters! store)
+    (with-store store (condition-broadcast (store-changed store))))
 
   (define (entry-of row)
     (reading (stored-n row)

@@ -16,10 +16,25 @@
       (condition (make-session-error kind) (make-message-condition message)
         (make-irritants-condition irritants))))
 
+  (define (without-prefix text prefixes)
+    (cond
+      [(null? prefixes) text]
+      [(let ([n (string-length (car prefixes))])
+         (and (>= (string-length text) n) (string=? (substring text 0 n) (car prefixes)) n))
+       => (lambda (n) (substring text n (string-length text)))]
+      [else (without-prefix text (cdr prefixes))]))
+
+  ;; For a user or a model to read. Chez's own words, which name irritants
+  ;; irritants, are kept for what Chez formats itself.
   (define (condition-text c)
-    (if (condition? c)
-        (call-with-string-output-port (lambda (out) (display-condition c out)))
-        (format "~s was raised" c)))
+    (cond
+      [(not (condition? c)) (format "~s was raised" c)]
+      [(and (message-condition? c) (not (format-condition? c)))
+       (format "~@[~a: ~]~a~{: ~a~}" (and (who-condition? c) (condition-who c)) (condition-message c)
+         (if (irritants-condition? c) (condition-irritants c) '()))]
+      [else
+       (without-prefix (call-with-string-output-port (lambda (out) (display-condition c out)))
+         '("Exception: " "Exception in "))]))
 
   ;; The log can be on the disk that has just filled up.
   (define (report who trouble)

@@ -1,6 +1,6 @@
 (import (chezscheme) (test) (support) (scripted) (ai) (agent) (agent plugin) (only (agent system) pause!)
   (only (ai format) request-messages) (only (agent store) save! draft)
-  (only (agent engine) agent-store agent-client-tool-set! agent-result-saved-set!))
+  (agent presence) (only (agent client-tools) client-patience) (only (agent engine) agent-store agent-presence))
 
 (define echo
   (make-agent-tool "echo" "Say it back" '()
@@ -318,6 +318,11 @@
   (define (offer! agent s tools)
     (save! (agent-store agent) s #f #f
       (list (draft "tools-offered" (list (cons "client" "c") (cons "tools" (list->vector tools)))))))
+  (define (notify agent)
+    (lambda (method params)
+      (when (string=? method "tool-call")
+        (return! (agent-presence agent) (get params "session") (get params "call") (done "found")))))
+  (client-patience '(50 . 50))
   (with-script (script agent s)
     '(("a" ((call "lookup")) "end") ("b" ((call "lookup")) "end") ("c" ((call "lookup")) "end")
       ("d" ((call "lookup")) "end"))
@@ -329,8 +334,7 @@
     (check (contains? (caddr (car (results agent s))) "not connected"))
     (check-equal? '("x" (reply "ok x") (tools ("lookup") ()) "a")
       (list-head (shown (car (script-requests script))) 4))
-    (agent-client-tool-set! agent
-      (lambda (json) (make-agent-tool "lookup" "" '() (lambda (call) (done "found")))))
+    (connect-client! (agent-presence agent) "c" "1" (notify agent))
     (say agent s "b")
     (offer! agent s '())
     (say agent s "c")
@@ -347,7 +351,7 @@
   (let ([break? #t])
     (parameterize ([console-error-port (open-output-string)])
       (with-script (script agent s) '(("go" ((call "x") (stop length)) "end")) '()
-        (agent-result-saved-set! agent (lambda (session call) (when break? (car 1))))
+        (connect-client! (agent-presence agent) "c" "1" (lambda (method params) (when break? (car 1))))
         (send! agent s "go")
         (eventually "it is told"
           (lambda () (contains? (or (get (session-state agent s) "reason") "") "the agent failed on this session")))

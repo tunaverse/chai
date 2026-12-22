@@ -1,8 +1,7 @@
 (library (agent engine)
   (export
     make-agent agent? agent-folder agent-registry agent-store agent-live agent-stage
-    agent-stage-set! agent-client-tool agent-client-tool-set! agent-result-saved
-    agent-result-saved-set! agent-problem agent-problem-set!
+    agent-stage-set! agent-presence agent-problem agent-problem-set!
 
     run-session run-canceller-set! begin-call! end-call! begin-cancel! leave!
 
@@ -11,11 +10,11 @@
     lock-for! unlock-for! hold-lock!
 
     session-environment hook-limit hook-trouble view-of)
-  (import (chezscheme) (ai) (agent json) (agent errors) (agent system) (agent apart) (agent live)
+  (import (chezscheme) (ai) (agent json) (agent errors) (agent system) (agent apart) (agent live) (agent presence)
     (agent state) (agent store) (agent registry))
 
   (define-record-type agent (nongenerative) (sealed #t)
-    (fields folder registry store live
+    (fields folder registry store live presence
             work        ; does all there is to do in a run's session
             mutex       ; guards the tables below
             changed
@@ -25,15 +24,13 @@
             cancelling  ; session -> those that were told to end
             locks       ; key -> (session . call)
             (mutable stage)          ; running, leaving or stopped
-            (mutable problem)        ; why no turn may run, or #f
-            (mutable client-tool)    ; a tool's JSON to an agent-tool, or #f
-            (mutable result-saved))  ; told the session and the call
+            (mutable problem))       ; why no turn may run, or #f
     (protocol
       (lambda (new)
         (lambda (folder registry store work)
-          (new folder registry store (make-live) work (make-mutex) (make-condition) (string-table)
-            (string-table) (string-table) (string-table) (string-table) 'running #f (lambda (tool) #f)
-            (lambda (session call) (void)))))))
+          (new folder registry store (make-live) (make-presence) work (make-mutex) (make-condition)
+            (string-table) (string-table) (string-table) (string-table) (string-table) 'running
+            #f)))))
 
   (define (string-table) (make-hashtable string-hash string=?))
 

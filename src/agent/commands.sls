@@ -1,6 +1,6 @@
 (library (agent commands)
   (export
-    create! delete! fork! sessions send-message! take-back-messages! end-turn! go-on!
+    session-id? create! delete! fork! sessions send-message! take-back-messages! end-turn! go-on!
     answer-request! move-to! label-record! tree-of history-of change! ask-for-context!
     watch-from)
   (import (chezscheme) (json) (agent json) (agent errors) (agent system) (agent files) (agent state)
@@ -21,8 +21,16 @@
     (let ([row (and request (stored-request (from agent) session request))])
       (and row (record->json row))))
 
+  ;; It names a folder too.
+  (define (session-id? id)
+    (define (plain? c)
+      (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9) (memv c '(#\. #\- #\_))))
+    (and (string? id) (<= 1 (string-length id) 200) (for-all plain? (string->list id))
+         (not (char=? (string-ref id 0) #\.))))
+
   (define (create! agent session folder settings environment)
     (unless (stored-session-exists? (from agent) session)
+      (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
       (save! (agent-store agent) session 0 #f
         (append
           (list

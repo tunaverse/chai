@@ -1,8 +1,8 @@
 ;;; What is too large for a record is a file beside the database, named by its
 ;;; contents, so that a fork can share it and one sent twice is kept once.
 (library (agent files)
-  (export content->parts parts->content bounded-parts
-    make-files-folder! write-files! delete-files! kept-files work-folder remove-work-folder!)
+  (export content->parts parts->content given->content bounded-parts
+    files-folder make-files-folder! write-files! delete-files! kept-files work-folder remove-work-folder!)
   (import (chezscheme) (digest) (host) (ai) (agent json) (agent system))
 
   (define (files-folder folder) (path-join folder "files"))
@@ -30,13 +30,14 @@
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
       values))
 
-  ;; Of text that the message library made, so whole and without line breaks.
+  (define (count-from-end text c)
+    (let ([n (string-length text)])
+      (let loop ([i n])
+        (if (and (fx> i 0) (char=? (string-ref text (fx- i 1)) c)) (loop (fx- i 1)) (fx- n i)))))
+
+  ;; Of whole text without line breaks.
   (define (base64->bytes text)
-    (let* ([n (string-length text)]
-           [padding (let loop ([i n])
-                      (if (and (fx> i 0) (char=? (string-ref text (fx- i 1)) #\=))
-                          (loop (fx- i 1))
-                          (fx- n i)))]
+    (let* ([n (string-length text)] [padding (count-from-end text #\=)]
            [size (fx- (fx* 3 (fxquotient n 4)) padding)]
            [bytes (make-bytevector size)])
       (define (digit i) (bytevector-u8-ref digit-values (char->integer (string-ref text i))))
@@ -82,6 +83,50 @@
               (from-file (lambda (bytes) (make-document (get "media-type") bytes (get "name"))))]
              [else (make-text (get "text"))]))
          (items parts)))
+
+  (define (base64? text)
+    (let* ([n (string-length text)] [padding (if (fx= n 0) 0 (count-from-end text #\=))])
+      (and (fx= 0 (fxmodulo n 4)) (fx<= padding 2)
+           (let loop ([i 0])
+             (or (fx= i (fx- n padding))
+                 (let ([c (string-ref text i)])
+                   (and (char<? c #\x80)
+                        (or (char=? c #\A)
+                            (not (fx= 0 (bytevector-u8-ref digit-values (char->integer c)))))
+                        (loop (fx+ i 1)))))))))
+
+  (define (content-name? name)
+    (define (digit? c) (or (char<=? #\0 c #\9) (char<=? #\a c #\f)))
+    (and (string? name) (fx= (string-length name) 64) (for-all digit? (string->list name))))
+
+  ;; What a client gives, a string or parts as message->json writes them. A
+  ;; part may name a file of ours in place of its data, as one that a client
+  ;; was given back does.
+  (define (given->content folder given)
+    (define (wrong what) (assertion-violation 'content what))
+    (define (part->content part)
+      (define (text name)
+        (let ([value (json-ref part name)])
+          (if (string? value) value (wrong (string-append "a part's " name " must be a string")))))
+      (define (bytes)
+        (let ([name (json-ref part "file")])
+          (cond
+            [(not name)
+             (if (base64? (text "data"))
+                 (base64->bytes (text "data"))
+                 (wrong "a part's data must be base64"))]
+            [(and (content-name? name) (file-exists? (file-path folder name)))
+             (file-bytes (file-path folder name))]
+            [else (wrong "a part names a file that is not there")])))
+      (case (json-ref part "type")
+        [("text") (make-text (text "text"))]
+        [("image") (make-image (text "media-type") (bytes))]
+        [("document") (make-document (text "media-type") (bytes) (text "name"))]
+        [else (wrong "a part is a text, an image or a document")]))
+    (cond
+      [(string? given) given]
+      [(and (vector? given) (> (vector-length given) 0)) (map part->content (vector->list given))]
+      [else (wrong "it must be a string or a list of parts")]))
 
   (define longest-text 40000)
   ;; A cut moves at most this far to fall between two lines.

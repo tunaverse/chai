@@ -2,7 +2,7 @@
   (export start-call! cancel-call! finish-call! offered-tools)
   (import (chezscheme) (ai) (agent json) (agent errors) (agent system) (agent apart) (agent live)
     (agent files) (agent storage) (agent state) (agent store) (agent registry) (agent engine)
-    (agent sessions))
+    (agent sessions) (agent client-tools))
 
   (define cancel-grace 5000)
 
@@ -27,7 +27,7 @@
     (let ([told (tool-named name (state-tools state))])
       (and told
            (if (json-ref told "client")
-               ((agent-client-tool agent) told)
+               (client-tool agent told)
                (find-tool (agent-registry agent) name)))))
 
   ;; (state . call), or #f once the call has its result.
@@ -158,8 +158,6 @@
                [(eq? how 'settle) (settle-or-start)]
                [(and told (json-ref told "client") (not (member told (offered-tools agent state))))
                 (not-run "This tool changed after you were last told about it. Read its new description first.")]
-               [(and (not tool) told (json-ref told "client"))
-                (not-run "The client that has this tool is not connected.")]
                [(not tool) (not-run (format "There is no tool named ~s." name))]
                [(not (tool-call-arguments (call-state-part c)))
                 (not-run "The arguments are not a JSON object.")]
@@ -231,7 +229,7 @@
       (unlock-for! agent session id)
       (live-remove! (agent-live agent) session (lambda (p) (string=? (piece-key p) id)))
       (remove-work-folder! (agent-folder agent) session id)
-      ((agent-result-saved agent) session id)
+      (tell-result-saved! agent session id)
       ;; A tool that does not end when it is told to must not keep its session
       ;; at work.
       (end-call! agent session id)))

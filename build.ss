@@ -6,10 +6,12 @@
 
 (define level (string->number (car (command-line-arguments))))
 (define object-root (cadr (command-line-arguments)))
+;; The program's build has its dependencies compiled otherwise, and no tests.
+(define tests? (null? (cddr (command-line-arguments))))
 
 (define library-roots
-  (list (cons "src" (string-append object-root "/src"))
-        (cons "tests/lib" (string-append object-root "/tests/lib"))))
+  (map (lambda (root) (cons root (string-append object-root "/" root)))
+       (if tests? '("src" "program" "tests/lib") '("src" "program"))))
 
 (library-directories (append library-roots (library-directories)))
 (source-directories (cons "." (source-directories)))
@@ -102,8 +104,9 @@
           ".so"))))
   library-roots)
 
-(build-each maybe-compile-program (find-files "tests" "sps")
-  (lambda (src) (string-append object-root "/" (path-root src) ".so")))
+(when tests?
+  (build-each maybe-compile-program (find-files "tests" "sps")
+    (lambda (src) (string-append object-root "/" (path-root src) ".so"))))
 
 (printf "build: ~a compiled, ~a problems\n" compiled problems)
 (exit (if (= problems 0) 0 1))
