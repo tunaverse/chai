@@ -200,6 +200,13 @@
 ;;; ---------------------------------------------------------------- children
 
 (define (child-lines . calls) `(("parent" ((call "subagent" ("task" . "child"))) "end") ("child" ,calls "found")))
+(test "a yes for longer covers edits in each folder that belongs to the work, and beside them that folder alone"
+  (with-calls (engine s folder) (void) '((mode . ask) (folders "/var/tmp/shared"))
+    ((edit "/var/tmp/shared/deep/a.txt") (edit "sub/b.txt") (edit "/var/tmp/other/c.txt"))
+    (eventually "all ask" (lambda () (= 3 (length (requests engine s)))))
+    (check-equal? (sort string<? (list "/var/tmp/other/*" "/var/tmp/shared/*" (path-join (work-folder-of folder) "*")))
+      (sort string<? (map (lambda (r) (vector-ref (get r "patterns") 0)) (requests engine s))))))
+
 (define-syntax with-child
   (syntax-rules ()
     [(_ (engine s child) add settings (call ...) body ...)

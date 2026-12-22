@@ -173,10 +173,9 @@
             [(pair? (state-pending s)) (list (turn-ending "taken-back" s #f))]
             [else #f])))))
 
-  ;; Waits until the session has nothing to do and no work of it goes on,
-  ;; and gives why its last turn
-  ;; ended: done, cancelled, failed, refused, cut or limit; and what it
-  ;; says of that, or #f.
+  ;; Waits until the session has nothing to do and no work of it goes on, and
+  ;; gives why its last turn ended: done, cancelled, failed, refused, cut or
+  ;; limit; and what it says of that, or #f.
   (define (wait-for-session session)
     (check-session 'wait-for-session session)
     (let ([store (store-of session)] [engine (session-engine session)] [id (session-id session)])

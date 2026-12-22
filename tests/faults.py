@@ -127,7 +127,7 @@ FAULTS = [
     ("a command that goes on keeps its first time limit", PROGRAM + "tools/bash.sls",
      "(or (cdr (assoc \"asked\" data)) (not (call-in-background? call)) (awaited?))", "#t", ["bash"]),
     ("a child that asks its parent leaves it waiting", "calls.sls",
-     "[(and under-way ((under-way-to-background! under-way) \"It has a question for you.\")) (loop)]", "[under-way (void)]", ["subagents"], "does not come to rest"),
+     "[(and under-way\n                ((under", "[under-way (void)]\n          [(and under-way\n                ((under", ["subagents"], "does not come to rest"),
     ("a question that has its answer is told as open", "loop.sls",
      "(and (not (eq? (news-about news) 'ended)) (not (still-asked?)))", "#f", ["subagents"]),
     ("an agent that is asked again is paid for twice", "calls.sls",

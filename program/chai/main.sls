@@ -241,7 +241,7 @@
           [else (printf "~a: ~a, before ~a\n" url (short now) (short before))]))
       all)
     (when (null? all) (printf "init.ss uses no plugins of others.\n"))
-    (when (pair? news) (printf "chai restart begins to use them.\n"))
+    (when (pair? news) (printf "chai restart begins to use them, but for those that init.ss holds at a commit.\n"))
     (when (exists (lambda (p) (condition? (caddr p))) all) (exit 1)))
 
   (define (run program arguments)

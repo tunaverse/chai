@@ -172,6 +172,9 @@
     (define session (car parent))
     (define (work-name-of s)
       (find (lambda (w) (equal? (work-child w) child)) (state-works s)))
+    (define (question-of name)
+      (draft "work-asked"
+        (object (field "work" name) (field "request" request) (field "questions" questions)) request))
     (define (waiting-call s)
       (find (lambda (c) (equal? (or (call-state-child c) (child-id session (call-state-id c))) child)) (open-calls s)))
     (let loop ()
@@ -182,10 +185,7 @@
           [(work-name-of s)
            => (lambda (w)
                 (define here? (member (work-name w) (state-shown s)))
-                (engine-save! engine session #f
-                  (draft "work-asked"
-                    (object (field "work" (work-name w)) (field "request" request) (field "questions" questions))
-                    request))
+                (engine-save! engine session #f (question-of (work-name w)))
                 (unless here?
                   (engine-save! engine session #f
                     (work-notice (work-name w) "info"
@@ -193,7 +193,11 @@
                         (json-ref (vector-ref questions 0) "text"))
                       (string-append "notice " request))))
                 (wake-session! engine session))]
-          [(and under-way ((under-way-to-background! under-way) "It has a question for you.")) (loop)]
+          ;; With the question, or the agent would be asked to go on before it
+          ;; has that.
+          [(and under-way
+                ((under-way-to-background! under-way) "It has a question for you." (lambda (name) (list (question-of name)))))
+           (loop)]
           ;; Its thread may not have come to it yet.
           [(and call (not under-way)) (pause! 20) (loop)]
           [else (error 'ask-parent! "the agent that began this conversation does not wait for it any more")]))))
@@ -225,8 +229,9 @@
     (when child (attempt-child-set! a (cons child spent)))
     (attempt-intent-set! a (list data)))
 
-  ;; WHY is for the model, or #f when its own call asked for this.
-  (define (to-background! a why)
+  ;; WHY is for the model, or #f when its own call asked for this. MORE gives
+  ;; what else to save, for the name of the work.
+  (define (to-background! a why more)
     (define name #f)
     (define c (attempt-call a))
     (define saved
@@ -239,7 +244,7 @@
             [(and now (eq? (call-state-status now) 'started) (not (call-state-by c)) (not (state-cancelled? s))
                   (null? (nested-calls s (attempt-id a))))
              (set! name (new-work-name s (call-state-name c)))
-             (list
+             (cons
                (draft "tool-result"
                  (object (field "call" (attempt-id a)) (field "name" (call-state-name c)) (field "outcome" "running")
                    (field "parts"
@@ -247,7 +252,8 @@
                        (object (field "type" "text")
                          (field "text"
                            (format "~@[~a ~]It goes on in the background as ~a. You will be told when it ends." why name)))))
-                   (field "work" name) (optional "child" (child-of a)))))]
+                   (field "work" name) (optional "child" (child-of a))))
+               (more name))]
             [else (set! name #f) #f]))))
     (when saved (put-in-background! (attempt-engine a) (attempt-session a) (attempt-id a)))
     name)
@@ -269,7 +275,7 @@
       (asker a) (lambda () (attempt-cancelled? a)) (lambda () (own-folder a))
       (lambda (call words)
         (in-environments (registry-of engine (attempt-state a)) call words))
-      (lambda () (to-background! a #f)) (lambda () (and (work-of (attempt-state a) a) #t))
+      (lambda () (to-background! a #f (lambda (name) '()))) (lambda () (and (work-of (attempt-state a) a) #t))
       (lambda (name arguments) (run-nested! a name arguments))))
   (define (own-folder a)
     (let ([path (work-folder (engine-folder (attempt-engine a)) (attempt-session a) (attempt-id a))])
@@ -401,7 +407,7 @@
         (attempt-stopped?-set! a #t)
         (tell-tool-to-end a)
         (when (work-of (attempt-state a) a) (start-thread (lambda () (give-up-work! a)) (lambda (c) (tell-trouble a c)))))
-      (lambda (why) (to-background! a why))))
+      (lambda (why more) (to-background! a why more))))
   (define (tell-trouble a c) (when (trouble? c) (report (attempt-id a) c)))
 
   (define not-ended "This was stopped. It did not end when it was told to, and may still be running.")

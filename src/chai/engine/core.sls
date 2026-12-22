@@ -52,7 +52,8 @@
             (mutable timed)))     ; the last turn whose time a thread keeps, or #f
 
   ;; stop!: has the tool end, as work that is stopped does. to-background!:
-  ;; gets why, or #f, and gives the name of the work, or #f when it cannot.
+  ;; gets why, or #f, and what gives the drafts to save with it for the name of
+  ;; the work, and gives that name, or #f when it cannot.
   (define-record-type under-way (nongenerative) (sealed #t) (fields stop! to-background!))
 
   (define-syntax with-engine

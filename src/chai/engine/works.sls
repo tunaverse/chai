@@ -33,7 +33,7 @@
   ;; Gives the name of the work.
   (define (send-call-to-background! engine session call)
     (define under-way (find-under-way engine session call))
-    (or (and under-way ((under-way-to-background! under-way) "The user sent this to the background."))
+    (or (and under-way ((under-way-to-background! under-way) "The user sent this to the background." (lambda (name) '())))
         (refuse 'out-of-date "this call has not begun, has ended, or cannot go on in the background" call)))
 
   (define (text-of parts)
