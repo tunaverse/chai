@@ -1,8 +1,9 @@
 (library (support)
   (export new-folder remove-folder call-with-test-agent call-with-agent work-folder-of
     scripted-plugins say wait records types bodies last-body record-of said-id get
-    contains? eventually call-refused results count-of)
-  (import (chezscheme) (json) (ai) (agent) (agent json) (agent system) (scripted)
+    contains? eventually call-refused results outcomes count-of
+    define-gate tool hook tiny-png)
+  (import (chezscheme) (json) (ai) (agent) (only (agent plugin) make-agent-tool) (agent json) (agent system) (scripted)
     (only (agent engine) agent-store) (only (agent store) storage)
     (only (agent storage) stored-records) (only (agent tree) record->json))
 
@@ -93,4 +94,27 @@
 
   ;; The kind of the refusal, or what the thunk gave.
   (define (call-refused thunk)
-    (guard (c [(session-error? c) (session-error-kind c)]) (thunk))))
+    (guard (c [(session-error? c) (session-error-kind c)]) (thunk)))
+  (define (outcomes agent session) (map cadr (results agent session)))
+
+  ;; A gate that a test opens, and that a tool waits at.
+  (define-syntax define-gate
+    (syntax-rules ()
+      [(_ open! wait-at)
+       (begin
+         (define gate (box #f))
+         (define (open!) (set-box! gate #t))
+         (define (wait-at) (unless (unbox gate) (pause! 2) (wait-at))))]))
+
+  ;; What adds a tool or a hook, for scripted-plugins.
+  (define (tool name start . more)
+    (lambda ()
+      (register-tool! (apply make-agent-tool name "" '(("type" . "object")) start more))))
+  (define (hook point name procedure) (lambda () (register-hook! point name procedure)))
+
+  (define (tiny-png width)
+    (let ([bytes (make-bytevector 24 0)])
+      (bytevector-copy! #vu8(#x89 #x50 #x4E #x47 13 10 26 10) 0 bytes 0 8)
+      (bytevector-u32-set! bytes 16 width 'big)
+      (bytevector-u32-set! bytes 20 1 'big)
+      bytes)))

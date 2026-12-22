@@ -21,10 +21,10 @@
         (call-with-string-output-port (lambda (out) (display-condition c out)))
         (format "~s was raised" c)))
 
-  ;; The log can be on the disk that has just filled up.
-  (define (report who c)
+  ;; TROUBLE is a condition or a string. The log can be on the disk that has just filled up.
+  (define (report who trouble)
     (guard (x [#t (void)])
       (let ([out (console-error-port)])
         (guard (x [#t (clear-output-port out)])
-          (fprintf out "~a: ~a\n" who (condition-text c))
+          (fprintf out "~a: ~a\n" who (if (string? trouble) trouble (condition-text trouble)))
           (flush-output-port out))))))

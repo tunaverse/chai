@@ -24,6 +24,7 @@
       [(and (agent-problem agent) (not idle)) (waiting (agent-problem agent))]
       [trouble (waiting (string-append "nothing can be saved: " trouble))]
       [(and failure (not idle)) (waiting (string-append "the agent failed on this session: " failure))]
+      [(state-cancelled? state) (values "working" "stopping")]
       [(state-held state) (waiting (held-text (state-held state)))]
       [(and (state-unknown? state) (null? (next-step state)))
        (waiting "it is not known what became of a tool call")]
@@ -32,7 +33,6 @@
       [else
        (values "working"
          (cond
-           [(state-cancelled? state) "stopping"]
            [(state-moving state) "moving"]
            [(equal? (state-asking state) "summary") "compacting"]
            [(state-asking state) "replying"]
