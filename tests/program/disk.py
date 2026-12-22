@@ -3,19 +3,12 @@ import random
 from agent import *
 rounds, seed = int(sys.argv[1]), int(sys.argv[2])
 random.seed(seed)
-base = tempfile.mkdtemp(prefix="chez-agent-disk-", dir="/tmp")
+a = Agent()
+base, seen = a.base, a.small_disk(os.environ.get("DISK", "48m"))
 disk = os.path.join(base, "disk")
-os.mkdir(disk)
-# A small filesystem that outlives the agent, in a namespace of its own.
-holder = subprocess.Popen(["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs -o size=%s tmpfs "$1" && echo ready && exec sleep 1000' % os.environ.get("DISK", "48m"), "sh", disk],
-                          stdout=subprocess.PIPE)
-assert holder.stdout.readline() == b"ready\n"
-seen = "/proc/%d/root%s" % (holder.pid, disk)
-a = Agent(wrap=["nsenter", "-t", str(holder.pid), "-U", "-m", "--preserve-credentials"], XDG_DATA_HOME=disk)
 sent, refused, failed_edits, waits, killed, longest = 0, 0, 0, 0, 0, 0
 try:
     os.mkdir(seen + "/work")
-    a.data = seen + "/chez-agent"
     a.serve()
     c = a.client()
     names = ["a", "b", "c", "d"]
@@ -112,10 +105,6 @@ finally:
     a.kill()
     if "-v" in sys.argv:
         print(a.logged()[-1500:])
-    a.vendor.stop()
-    holder.kill()
-    holder.wait()
-    shutil.rmtree(base, ignore_errors=True)
     if os.path.exists("/tmp/%s-ran" % os.path.basename(base)):
         os.remove("/tmp/%s-ran" % os.path.basename(base))
-    shutil.rmtree(a.base, ignore_errors=True)
+    a.remove()

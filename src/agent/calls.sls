@@ -47,11 +47,6 @@
       (or (tool-call-arguments (call-state-part c)) '())
       (view-of agent session state) (session-environment state) services))
 
-  (define (services-to-cancel agent session c)
-    (define (none . arguments) (void))
-    (make-services none none none none (lambda () #t)
-      (lambda () (work-folder (agent-folder agent) session (call-state-id c)))))
-
   ;; The nth question of a call that is run again is the nth it asked.
   (define (asker agent session id)
     (define store (agent-store agent))
@@ -75,103 +70,155 @@
                  (object (field "call" id) (field "kind" "question") (field "question" question))))
              (loop)])))))
 
+  ;; A call that a thread looks after.
+  (define-record-type attempt (nongenerative) (sealed #t)
+    (fields agent session id tool (mutable locks)
+            (mutable intent)))   ; a list of what the tool gave intend!, or #f
+
+  (define (attempt-cancelled? a)
+    (define agent (attempt-agent a))
+    ;; The next agent finds out what became of the call.
+    (when (eq? (agent-stage agent) 'stopped) (refuse 'closed "the agent is closed"))
+    (ended-or-cancelled? agent (attempt-session a) (attempt-id a)))
+
+  (define (take-lock! a key)
+    (unless
+      (lock-for! (attempt-agent a) (attempt-session a) (attempt-id a) key
+        (lambda () (attempt-cancelled? a)))
+      (end-here))
+    (unless (member key (attempt-locks a)) (attempt-locks-set! a (cons key (attempt-locks a)))))
+
+  (define (save-intent! a data)
+    (define id (attempt-id a))
+    (unless
+      (save-when-patiently! (agent-store (attempt-agent a)) (attempt-session a)
+        (lambda (s)
+          (let ([c (find-call s id)])
+            (and c (not (call-state-done? c)) (not (state-cancelled? s))
+                 (list (draft "tool-started"
+                         (object (field "call" id) (field "data" data)
+                           (field "locks" (list->vector (attempt-locks a))))))))))
+      (end-here))
+    (attempt-intent-set! a (list data)))
+
+  (define (services-for a)
+    (define agent (attempt-agent a))
+    (define session (attempt-session a))
+    (define id (attempt-id a))
+    (make-services (lambda (data) (save-intent! a data)) (lambda (key) (take-lock! a key))
+      (lambda (text)
+        (live-append! (agent-live agent) session id 'output (agent-tool-name (attempt-tool a)) #f text)
+        (touch! (agent-store agent) session))
+      (asker agent session id) (lambda () (attempt-cancelled? a))
+      (lambda ()
+        (let ([path (work-folder (agent-folder agent) session id)])
+          (ensure-folder! path)
+          path))))
+
+  (define (checked a result)
+    (unless (or (outcome? result) (eq? result 'not-started))
+      (errorf (agent-tool-name (attempt-tool a)) "the tool gave ~s, which is not an outcome" result))
+    result)
+
+  (define (settle a call)
+    (define tool (attempt-tool a))
+    (if (and tool (agent-tool-settle tool))
+        (guard (x [(over? x) (raise x)] [#t (unknown (condition-text x))])
+          (checked a ((agent-tool-settle tool) call (car (attempt-intent a)))))
+        (unknown "The agent stopped while this ran, and nothing can tell what became of it.")))
+
+  (define (start a call)
+    (guard (x [(over? x) (raise x)]
+              [(attempt-intent a)
+               (let ([outcome (settle a call)])
+                 (if (eq? outcome 'not-started) (failed (condition-text x)) outcome))]
+              [#t (failed (condition-text x))])
+      (let ([outcome (checked a ((agent-tool-start (attempt-tool a)) call))])
+        (if (outcome? outcome)
+            outcome
+            (errorf (agent-tool-name (attempt-tool a)) "the tool gave no outcome")))))
+
+  (define (settle-or-start a call)
+    (let ([outcome (settle a call)])
+      (cond
+        [(outcome? outcome) outcome]
+        [(attempt-cancelled? a) (failed "This did not run.")]
+        [else (start a call)])))
+
+  ;; #f when the user is asked first.
+  (define (check-then-start a call unattended?)
+    (let* ([agent (attempt-agent a)]
+           [verdict (verdict-of agent call (lambda () (attempt-cancelled? a)))])
+      (case (verdict-kind verdict)
+        [(allow) (start a call)]
+        [(deny) (make-outcome 'denied (verdict-text verdict))]
+        [else
+         (cond
+           [unattended?
+            (make-outcome 'denied "This needs the user's approval, and nobody is there to ask.")]
+           [else
+            (ask-approval! agent (attempt-session a) (attempt-id a) (verdict-text verdict))
+            #f])])))
+
+  ;; #f when there is none yet, or nobody waits for it any more.
+  (define (outcome-of agent session state c how)
+    (define name (call-state-name c))
+    (define folder (json-ref (state-created state) "folder"))
+    (define told (tool-named name (state-tools state)))
+    (define a
+      (make-attempt agent session (call-state-id c) (tool-of agent state name) (call-state-locks c)
+        (and (eq? (call-state-status c) 'started) (list (call-state-data c)))))
+    (define call (the-call agent session state c (services-for a)))
+    (guard (x [(call-ended? x) #f])
+      (let ([outcome
+             (cond
+               [(eq? how 'settle) (settle-or-start a call)]
+               [(and told (json-ref told "client") (not (member told (offered-tools agent state))))
+                (not-run "This tool changed after you were last told about it. Read its new description first.")]
+               [(not (attempt-tool a)) (not-run (format "There is no tool named ~s." name))]
+               [(not (tool-call-arguments (call-state-part c)))
+                (not-run "The arguments are not a JSON object.")]
+               [(not (file-directory? folder))
+                (not-run (format "The session's folder ~a is not there." folder))]
+               [(eq? how 'start) (start a call)]
+               [else (check-then-start a call (state-setting state "unattended"))])])
+        (and outcome (after-hooks agent call outcome)))))
+
+  (define (tell-tool-to-end agent session c)
+    (let* ([state (state-of agent session)] [tool (tool-of agent state (call-state-name c))])
+      (define (none . arguments) (void))
+      (when (and tool (agent-tool-cancel tool))
+        ((agent-tool-cancel tool)
+         (the-call agent session state c
+           (make-services none none none none (lambda () #t)
+             (lambda () (work-folder (agent-folder agent) session (call-state-id c)))))
+         (call-state-data c)))))
+
+  (define (trouble? c) (and c (not (session-gone? c))))
+
   ;; HOW: check, start or settle. All of it is on a thread of its own, unless
   ;; one is at it already. That one may have ended since STATE was read, and
   ;; the call's locks be another's by now.
   (define (start-call! agent session state c how)
     (define id (call-state-id c))
-    (when (begin-call! agent session id)
+    (define (stop!)
+      (start-thread
+        (lambda ()
+          (let ([now (current agent session id)])
+            (when (and now (eq? (call-state-status (cdr now)) 'started))
+              (tell-tool-to-end agent session (cdr now)))))
+        (lambda (x) (when (trouble? x) (report id x)))))
+    (when (begin-call! agent session id stop!)
       (start-thread
         (lambda ()
           (when (as-it-was? agent session c)
             (let ([outcome (outcome-of agent session state c how)])
               (when outcome (finish-call! agent session c outcome)))))
-        (lambda (c)
-          (when (and c (not (session-gone? c))) (report id c))
+        (lambda (x)
+          ;; The loop would find the call without a result, and start it again.
+          (when (trouble? x)
+            (unless (and (current agent session id) (fail-run! agent session x)) (report id x)))
           (end-call! agent session id)))))
-
-  (define (outcome-of agent session state c how)
-    (define store (agent-store agent))
-    (define id (call-state-id c))
-    (define name (call-state-name c))
-    (define folder (json-ref (state-created state) "folder"))
-    (define told (tool-named name (state-tools state)))
-    (define tool (tool-of agent state name))
-    (define data (call-state-data c))
-    (define intended? (eq? (call-state-status c) 'started))
-    (define keys (call-state-locks c))
-    (define (cancelled?) (ended-or-cancelled? agent session id))
-    (define (lock! key)
-      (unless (lock-for! agent session id key cancelled?) (end-here))
-      (unless (member key keys) (set! keys (cons key keys))))
-    (define (intend new)
-      (unless
-        (save-when! store session #t
-          (lambda (s)
-            (let ([c (find-call s id)])
-              (and c (not (call-state-done? c)) (not (state-cancelled? s))
-                   (list (draft "tool-started"
-                           (object (field "call" id) (field "data" new)
-                             (field "locks" (list->vector keys)))))))))
-        (end-here))
-      (set! data new)
-      (set! intended? #t))
-    (define (progress! text)
-      (live-append! (agent-live agent) session id 'output name #f text)
-      (touch! store session))
-    (define call
-      (the-call agent session state c
-        (make-services intend lock! progress! (asker agent session id) cancelled?
-          (lambda ()
-            (let ([path (work-folder (agent-folder agent) session id)])
-              (ensure-folder! path)
-              path)))))
-    (define (checked result)
-      (unless (or (outcome? result) (eq? result 'not-started))
-        (errorf name "the tool gave ~s, which is not an outcome" result))
-      result)
-    (define (settle)
-      (if (and tool (agent-tool-settle tool))
-          (guard (x [(over? x) (raise x)] [#t (unknown (condition-text x))])
-            (checked ((agent-tool-settle tool) call data)))
-          (unknown "The agent stopped while this ran, and nothing can tell what became of it.")))
-    (define (start)
-      (guard (x [(over? x) (raise x)]
-                [intended?
-                 (let ([outcome (settle)])
-                   (if (eq? outcome 'not-started) (failed (condition-text x)) outcome))]
-                [#t (failed (condition-text x))])
-        (let ([outcome (checked ((agent-tool-start tool) call))])
-          (if (outcome? outcome) outcome (errorf name "the tool gave no outcome")))))
-    (define (settle-or-start)
-      (let ([outcome (settle)])
-        (cond
-          [(outcome? outcome) outcome]
-          [(cancelled?) (failed "This did not run.")]
-          [else (start)])))
-    (define (check-then-start)
-      (let ([verdict (verdict-of agent call cancelled?)])
-        (case (verdict-kind verdict)
-          [(allow) (start)]
-          [(deny) (make-outcome 'denied (verdict-text verdict))]
-          [else
-           (if (state-setting state "unattended")
-               (make-outcome 'denied "This needs the user's approval, and nobody is there to ask.")
-               (begin (ask-approval! agent session id (verdict-text verdict)) #f))])))
-    (guard (x [(call-ended? x) #f])
-      (let ([outcome
-             (cond
-               [(eq? how 'settle) (settle-or-start)]
-               [(and told (json-ref told "client") (not (member told (offered-tools agent state))))
-                (not-run "This tool changed after you were last told about it. Read its new description first.")]
-               [(not tool) (not-run (format "There is no tool named ~s." name))]
-               [(not (tool-call-arguments (call-state-part c)))
-                (not-run "The arguments are not a JSON object.")]
-               [(not (file-directory? folder))
-                (not-run (format "The session's folder ~a is not there." folder))]
-               [(eq? how 'start) (start)]
-               [else (check-then-start)])])
-        (and outcome (after-hooks agent call outcome)))))
 
   (define (verdict-of agent call cancelled?)
     (let loop ([hooks (registered-hooks (agent-registry agent) 'before-tool)])
@@ -185,7 +232,7 @@
               [else verdict])))))
 
   (define (ask-approval! agent session id question)
-    (save-when! (agent-store agent) session #t
+    (save-when-patiently! (agent-store agent) session
       (lambda (s)
         (let ([c (find-call s id)])
           (and c (eq? (call-state-status c) 'new) (not (state-cancelled? s))
@@ -214,13 +261,15 @@
     (define-values (parts text-files) (bounded-parts (agent-folder agent) whole))
     (define child (child-id session id))
     (define spent
-      (and (stored-session-exists? (storage store) child) (spent->json (state-of agent child))))
+      (and (stored-session-exists? (storage store) child)
+           (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'unreadable)) #f])
+             (spent->json (state-of agent child)))))
     (define (kind s)
       (if (and (state-cancelled? s) (not (eq? (outcome-kind outcome) 'done)))
           "cancelled"
           (symbol->string (outcome-kind outcome))))
     (define saved
-      (save-when! store session #t
+      (save-when-patiently! store session
         (lambda (s)
           (let ([c (find-call s id)])
             (and c (not (call-state-done? c))
@@ -249,20 +298,23 @@
           (wait-store! store (lambda () (not (= version (session-version store session)))) left)
           (loop)))))
 
-  (define (cancel-call! agent session state c)
+  (define (cancel-call! agent session c)
     (define id (call-state-id c))
-    (define tool (tool-of agent state (call-state-name c)))
+    (define begun? #f)
     (when (begin-cancel! agent session id)
       (start-thread
         (lambda ()
-          (when (and tool (agent-tool-cancel tool) (as-it-was? agent session c))
-            ((agent-tool-cancel tool)
-             (the-call agent session state c (services-to-cancel agent session c))
-             (call-state-data c))))
+          (set! begun? #t)
+          (when (as-it-was? agent session c) (tell-tool-to-end agent session c)))
         (lambda (x)
-          (when (and x (not (session-gone? x))) (report id x))
-          (guard (x [(session-gone? x) (void)])
-            (wait-for-end agent session id)
-            (finish-call! agent session c
-              (make-outcome 'cancelled
-                "The user stopped this. It did not end when it was told to, and may still be running."))))))))
+          (cond
+            [begun?
+             (when (trouble? x) (report id x))
+             (guard (x [(session-gone? x) (void)])
+               (wait-for-end agent session id)
+               (finish-call! agent session c
+                 (make-outcome 'cancelled
+                   "The user stopped this. It did not end when it was told to, and may still be running.")))]
+            [else
+             (forget-cancel! agent session id)
+             (fail-run! agent session x)]))))))

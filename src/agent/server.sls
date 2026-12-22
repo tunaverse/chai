@@ -367,7 +367,7 @@
           (loop (cdr names) (cons (car names) taken)))))
     (define own (map agent-tool-name (registered-tools (agent-registry agent))))
     (check-names own)
-    (save-when! (agent-store agent) session #f
+    (save-when! (agent-store agent) session
       (lambda (s)
         (let ([now (assoc instance (state-offered s))]
               [others (remp (lambda (o) (equal? (car o) instance)) (state-offered s))])

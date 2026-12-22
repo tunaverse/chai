@@ -1,6 +1,6 @@
 ;;; An agent is killed at a chosen moment, and another takes up its sessions.
 (import (chezscheme) (test) (support) (scenarios) (scripted) (agent) (agent plugin)
-  (agent storage) (only (agent system) path-join))
+  (agent storage) (sqlite) (only (agent errors) condition-text) (only (agent system) path-join pause! monotonic-milliseconds))
 
 (define (die! folder name)
   (system
@@ -171,4 +171,62 @@
         (continue! agent "s")
         (check-equal? 'idle (wait agent "s"))
         (check-equal? "halfwhole" (last-reply agent "s"))))
+    (remove-folder folder)))
+
+(test "an agent that is closed while a tool acts leaves its folder to the next once the tool has ended"
+  (let* ([folder (new-folder)] [paid 0] [script (make-script '(("go" ((call "pay")) "end")))]
+         [plugins
+          (scripted-plugins script
+            (tool "pay"
+              (lambda (call) (intend! call '()) (pause! 300) (set! paid (+ paid 1)) (done "paid"))
+              (lambda (call data) (if (= paid 0) 'not-started (done "paid already")))))]
+         [agent (open-agent (path-join folder "data") plugins)])
+    (create-session! agent (work-folder-of folder) '() "s")
+    (send! agent "s" "go")
+    (eventually "it began" (lambda () (pair? (bodies agent "s" "tool-started"))))
+    (let ([start (monotonic-milliseconds)])
+      (close-agent agent)
+      (check (< (- (monotonic-milliseconds) start) 200)))
+    (check-raises (lambda (c) (contains? (condition-text c) "another agent has this folder open"))
+      (open-agent (path-join folder "data") plugins))
+    (eventually "the folder is free"
+      (lambda () (guard (c [#t #f]) (set! agent (open-agent (path-join folder "data") plugins)) #t)))
+    (check-equal? 'idle (wait agent "s"))
+    (check-equal? '(("pay" "done" "paid already")) (results agent "s"))
+    (check-equal? 1 paid)
+    (close-agent agent)
+    (remove-folder folder)))
+
+(test "a subagent's session that cannot be read ends the call that waits for it, once"
+  (let* ([folder (new-folder)] [log (open-output-string)]
+         [run
+          (lambda (call)
+            (let ([child (create-child-session! call)])
+              (send-message! child "dig" "task")
+              (let-values ([(reason why) (wait-for-session child)]) (done (session-last-reply child)))))]
+         [plugins
+          (scripted-plugins (make-script '(("go" ((call "child")) "end") ("dig" ((call "asks")) "found")))
+            (tool "child" (lambda (call) (create-child-session! call) (intend! call '()) (run call)) (lambda (call data) (run call)))
+            (tool "asks" (lambda (call) (done (ask-user! call "?")))))])
+    (call-with-agent folder plugins
+      (lambda (agent)
+        (create-session! agent (work-folder-of folder) '() "s")
+        (send! agent "s" "go")
+        (eventually "the child asks"
+          (lambda ()
+            (let ([child (find (lambda (e) (get e "parent")) (list-sessions agent))])
+              (and child (pair? (bodies agent (get child "session") "request"))))))))
+    (call-with-database folder
+      (lambda (changes) (sqlite-execute changes "UPDATE record SET body = '{' WHERE session LIKE 's.%' AND n = 3")))
+    (parameterize ([console-error-port log])
+      (call-with-agent folder plugins
+        (lambda (agent)
+          (check-equal? 'waiting (wait agent "s"))
+          (check-equal? '("unknown") (outcomes agent "s"))
+          (check (contains? (caddr (car (results agent "s"))) "cannot be read"))
+          (continue! agent "s")
+          (check-equal? 'idle (wait agent "s"))
+          (delete-session! agent "s")
+          (check-equal? '() (list-sessions agent)))))
+    (check-equal? "" (get-output-string log))
     (remove-folder folder)))

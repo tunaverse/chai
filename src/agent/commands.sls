@@ -12,7 +12,7 @@
   (define (from agent) (storage (agent-store agent)))
 
   (define (save-one! agent session type body request . files)
-    (let ([saved (car (save! (agent-store agent) session #f #f
+    (let ([saved (car (save! (agent-store agent) session #f
                         (list (draft type body request (if (null? files) '() (car files))))))])
       (wake-session! agent session)
       saved))
@@ -31,7 +31,7 @@
   (define (create! agent session folder settings environment)
     (unless (stored-session-exists? (from agent) session)
       (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
-      (save! (agent-store agent) session 0 #f
+      (save! (agent-store agent) session 0
         (append
           (list
             (draft "created" (object (field "folder" folder) (field "environment" environment))))
@@ -91,7 +91,7 @@
   (define (take-back-messages! agent session request)
     (define ids '#())
     (unless (earlier agent session request)
-      (save-when! (agent-store agent) session #f
+      (save-when! (agent-store agent) session
         (lambda (s)
           (set! ids (ids-of (state-pending s)))
           (and (or request (pair? (state-pending s)))
@@ -206,8 +206,8 @@
          (let* ([ask? (and summary (worth-a-summary? s))]
                 [saved
                  (if ask?
-                     (save! store session (state-n s) #f (list (summary-asked s)))
-                     (save! store session (state-n s) #f (list (moved s)) (place-branch place)))])
+                     (save! store session (state-n s) (list (summary-asked s)))
+                     (save! store session (state-n s) (list (moved s)) (place-branch place)))])
            (cond
              [saved (wake-session! agent session) (if ask? 'after-summary 'now)]
              [else (try)]))]))

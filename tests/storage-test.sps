@@ -190,6 +190,43 @@
             (check-equal? "end" (last-reply agent "s"))
             (check-equal? 1 (count-of "tool-result" agent "s"))))))))
 
+;; What is small still fits into a page that is there.
+(define (large-request) (make-string 30000 #\r))
+
+(define (call-on-full-disk lines begun? more procedure)
+  (with-folder folder
+    (parameterize ([console-error-port (open-output-string)])
+      (let ([agent (open-agent (path-join folder "data") (apply scripted-plugins (make-script lines) more))])
+        (create-session! agent folder '() "s")
+        (send! agent "s" "go")
+        (eventually "it began" (lambda () (begun? agent)))
+        (set-room! agent 1)
+        (procedure agent)))))
+
+(test "on a full disk a cancel is refused, and ends the tools and the reply all the same"
+  (let ([told #f])
+    (call-on-full-disk '(("go" ((call "runs")) "end")) (lambda (agent) (pair? (bodies agent "s" "tool-started")))
+      (list
+        (tool "runs" (lambda (call) (intend! call '()) (let loop () (pause! 2) (unless told (loop))) (done "x")) #f
+          (lambda (call data) (set! told #t))))
+      (lambda (agent)
+        (check-raises error? (cancel-turn! agent "s" #f (large-request)))
+        (eventually "the tool is told" (lambda () told))
+        (set-room! agent plenty)
+        (eventually "there is room" (lambda () (eq? 'idle (wait-until-idle agent "s" 1000))))
+        (check-equal? '("done") (outcomes agent "s"))
+        (close-agent agent))))
+  (let ([stopped #f])
+    (call-on-full-disk `(("go" ((slowly 10000 5) (do ,(lambda () (set! stopped #t))))))
+      (lambda (agent) (equal? "replying" (get (session-state agent "s") "reason"))) '()
+      (lambda (agent)
+        (pause! 50)
+        (check-raises error? (cancel-turn! agent "s" #f (large-request)))
+        (eventually "the reply is stopped" (lambda () stopped))
+        (set-room! agent plenty)
+        (eventually "there is room" (lambda () (eq? 'idle (wait-until-idle agent "s" 1000))))
+        (close-agent agent)))))
+
 (test "many sessions save at once, and one that is refused does not touch the others"
   (with-folder folder
     (call-with-agent folder plugins

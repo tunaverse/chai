@@ -3,11 +3,13 @@
 ;;; makes the state known only once the record is on the disk.
 (library (agent store)
   (export
-    open-store close-store! store-trouble storage
-    draft save! save-when! copy-session! delete-session! set-meta!
+    open-store close-store! keep-folder-while! store-trouble disk-trouble? storage
+    draft save! save-patiently! save-when! save-when-patiently! copy-session! delete-session!
+    set-meta! set-meta-patiently!
     session-state branch-at forget-states!
     session-version touch! wake-waiters! wait-store! with-store)
   (import (chezscheme) (json) (agent json) (agent errors) (agent system) (agent files) (agent state)
+    (agent apart)
     (rename (agent storage) (open-storage open-database)))
 
   (define-record-type store (nongenerative) (sealed #t)
@@ -20,7 +22,8 @@
             written          ; session -> the last number this process saved
             versions         ; session -> a count of changes, saved or not
             (mutable trouble)   ; #f, or why nothing can be saved now
-            (mutable stage)))   ; open, closing or closed
+            (mutable stage)      ; open, closing or closed
+            (mutable in-use?)))  ; whether anybody still acts for the folder's sessions
 
   (define storage store-storage)
 
@@ -47,7 +50,7 @@
                      (files-since folder (string->number (stored-meta storage "made")))))
                  (let ([store
                         (make-store folder storage lock (make-mutex) (make-condition) (make-condition) '()
-                          (string-table) (string-table) (string-table) #f 'open)])
+                          (string-table) (string-table) (string-table) #f 'open (lambda () #f))])
                    (fork-thread (lambda () (write-loop store)))
                    store)))))))
 
@@ -61,8 +64,14 @@
           (condition-wait (store-changed store) (store-mutex store))
           (loop)))))
 
+  ;; A tool that acts while its agent is closed can still do what the next
+  ;; one would find undone, so nobody else gets the folder while IN-USE?
+  ;; says so.
+  (define (keep-folder-while! store in-use?) (store-in-use?-set! store in-use?))
+
+  ;; Not for what waits, which must be left when it takes too long.
   (define-syntax with-store
-    (syntax-rules () [(_ store body ...) (with-mutex (store-mutex store) body ...)]))
+    (syntax-rules () [(_ store body ...) (undisturbed (with-mutex (store-mutex store) body ...))]))
 
   ;; READY? is called with the store's mutex held. #f when the time ran out.
   (define wait-store!
@@ -70,7 +79,7 @@
       [(store ready?) (wait-store! store ready? #f)]
       [(store ready? ms)
        (let ([deadline (and ms (deadline-after ms))])
-         (with-store store
+         (with-mutex (store-mutex store)
            (let loop ()
              (cond
                [(ready?) #t]
@@ -167,7 +176,7 @@
 
   (define (order! store patient? action)
     (let ([order (make-order action patient? #f)])
-      (with-store store
+      (with-mutex (store-mutex store)
         (unless (eq? (store-stage store) 'open) (refuse 'closed "the agent is closed"))
         (store-orders-set! store (cons order (store-orders store)))
         (condition-signal (store-work store))
@@ -215,58 +224,69 @@
   ;; A request saved before is not saved again; the result is then the one it
   ;; has. A record follows the end of the conversation, but for a moved, which
   ;; begins at the end of THERE, a branch worked out before, as the thread
-  ;; that saves for everyone should not read a long one.
+  ;; that saves for everyone should not read a long one. On a full disk it
+  ;; raises.
   (define save!
     (case-lambda
-      [(store session expected patient? drafts)
-       (save! store session expected patient? drafts #f)]
-      [(store session expected patient? drafts there)
-       (order! store patient?
-         (lambda (batch)
-           (define changes (batch-changes batch))
-           (define state (batch-state store batch session))
-           (define time (seconds-now))
-           (define (saved-before d)
-             (let ([row (and (draft-request d) (stored-request changes session (draft-request d)))])
-               (and row (cons (stored-n row) (stored-id row)))))
-           (define (parent-of type state)
-             (cond
-               [(not (in-tree? type)) #f]
-               [(and there (string=? type "moved")) (state-end there)]
-               [else (state-end state)]))
-           (define (save-each)
-             (let loop ([rest drafts] [state state] [saved '()])
-               (if (null? rest)
-                   (begin
-                     (batch-state-set! batch session state)
-                     (describe! changes session time state)
-                     (reverse saved))
-                   (let* ([d (car rest)] [type (draft-type d)] [n (+ (state-n state) 1)]
-                          [id (random-id)] [parent (parent-of type state)]
-                          [next (advance state (make-entry n id parent type (draft-body d))
-                                  (lambda (id) there))])
-                     (write-files! (store-folder store) (draft-files d))
-                     (insert-record! changes session n id parent type time (draft-request d)
-                       (draft-text d) (map car (draft-files d)))
-                     (loop (cdr rest) next (cons (cons n id) saved))))))
-           (cond
-             [(exists saved-before drafts) => list]
-             [(and expected (not (= expected (state-n state)))) #f]
-             [(> (state-n state) 0) (save-each)]
-             [(string=? (draft-type (car drafts)) "created")
-              (insert-session! changes session time)
-              (save-each)]
-             [else (refuse 'no-session "there is no such session" session)])))]))
+      [(store session expected drafts) (save! store session expected drafts #f)]
+      [(store session expected drafts there) (save-as #f store session expected drafts there)]))
+
+  ;; The same, but on a full disk it waits.
+  (define save-patiently!
+    (case-lambda
+      [(store session expected drafts) (save-patiently! store session expected drafts #f)]
+      [(store session expected drafts there) (save-as #t store session expected drafts there)]))
+
+  (define (save-as patient? store session expected drafts there)
+    (order! store patient?
+      (lambda (batch)
+        (define changes (batch-changes batch))
+        (define state (batch-state store batch session))
+        (define time (seconds-now))
+        (define (saved-before d)
+          (let ([row (and (draft-request d) (stored-request changes session (draft-request d)))])
+            (and row (cons (stored-n row) (stored-id row)))))
+        (define (parent-of type state)
+          (cond
+            [(not (in-tree? type)) #f]
+            [(and there (string=? type "moved")) (state-end there)]
+            [else (state-end state)]))
+        (define (save-each)
+          (let loop ([rest drafts] [state state] [saved '()])
+            (if (null? rest)
+                (begin
+                  (batch-state-set! batch session state)
+                  (describe! changes session time state)
+                  (reverse saved))
+                (let* ([d (car rest)] [type (draft-type d)] [n (+ (state-n state) 1)]
+                       [id (random-id)] [parent (parent-of type state)]
+                       [next (advance state (make-entry n id parent type (draft-body d))
+                               (lambda (id) there))])
+                  (write-files! (store-folder store) (draft-files d))
+                  (insert-record! changes session n id parent type time (draft-request d)
+                    (draft-text d) (map car (draft-files d)))
+                  (loop (cdr rest) next (cons (cons n id) saved))))))
+        (cond
+          [(exists saved-before drafts) => list]
+          [(and expected (not (= expected (state-n state)))) #f]
+          [(> (state-n state) 0) (save-each)]
+          [(string=? (draft-type (car drafts)) "created")
+           (insert-session! changes session time)
+           (save-each)]
+          [else (refuse 'no-session "there is no such session" session)]))))
 
   ;; Saves what (DECIDE state) returns, asking again whenever a record came
   ;; between. #f from it saves nothing.
-  (define save-when!
+  (define (save-when! store session decide) (decide-and-save save! store session decide #f))
+  (define save-when-patiently!
     (case-lambda
-      [(store session patient? decide) (save-when! store session patient? decide #f)]
-      [(store session patient? decide there)
-       (let loop ()
-         (let* ([state (session-state store session)] [drafts (decide state)])
-           (and drafts (or (save! store session (state-n state) patient? drafts there) (loop)))))]))
+      [(store session decide) (save-when-patiently! store session decide #f)]
+      [(store session decide there) (decide-and-save save-patiently! store session decide there)]))
+
+  (define (decide-and-save save! store session decide there)
+    (let loop ()
+      (let* ([state (session-state store session)] [drafts (decide state)])
+        (and drafts (or (save! store session (state-n state) drafts there) (loop))))))
 
   ;; Nothing when the session TO is there already.
   (define (copy-session! store from at told to)
@@ -295,8 +315,10 @@
         (delete-stored-session! changes session)
         (batch-state-set! batch session #f))))
 
-  (define (set-meta! store key value)
-    (order! store #t (lambda (batch) (set-stored-meta! (batch-changes batch) key value))))
+  (define (set-meta! store key value) (set-meta-as #f store key value))
+  (define (set-meta-patiently! store key value) (set-meta-as #t store key value))
+  (define (set-meta-as patient? store key value)
+    (order! store patient? (lambda (batch) (set-stored-meta! (batch-changes batch) key value))))
 
   (define probe-interval 300)
 
@@ -306,7 +328,7 @@
   ;; whether it has passed, or when space can be given back meanwhile; #f at
   ;; the end.
   (define (take-orders! store space-left?)
-    (with-store store
+    (with-mutex (store-mutex store)
       (let loop ()
         (cond
           [(pair? (store-orders store))
@@ -388,12 +410,19 @@
         (store-stage-set! store 'closing)
         (fail-orders! (store-orders store) c)
         (store-orders-set! store '()))
-      ;; Whoever waits for the end may open the folder again at once.
       (close-storage! (store-storage store))
-      (close-port (store-lock store))
-      (with-store store
-        (store-stage-set! store 'closed)
-        (condition-broadcast (store-changed store))))
+      ;; Whoever waits for the end may open the folder again at once.
+      (let ([in-use? ((store-in-use? store))])
+        (unless in-use? (close-port (store-lock store)))
+        (with-store store
+          (store-stage-set! store 'closed)
+          (condition-broadcast (store-changed store)))
+        (when in-use?
+          (let loop ()
+            (when ((store-in-use? store))
+              (pause! 10)
+              (loop)))
+          (close-port (store-lock store)))))
     (define closed (guard (c [#t c]) (refuse 'closed "the agent is closed")))
     ;; Whoever waits for this thread would wait for ever.
     (guard (c [#t (report 'chez-agent c) (finish! c)])

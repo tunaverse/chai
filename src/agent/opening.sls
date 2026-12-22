@@ -65,8 +65,8 @@
       (for-each (lambda (session) (take-locks! agent session)) sessions)
       (remove-old-work! agent sessions unreadable)
       (for-each (lambda (session) (note-the-end! agent session after)) sessions)
-      (set-meta! store "boot" boot)
-      (set-meta! store "ended" "no")
+      (set-meta-patiently! store "boot" boot)
+      (set-meta-patiently! store "ended" "no")
       sessions))
 
   ;; #f when another agent has the folder. LOAD! fills the registry once this
@@ -75,6 +75,7 @@
     (let ([store (open-store folder)])
       (and store
            (let ([agent (make-agent folder registry store run-session!)])
+             (keep-folder-while! store (lambda () (calls-at-work? agent)))
              (for-each (lambda (session) (wake-session! agent session))
                (guard (c [#t (close-store! store) (raise c)])
                  (agent-problem-set! agent (load!))
@@ -100,5 +101,6 @@
     (agent-stage-set! agent 'stopped)
     (for-each (lambda (session) (cancel-model-call! agent session)) (busy-sessions agent))
     (wait-for-sessions cancel-patience)
-    (set-meta! store "ended" "stop")
+    ;; Not worth a wait for a full disk: the next agent takes it for a crash.
+    (guard (c [(disk-trouble? c) (void)]) (set-meta! store "ended" "stop"))
     (close-store! store)))

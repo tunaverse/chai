@@ -316,7 +316,7 @@
 (test "tools that a client brings and takes away are told of from the next request on"
   (define lookup '(("name" . "lookup") ("description" . "") ("parameters" . (("type" . "object"))) ("client" . "c")))
   (define (offer! agent s tools)
-    (save! (agent-store agent) s #f #f
+    (save! (agent-store agent) s #f
       (list (draft "tools-offered" (list (cons "client" "c") (cons "tools" (list->vector tools)))))))
   (define (notify agent)
     (lambda (method params)

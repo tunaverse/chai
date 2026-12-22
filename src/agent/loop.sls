@@ -11,6 +11,7 @@
     (let loop ()
       (let* ([version (version-of agent session)] [state (state-of agent session)])
         (define (nothing-new?) (= version (version-of agent session)))
+        (when (run-failure run) (raise (run-failure run)))
         (unless (leaving?)
           (cond
             [(take-steps! agent run state (next-step state)) (loop)]
@@ -38,7 +39,7 @@
       [(check start settle) (start-call! agent session state (cadr step) (car step)) #f]
       [(cancel)
        (start-call! agent session state (cadr step) 'settle)
-       (cancel-call! agent session state (cadr step))
+       (cancel-call! agent session (cadr step))
        #f]
       [(finish)
        (finish-call! agent session (cadr step)
@@ -354,7 +355,7 @@
         (define there (branch-at store session to))
         (define told (told-at store session there (reply-text reply)))
         (unless
-          (save-when! store session #t
+          (save-when-patiently! store session
             (lambda (s)
               (and (state-moving s) (not (state-cancelled? s))
                    (list

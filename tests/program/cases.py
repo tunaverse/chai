@@ -306,6 +306,69 @@ def a_missing_command_folder(a):
     good(a)
 
 
+def fill(disk):
+    with open(disk + "/filler", "wb", buffering=0) as f:
+        for n in (1 << 16, 512):
+            try:
+                while True:
+                    f.write(b"x" * n)
+            except OSError:
+                pass
+
+
+@case
+def a_full_disk_stops_neither_a_cancel_nor_a_stop(a):
+    if sys.platform != "linux" or subprocess.run(["unshare", "-Urm", "true"], capture_output=True).returncode:
+        return "there are no namespaces here"
+    disk = a.small_disk("24m")
+    ticks = os.path.join(a.work, "ticks")
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    c.call("send", session="s", text=script("m1", [tool("bash", command="while true; do echo x >> ticks; sleep 0.05; done")]))
+    wait_for(lambda: os.path.exists(ticks))
+    # A journal that was written back to its beginning would have room.
+    until(c, v, lambda v: "tool-started" in kinds(v.records))
+    fill(disk)
+    assert "full" in refused(-32603, c, "cancel", session="s", turn=1, request="r" * 5000)
+    time.sleep(2.5)
+    size = os.path.getsize(ticks)
+    time.sleep(0.5)
+    assert os.path.getsize(ticks) == size
+    start = time.time()
+    c.call("stop", now=True)
+    assert a.process.wait(12) == 0
+    os.remove(disk + "/filler")
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: v.state["activity"] == "waiting" and "not known" in v.state["reason"])
+
+
+@case
+def threads_that_cannot_be_started(a):
+    real = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.exists(real + "/systemd/private"):
+        return "there is no systemd here"
+    for name in ("systemd", "bus"):
+        os.symlink(os.path.join(real, name), os.path.join(a.run, name))
+    a.wrap = ["systemd-run", "--user", "--scope", "--quiet", "-p", "TasksMax=16"]
+    a.serve()
+    c = a.client()
+    c.call("create", session="s", folder=a.work)
+    c.call("send", session="s", text=script("m1", [tool("ledger", line="x") for _ in range(2)] + [tool("bash", command="sleep 0.5") for _ in range(24)]))
+    failed, end = 0, time.time() + 40
+    while (state := c.call("state", session="s"))["activity"] != "idle":
+        assert time.time() < end, state
+        # A command's shell may not have been able to start it either.
+        if state["activity"] == "waiting":
+            failed += "the agent failed on this session" in state["reason"]
+            time.sleep(1)
+            c.go_on("s")
+        time.sleep(0.1)
+    assert failed and len(results(a.records("s"))) == 26 and len(open(a.work + "/ledger").read().splitlines()) == 2, failed
+    c.call("delete", session="s")
+
+
 def restarted_machine(a):
     """What the agent finds after the machine was started again."""
     for g in groups(a):

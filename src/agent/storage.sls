@@ -150,13 +150,13 @@
 
   ;; What a query that is known to work gives when JSON in a record is not.
   (define wrong 1)
-  (define busy 5) (define interrupted 8) (define failed-disk 10) (define corrupt 11) (define full 13)
+  (define busy 5) (define read-only 8) (define failed-disk 10) (define corrupt 11) (define full 13)
   (define cannot-open 14)
 
   ;; The disk's state, which may pass, not the fault of what was saved.
   (define (storage-trouble? c)
     (and (sqlite-error? c)
-         (memv (primary-code c) (list busy interrupted failed-disk corrupt full cannot-open))
+         (memv (primary-code c) (list busy read-only failed-disk corrupt full cannot-open))
          #t))
   (define (primary-code c) (fxlogand (sqlite-error-code c) 255))
 

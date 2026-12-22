@@ -1,7 +1,7 @@
 (library (agent live)
   (export make-live live-append! live-remove! live-pieces piece-key piece-kind piece-name
     piece-asked piece-from)
-  (import (chezscheme))
+  (import (chezscheme) (agent apart))
 
   (define-record-type piece (nongenerative) (sealed #t)
     (fields key kind name
@@ -31,8 +31,11 @@
           (piece-size-set! p longest-output)
           (piece-base-set! p (fx+ (piece-base p) dropped))))))
 
+  (define-syntax with-live
+    (syntax-rules () [(_ live body ...) (undisturbed (with-mutex (live-mutex live) body ...))]))
+
   (define (live-append! live session key kind name asked text)
-    (with-mutex (live-mutex live)
+    (with-live live
       (let* ([pieces (hashtable-ref (live-sessions live) session '())]
              [p (or (find (lambda (p) (string=? (piece-key p) key)) pieces)
                     (let ([p (make-piece key kind name asked "" 0 0)])
@@ -41,18 +44,18 @@
         (append-text! p text))))
 
   (define (live-remove! live session gone?)
-    (with-mutex (live-mutex live)
+    (with-live live
       (let ([left (remp gone? (hashtable-ref (live-sessions live) session '()))])
         (if (null? left)
             (hashtable-delete! (live-sessions live) session)
             (hashtable-set! (live-sessions live) session left)))))
 
   (define (live-pieces live session)
-    (with-mutex (live-mutex live) (hashtable-ref (live-sessions live) session '())))
+    (with-live live (hashtable-ref (live-sessions live) session '())))
 
   ;; The text from place AT on, or from the earliest still held, and the
   ;; place where it begins.
   (define (piece-from live p at)
-    (with-mutex (live-mutex live)
+    (with-live live
       (let ([start (max at (piece-base p))])
         (values (substring (piece-text p) (- start (piece-base p)) (piece-size p)) start)))))

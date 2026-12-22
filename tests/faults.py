@@ -49,7 +49,7 @@ FAULTS = [
     ("two agents open one folder", "system.sls",
      "(fx= 0 (c-flock fd lock-exclusive-nonblocking))", "#t", ["storage"]),
     ("a move is lost", "commands.sls",
-     "(save! store session (state-n s) #f (list (moved s)) (place-branch place))", "(list 1)", ["tree"]),
+     "(save! store session (state-n s) (list (moved s)) (place-branch place))", "(list 1)", ["tree"]),
     ("a move is made again", "commands.sls",
      "(define before (earlier agent session request))\n      (cond\n        [before (if",
      "(define before #f)\n      (cond\n        [before (if", ["tree"]),

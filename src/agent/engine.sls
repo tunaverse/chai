@@ -3,7 +3,8 @@
     make-agent agent? agent-folder agent-registry agent-store agent-live agent-stage
     agent-stage-set! agent-presence agent-problem agent-problem-set!
 
-    run-session run-canceller-set! begin-call! end-call! begin-cancel! leave!
+    run-session run-failure run-canceller-set! fail-run! begin-call! end-call! begin-cancel!
+    forget-cancel!     calls-at-work? leave!
 
     state-of version-of agent-save! wake-session! busy-sessions session-busy? session-trouble
     cancel-model-call! stop-turn!
@@ -20,8 +21,9 @@
             changed
             runs        ; session -> run, while its thread is alive
             troubles    ; session -> what its thread raised
-            calls       ; session -> the calls that threads look after
-            cancelling  ; session -> those that were told to end
+            calls       ; session -> (call . what tells its tool to end) ..., of
+                        ; those that threads look after
+            cancelling  ; session -> (call . #t) ..., of those that were told to end
             locks       ; key -> (session . call)
             (mutable stage)          ; running, leaving or stopped
             (mutable problem))       ; why no turn may run, or #f
@@ -35,10 +37,11 @@
   (define (string-table) (make-hashtable string-hash string=?))
 
   (define-record-type run (nongenerative) (sealed #t)
-    (fields session (mutable canceller)))
+    (fields session (mutable canceller)
+            (mutable failure)))   ; what a thread of its calls raised, or #f
 
   (define-syntax with-agent
-    (syntax-rules () [(_ agent body ...) (with-mutex (agent-mutex agent) body ...)]))
+    (syntax-rules () [(_ agent body ...) (undisturbed (with-mutex (agent-mutex agent) body ...))]))
 
   (define (state-of agent session) (session-state (agent-store agent) session))
   (define (version-of agent session)
@@ -46,7 +49,7 @@
 
   ;; What the loop saves waits for a full disk.
   (define (agent-save! agent session expected . drafts)
-    (save! (agent-store agent) session expected #t drafts))
+    (save-patiently! (agent-store agent) session expected drafts))
 
   (define (busy-sessions agent)
     (with-agent agent (vector->list (hashtable-keys (agent-runs agent)))))
@@ -79,31 +82,45 @@
           (forget-idle! agent))))
     (when (and (not (agent-problem agent)) (eq? (agent-stage agent) 'running)
                (guard (c [(session-error? c) #f]) (work-left? (state-of agent session))))
-      (let ([run (with-agent agent
-                   (hashtable-delete! (agent-troubles agent) session)
-                   (and (not (hashtable-contains? (agent-runs agent) session))
-                        (let ([run (make-run session #f)])
-                          (hashtable-set! (agent-runs agent) session run)
-                          run)))])
-        (when run (run! run)))))
+      (undisturbed
+        (let ([run (with-agent agent
+                     (hashtable-delete! (agent-troubles agent) session)
+                     (and (not (hashtable-contains? (agent-runs agent) session))
+                          (let ([run (make-run session #f #f)])
+                            (hashtable-set! (agent-runs agent) session run)
+                            run)))])
+          (when run (run! run))))))
+
+  ;; Ends the session's run with C, so that the user is told and nothing is
+  ;; tried again before he says so. False when there is no run.
+  (define (fail-run! agent session c)
+    (with-agent agent
+      (let ([run (hashtable-ref (agent-runs agent) session #f)])
+        (and run (begin (run-failure-set! run c) #t)))))
 
   ;; #f when the call is there already. The caller holds the agent's mutex.
-  (define (add-call! table session call)
+  (define (add-call! table session call value)
     (let ([calls (hashtable-ref table session '())])
-      (and (not (member call calls)) (begin (hashtable-set! table session (cons call calls)) #t))))
+      (and (not (assoc call calls))
+           (begin (hashtable-set! table session (cons (cons call value) calls)) #t))))
   (define (remove-call! table session call)
-    (let ([left (remove call (hashtable-ref table session '()))])
+    (let ([left (remp (lambda (c) (string=? (car c) call)) (hashtable-ref table session '()))])
       (if (null? left) (hashtable-delete! table session) (hashtable-set! table session left))))
 
-  (define (begin-call! agent session call)
-    (with-agent agent (add-call! (agent-calls agent) session call)))
+  (define (begin-call! agent session call stop!)
+    (with-agent agent (add-call! (agent-calls agent) session call stop!)))
   (define (begin-cancel! agent session call)
-    (with-agent agent (add-call! (agent-cancelling agent) session call)))
+    (with-agent agent (add-call! (agent-cancelling agent) session call #t)))
+  (define (forget-cancel! agent session call)
+    (with-agent agent (remove-call! (agent-cancelling agent) session call)))
   (define (end-call! agent session call)
     (with-agent agent
       (remove-call! (agent-calls agent) session call)
       (remove-call! (agent-cancelling agent) session call))
     (touch! (agent-store agent) session))
+
+  (define (calls-at-work? agent)
+    (with-agent agent (> (hashtable-size (agent-calls agent)) 0)))
 
   ;; Whether RUN had nothing more to do and has left: no call is under way,
   ;; and NOTHING-NEW?, asked while nobody can wake the session, says so too.
@@ -119,8 +136,15 @@
                          (and run (run-canceller run))))])
       (when canceller (cancel! canceller))))
 
+  ;; When the cancel cannot be saved, what goes on is stopped all the same:
+  ;; it can be what fills the disk.
   (define (stop-turn! agent session drafts-for)
-    (save-when! (agent-store agent) session #f drafts-for)
+    (guard (c [(disk-trouble? c)
+               (cancel-model-call! agent session)
+               (for-each (lambda (call) ((cdr call)))
+                 (with-agent agent (hashtable-ref (agent-calls agent) session '())))
+               (raise c)])
+      (save-when! (agent-store agent) session drafts-for))
     (when (state-cancelled? (state-of agent session)) (cancel-model-call! agent session))
     (wake-session! agent session))
 
@@ -129,7 +153,8 @@
     (define locks (agent-locks agent))
     (let loop ()
       (cond
-        [(with-agent agent
+        ;; A wait, so not undisturbed.
+        [(with-mutex (agent-mutex agent)
            (let ([owner (hashtable-ref locks key #f)])
              (cond
                [(or (not owner) (equal? owner me)) (hashtable-set! locks key me) #t]

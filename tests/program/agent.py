@@ -147,7 +147,7 @@ class Agent:
         self.settings = os.path.join(self.home, ".config/chez-agent")
         os.makedirs(self.settings, exist_ok=True)
         self.socket = os.path.join(self.run, "chez-agent", "socket")
-        self.wrap, self.process = list(wrap), None
+        self.wrap, self.process, self.holder = list(wrap), None, None
         self.environment = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
         self.environment.update(HOME=self.home, XDG_RUNTIME_DIR=self.run, MOCK_PORT=str(self.vendor.port), **environment)
         self.init(init or "")
@@ -155,6 +155,19 @@ class Agent:
     def init(self, text):
         with open(os.path.join(self.settings, "init.ss"), "w") as f:
             f.write('(load-plugin "%s/init.ss")\n%s\n' % (HERE, text))
+
+    def small_disk(self, size):
+        """Has the data on a filesystem of its own, which is in a namespace that outlives the agent."""
+        disk = os.path.join(self.base, "disk")
+        os.mkdir(disk)
+        self.holder = subprocess.Popen(["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs -o size=%s tmpfs "$1" && echo ready && exec sleep 1000' % size,
+                                        "sh", disk], stdout=subprocess.PIPE)
+        assert self.holder.stdout.readline() == b"ready\n"
+        self.wrap = ["nsenter", "-t", str(self.holder.pid), "-U", "-m", "--preserve-credentials"]
+        self.environment["XDG_DATA_HOME"] = disk
+        seen = "/proc/%d/root%s" % (self.holder.pid, disk)
+        self.data = seen + "/chez-agent"
+        return seen
 
     def command(self, *arguments, timeout=60, **extra):
         return subprocess.run([PROGRAM, *arguments], env=dict(self.environment, **extra), stdin=subprocess.DEVNULL,
@@ -222,6 +235,9 @@ class Agent:
     def remove(self):
         self.kill()
         self.vendor.stop()
+        if self.holder:
+            self.holder.kill()
+            self.holder.wait()
         shutil.rmtree(self.base, ignore_errors=True)
 
 

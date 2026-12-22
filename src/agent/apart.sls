@@ -1,5 +1,5 @@
 (library (agent apart)
-  (export start-thread run-apart)
+  (export start-thread run-apart undisturbed)
   (import (chezscheme) (agent errors) (agent system))
 
   ;; A forked thread's own exit handler ends the thread without a word, so
@@ -10,17 +10,31 @@
     (abort-handler refuse-leaving)
     (reset-handler refuse-leaving))
 
-  ;; ENDED is called with what THUNK raised, or #f, once it has ended.
+  ;; ENDED is called with what THUNK raised, or #f, once it has ended; and
+  ;; here, with why, when there can be no more threads. False then.
   (define (start-thread thunk ended)
-    (fork-thread
-      (lambda ()
-        (ended
-          (guard (c [#t c])
-            (refuse-to-leave!)
-            (thunk)
-            #f)))))
+    (let ([trouble
+           (guard (c [#t c])
+             (fork-thread
+               (lambda ()
+                 (ended
+                   (guard (c [#t c])
+                     (refuse-to-leave!)
+                     (thunk)
+                     #f))))
+             #f)])
+      (when trouble (ended trouble))
+      (not trouble)))
+
+  (define whole? (make-thread-parameter #f))
+
+  ;; For a change to what other threads read, which would otherwise be left
+  ;; half made when run-apart gives up what makes it.
+  (define-syntax undisturbed
+    (syntax-rules () [(_ body ...) (parameterize ([whole? #t]) body ...)]))
 
   (define ticks-between-looks 1000000)
+  (define ticks-when-left 1000)
 
   ;; Runs THUNK on a thread of its own. Gives (returned VALUE), (raised
   ;; CONDITION) or, after MS, or once STOP? says so, (left). A thunk left
@@ -33,8 +47,8 @@
     (define left? #f)
     (define end (and ms (+ (monotonic-milliseconds) ms)))
     (define (look)
-      (when left? (raise 'left-behind))
-      (set-timer ticks-between-looks))
+      (when (and left? (not (whole?))) (raise 'left-behind))
+      (set-timer (if left? ticks-when-left ticks-between-looks)))
     (define (finish! r)
       (with-mutex mutex (set! result r) (condition-broadcast ended)))
     (fork-thread
@@ -42,6 +56,8 @@
         (finish!
           (guard (c [#t (list 'raised c)])
             (refuse-to-leave!)
+            ;; A thread begins with the parameters of the one that made it.
+            (whole? #f)
             (timer-interrupt-handler look)
             (set-timer ticks-between-looks)
             (let ([value (thunk)])
