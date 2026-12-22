@@ -62,8 +62,11 @@
   (define (words parts)
     (apply string-append
       (map (lambda (part)
-             (cond [(text? part) (text-content part)] [(image? part) "(image)"] [(document? part) "(document)"]
-                   [else ""]))
+             (cond
+               [(text? part) (text-content part)]
+               [(image? part) "(image)"]
+               [(document? part) "(document)"]
+               [else ""]))
            parts)))
 
   ;; A model that is sent the conversation itself, with a request to

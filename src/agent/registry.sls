@@ -4,7 +4,7 @@
     make-registry call-with-registry find-tool registered-tools find-provider registered-hooks
     prompt-sections default-settings registry-problem
 
-    make-agent-tool agent-tool? agent-tool-name agent-tool-description agent-tool-parameters
+    make-agent-tool agent-tool-name agent-tool-description agent-tool-parameters
     agent-tool-start agent-tool-settle agent-tool-cancel
     register-provider! register-tool! register-hook! register-prompt-section!
     set-default-settings! load-plugin

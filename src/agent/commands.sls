@@ -4,7 +4,7 @@
   (export
     create! delete! fork! sessions send-message! take-back-messages! end-turn! go-on!
     answer-request! move-to! label-record! tree-of history-of change! ask-for-context!
-    watch-from watch-last)
+    watch-from)
   (import (chezscheme) (json) (agent json) (agent errors) (agent system) (agent files) (agent state)
     (agent storage) (agent store) (agent tree) (agent registry) (agent engine) (agent status))
 
@@ -86,47 +86,46 @@
              (json-ref (record->json (stored-record (from agent) session id)) "body")))
          (items ids)))
 
+  ;; An empty one is saved for a request, so that asking again does not take
+  ;; what has come since.
   (define (take-back-messages! agent session request)
-    (let ([before (earlier agent session request)])
-      (messages-of agent session
-        (if before
-            (json-ref before "body" "messages")
-            (let ([ids '#()])
-              (save-when! (agent-store agent) session #f
-                (lambda (s)
-                  (set! ids (ids-of (state-pending s)))
-                  ;; An empty one is saved for the request, so that asking
-                  ;; again does not take what has come since.
-                  (and (or request (not (equal? ids '#())))
-                       (list (draft "taken-back" (object (field "messages" ids)) request)))))
-              (wake-session! agent session)
-              ids)))))
+    (define ids '#())
+    (unless (earlier agent session request)
+      (save-when! (agent-store agent) session #f
+        (lambda (s)
+          (set! ids (ids-of (state-pending s)))
+          (and (or request (pair? (state-pending s)))
+               (list (draft "taken-back" (object (field "messages" ids)) request)))))
+      (wake-session! agent session))
+    (let ([saved (earlier agent session request)])
+      (messages-of agent session (if saved (json-ref saved "body" "messages") ids))))
 
   ;; Ends TURN, or the one there is when it is #f, and takes back what
   ;; waits. For a turn that has ended it gives what the cancel of it took.
   (define (end-turn! agent session turn request)
-    (define taken #f)
-    (define before (earlier agent session request))
-    (unless before
+    (define ids #f)
+    (define (take type s)
+      (set! ids (ids-of (state-pending s)))
+      (list
+        (draft type (object (field "turn" (state-turn s)) (field "messages" ids)) request)))
+    (define (record-of-this)
+      (let* ([turn (or turn (state-turn (state-of agent session)))]
+             [row (record-of-turn (from agent) session turn)])
+        (and row (record->json row))))
+    (unless (earlier agent session request)
       (stop-turn! agent session
         (lambda (s)
-          (define this? (or (not turn) (= turn (state-turn s))))
-          (define ids (ids-of (state-pending s)))
-          (define body (object (field "turn" (state-turn s)) (field "messages" ids)))
-          (define (take type) (set! taken ids) (list (draft type body request)))
-          (set! taken #f)
+          (set! ids #f)
           (cond
-            [(and this? (state-open? s) (not (state-cancelled? s))) (take "cancel")]
-            [(and this? (not (state-open? s)) (pair? (state-pending s))) (take "taken-back")]
+            [(not (= (or turn (state-turn s)) (state-turn s))) #f]
+            [(and (state-open? s) (not (state-cancelled? s))) (take "cancel" s)]
+            [(and (not (state-open? s)) (pair? (state-pending s))) (take "taken-back" s)]
             [else #f]))))
     (messages-of agent session
       (cond
-        [before (json-ref before "body" "messages")]
-        [taken taken]
-        [else
-         (let* ([turn (or turn (state-turn (state-of agent session)))]
-                [row (record-of-turn (from agent) session turn)])
-           (and row (json-ref (record->json row) "body" "messages")))])))
+        [(earlier agent session request) => (lambda (r) (json-ref r "body" "messages"))]
+        [ids ids]
+        [else (json-ref (record-of-this) "body" "messages")])))
 
   ;; Also after the agent failed on the session, when there may be nothing
   ;; that a record could say.
@@ -235,12 +234,4 @@
     (unless (stored-session-exists? (from agent) session)
       (refuse 'no-session "there is no such session" session))
     (let ([known (and (> n 0) (stored-record-at (from agent) session n))])
-      (make-watch agent session (if (and known (equal? (stored-id known) id)) n 0))))
-
-  ;; A client that wants the LIMIT last records of the branch and what comes
-  ;; after them. Gives the watch, the records, and the end to ask history-of
-  ;; for those before them, or #f.
-  (define (watch-last agent session limit)
-    (let ([s (state-of agent session)])
-      (let-values ([(records before) (history (agent-store agent) session (state-end s) limit)])
-        (values (make-watch agent session (state-n s)) records before)))))
+      (make-watch agent session (if (and known (equal? (stored-id known) id)) n 0)))))

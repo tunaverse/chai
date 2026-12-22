@@ -1,9 +1,8 @@
 ;;; What is too large for a record is a file beside the database, named by its
 ;;; contents, so that a fork can share it and one sent twice is kept once.
 (library (agent files)
-  (export content->parts parts->content parts-text bounded-parts text-parts
-    file-path make-files-folder! write-files! delete-files! kept-files
-    work-folder remove-work-folder!)
+  (export content->parts parts->content bounded-parts
+    make-files-folder! write-files! delete-files! kept-files work-folder remove-work-folder!)
   (import (chezscheme) (digest) (host) (ai) (agent json) (agent system))
 
   (define (files-folder folder) (path-join folder "files"))
@@ -50,8 +49,6 @@
           (put! (fx+ at 1) (fxsrl group 8))
           (put! (fx+ at 2) group)))))
 
-  (define (text-parts text) (vector (object (field "type" "text") (field "text" text))))
-
   ;; CONTENT is what user-message takes: a string, or texts, images and
   ;; documents. Gives the parts as a record holds them, and the files they
   ;; name, each (NAME . BYTES).
@@ -86,11 +83,6 @@
               (from-file (lambda (bytes) (make-document (get "media-type") bytes (get "name"))))]
              [else (make-text (get "text"))]))
          (items parts)))
-
-  (define (parts-text parts)
-    (apply string-append
-      (map (lambda (part) (or (json-ref part "text") (format "(~a)" (json-ref part "type"))))
-           (items parts))))
 
   ;; ---------------------------------------------------------------- long text
 

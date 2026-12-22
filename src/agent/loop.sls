@@ -100,7 +100,10 @@
     (define old (state-context state))
     ;; A session gets the defaults of the day when it first asks a model.
     (define missing
-      (if old '() (without-fields (default-settings (agent-registry agent)) (map car (state-settings state)))))
+      (if old
+          '()
+          (without-fields (default-settings (agent-registry agent))
+            (map car (state-settings state)))))
     (let-values ([(system problems) (system-prompt agent session state)])
       (let ([settings (replace-fields missing (state-settings state))])
         (apply agent-save! agent session (state-n state)
@@ -145,7 +148,8 @@
       [(or failure (memq (reply-stop reply) '(failed refusal)))
        (make-answer reply
          (or failure
-             (object (field "kind" "provider") (field "message" "the provider said that it failed, and not how")))
+             (object (field "kind" "provider")
+               (field "message" "the provider said that it failed, and not how")))
          (retry-delay reply tries))]
       ;; The vendor is well, so there is nothing to wait for.
       [(and (eq? (reply-stop reply) 'end) (blank? (reply-text reply)))

@@ -9,6 +9,8 @@
 
   ;; Not an error of the tool's: nobody waits for the call any more.
   (define-condition-type &call-ended &error make-call-ended call-ended?)
+  (define (over? c)
+    (or (call-ended? c) (and (session-error? c) (eq? (session-error-kind c) 'closed))))
   (define (end-here)
     (raise (condition (make-call-ended) (make-message-condition "the call has ended"))))
 
@@ -132,11 +134,11 @@
       result)
     (define (settle)
       (if (and tool (agent-tool-settle tool))
-          (guard (x [(call-ended? x) (raise x)] [#t (unknown (condition-text x))])
+          (guard (x [(over? x) (raise x)] [#t (unknown (condition-text x))])
             (checked ((agent-tool-settle tool) call data)))
           (unknown "The agent stopped while this ran, and nothing can tell what became of it.")))
     (define (start)
-      (guard (x [(call-ended? x) (raise x)]
+      (guard (x [(over? x) (raise x)]
                 [intended?
                  (let ([outcome (settle)])
                    (if (eq? outcome 'not-started) (failed (condition-text x)) outcome))]

@@ -7,7 +7,7 @@
 ;;; turn that goes on in it, come from one branch.
 (library (agent state)
   (export
-    make-entry entry-n entry-id entry-parent entry-type entry-body
+    make-entry entry-n
     empty-state advance state-from-records branch-state in-tree?
 
     state-n state-end state-created state-settings state-setting state-parent state-offered
@@ -17,11 +17,11 @@
     state-failure state-retry-at state-requests state-held state-moving state-owed-here?
     state-unknown? current-tools find-call same-conversation?
 
-    item? item-kind item-n item-id item-value
+    item-kind item-n item-id item-value
     context-n context-id context-system context-tools context-effort context-summary
     pending-id pending-parts pending-mode pending-author
-    call-state? call-state-id call-state-part call-state-status call-state-data call-state-locks call-state-outcome call-state-words call-state-answers
-    call-state-name call-state-done?
+    call-state-id call-state-name call-state-part call-state-status call-state-done?
+    call-state-data call-state-locks call-state-answers
     asked-id asked-call asked-kind asked-question
     tool-named
 
@@ -162,7 +162,9 @@
       (lambda (tools change)
         (let ([added (items (json-ref change "added"))] [removed (items (json-ref change "removed"))])
           (append
-            (remp (lambda (t) (or (member (json-ref t "name") removed) (tool-named (json-ref t "name") added)))
+            (remp
+              (lambda (t)
+                (let ([name (json-ref t "name")]) (or (member name removed) (tool-named name added))))
               tools)
             added)))
       tools changes))
@@ -278,8 +280,8 @@
     (define parts (if status (filter tool-call? (reply-parts reply)) '()))
     ;; Our own ids, since vendors repeat theirs.
     (map (lambda (part place)
-           (make-call-state (format "c~a_~a" (json-ref (entry-body e) "asked") place) part status #f '() #f
-             #f '()))
+           (make-call-state (format "c~a_~a" (json-ref (entry-body e) "asked") place) part status
+             #f '() #f #f '()))
          parts (map add1 (iota (length parts)))))
 
   (define (shown-text? reply)
@@ -384,9 +386,12 @@
              (vector (call-state-part c) (get "parts") (not (equal? (get "outcome") "done"))))))]
       [("request")
        (let ([c (unfinished-call)] [approval? (equal? (get "kind") "approval")])
-         (when (and approval? (not (eq? (call-state-status c) 'new))) (misfit "asked already" (get "call")))
+         (when (and approval? (not (eq? (call-state-status c) 'new)))
+           (misfit "asked already" (get "call")))
          (state-with
-           (if approval? (change-call s (get "call") (lambda (c) (call-state-with c [status 'asked]))) s)
+           (if approval?
+               (change-call s (get "call") (lambda (c) (call-state-with c [status 'asked])))
+               s)
            [requests
             (append (state-requests s)
               (list (make-asked (entry-id e) (get "call") (get "kind") (get "question"))))]))]
@@ -416,7 +421,10 @@
          [(state-unknown? s)
           (state-with s
             [calls
-             (map (lambda (c) (if (equal? (call-state-outcome c) "unknown") (call-state-with c [outcome "told"]) c))
+             (map (lambda (c)
+                    (if (equal? (call-state-outcome c) "unknown")
+                        (call-state-with c [outcome "told"])
+                        c))
                   (state-calls s))])]
          [else (misfit "nothing waits to be continued")])]
       [("context-asked") (state-with s [wanted (get "how")])]
@@ -456,7 +464,8 @@
   (define (advance s e branch-at)
     (define type (entry-type e))
     (define (get name) (json-ref (entry-body e) name))
-    (define (check-turn) (unless (eqv? (get "turn") (state-turn s)) (misfit "that turn has ended" (get "turn"))))
+    (define (check-turn)
+      (unless (eqv? (get "turn") (state-turn s)) (misfit "that turn has ended" (get "turn"))))
     (define joint? (member type '("moved" "forked")))
     (cond
       [(not (in-tree? type)) (when (entry-parent e) (misfit "has no place in the tree" type))]
@@ -606,8 +615,9 @@
         [(allowed) `((start ,c))]
         [(cut) `((finish ,c "not-run" ,cut-text))]
         [(denied)
-         `((finish ,c "denied"
-             ,(if (call-state-words c) (string-append refused-text " They said: " (call-state-words c)) refused-text)))]
+         (let ([words (call-state-words c)])
+           `((finish ,c "denied"
+               ,(if words (string-append refused-text " They said: " words) refused-text))))]
         [(started) `((settle ,c))]
         [else '()]))
     (define (cancel-step c)
@@ -617,7 +627,8 @@
     (define (ask takes when)
       (if (state-context s) `((ask ,(ids takes) ,when)) '((open-context "start"))))
     (define (has-vendor-data?)
-      (exists (lambda (i) (and (eq? (item-kind i) 'reply) (> (item-n i) (state-cut s)))) (state-items s)))
+      (exists (lambda (i) (and (eq? (item-kind i) 'reply) (> (item-n i) (state-cut s))))
+        (state-items s)))
     (define limit (state-setting s "step-limit"))
     (define failure (state-failure s))
     (cond
@@ -655,5 +666,7 @@
        '((end-turn "cut" "the reply was cut at the output limit"))]
       [else '((end-turn "done" #f))]))
 
-  (define (idle? s) (equal? (next-step s) '((idle))))
-  (define (work-left? s) (let ([steps (next-step s)]) (and (pair? steps) (not (equal? steps '((idle))))))))
+  (define (idle-step? steps) (and (pair? steps) (eq? (caar steps) 'idle)))
+  (define (idle? s) (idle-step? (next-step s)))
+  (define (work-left? s)
+    (let ([steps (next-step s)]) (and (pair? steps) (not (idle-step? steps))))))

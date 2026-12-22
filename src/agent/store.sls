@@ -4,7 +4,7 @@
 ;;; once the record is on the disk.
 (library (agent store)
   (export
-    open-store close-store! store? store-folder store-trouble storage
+    open-store close-store! store-trouble storage
     draft save! save-when! copy-session! delete-session! set-meta!
     session-state branch-at forget-states!
     session-version touch! wait-store! with-store)

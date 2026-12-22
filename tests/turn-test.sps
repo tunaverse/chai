@@ -1,5 +1,6 @@
 (import (chezscheme) (test) (support) (scripted) (ai) (agent) (agent plugin) (only (agent system) pause!)
-  (only (ai format) request-messages))
+  (only (ai format) request-messages) (only (agent store) save! draft)
+  (only (agent engine) agent-store agent-client-tool-set! agent-result-saved-set!))
 
 (define echo
   (make-agent-tool "echo" "Say it back" '()
@@ -11,6 +12,8 @@
      (let ([script (make-script lines)])
        (call-with-test-agent (apply scripted-plugins script more)
          (lambda (agent session) body ...)))]))
+
+(define (text-of content) (apply string-append (map text-content content)))
 
 (define plain (list (lambda () (register-tool! echo))))
 
@@ -158,7 +161,7 @@
         (check-equal? 1 (count-of "model-started" agent s))
         (check-equal? 1 (vector-length (get (session-state agent s) "queue")))
         ;; Taking it back leaves nothing to wait for.
-        (check-equal? '(("next")) (map (lambda (c) (map text-content c)) (take-back! agent s)))
+        (check-equal? '("next") (map text-of (take-back! agent s)))
         (check-equal? 'idle (wait agent s))))))
 
 (test "what waits after a failed turn starts when the user goes on"
@@ -193,10 +196,10 @@
     (check-equal? '() (take-back! agent s "r3"))
     (send! agent s "z")
     (check-equal? '() (take-back! agent s "r3"))
-    (check-equal? '(("z")) (map (lambda (c) (map text-content c)) (cancel-turn! agent s 2)))
-    (check-equal? '(("z")) (map (lambda (c) (map text-content c)) (cancel-turn! agent s 2)))
+    (check-equal? '("z") (map text-of (cancel-turn! agent s 2)))
+    (check-equal? '("z") (map text-of (cancel-turn! agent s 2)))
     (wait agent s)
-    (check-equal? '(("z")) (map (lambda (c) (map text-content c)) (cancel-turn! agent s 2)))
+    (check-equal? '("z") (map text-of (cancel-turn! agent s 2)))
     (check-equal? 1 (count-of "cancel" agent s))))
 
 (test "a cancel stops the reply, and the model knows what the user read of it"
@@ -226,7 +229,7 @@
         (lambda ()
           (register-prompt-section! "slow" (lambda (session) (let loop () (when hold (pause! 5) (loop))) #f))))
       (send! agent s "go")
-      (check-equal? '(("go")) (map (lambda (c) (map text-content c)) (cancel-turn! agent s)))
+      (check-equal? '("go") (map text-of (cancel-turn! agent s)))
       (set! hold #f)
       (wait agent s)
       (check-equal? 0 (count-of "model-started" agent s)))))
@@ -286,3 +289,70 @@
     (change-settings! agent s '((provider . "scripted") (model . #f)))
     (say agent s "b")
     (check-equal? "no model is set" (get (last-body agent s "turn-ended") "message"))))
+
+(test "whenever a message comes, it is answered once or taken back once"
+  (random-seed 3)
+  (let ([sent '()] [back '()] [quick (tool "quick" (lambda (call) (done "x")))])
+    (with-script (script agent s)
+      (map (lambda (i) (list (format "m~a" i) '((call "quick")) "end")) (filter even? (iota 200)))
+      (list quick)
+      (do ([i 0 (+ i 1)]) ((= i 200))
+        (let ([text (format "m~a" i)])
+          (send! agent s text (if (= 0 (random 2)) 'steer 'follow-up))
+          (set! sent (cons text sent))
+          (when (= 0 (random 4)) (set! back (append (map text-of (take-back! agent s)) back)))
+          (when (= 0 (random 3)) (pause! (random 12)))))
+      (wait agent s)
+      (let* ([texts (map (lambda (r) (cons (get r "id") (get (vector-ref (get r "body" "parts") 0) "text")))
+                         (filter (lambda (r) (equal? (get r "type") "user-message")) (records agent s)))]
+             [taken (apply append
+                      (map (lambda (b) (map (lambda (id) (cdr (assoc id texts))) (vector->list (get b "takes"))))
+                           (bodies agent s "model-started")))])
+        (check-equal? (sort string<? sent) (sort string<? (append taken back))))
+      ;; The last request shows each that was taken, once and in its place.
+      (let ([shown (filter string? (shown (car (script-requests script))))])
+        (check-equal? (length shown) (length (remp (lambda (t) (member t back)) sent)))))))
+
+(test "tools that a client brings and takes away are told of from the next request on"
+  (define lookup '(("name" . "lookup") ("description" . "") ("parameters" . (("type" . "object"))) ("client" . "c")))
+  (define (offer! agent s tools)
+    (save! (agent-store agent) s #f #f
+      (list (draft "tools-offered" (list (cons "client" "c") (cons "tools" (list->vector tools)))))))
+  (with-script (script agent s)
+    '(("a" ((call "lookup")) "end") ("b" ((call "lookup")) "end") ("c" ((call "lookup")) "end")
+      ("d" ((call "lookup")) "end"))
+    '()
+    (say agent s "x")
+    (offer! agent s (list lookup))
+    (say agent s "a")
+    (check-equal? '("not-run") (outcomes agent s))
+    (check (contains? (caddr (car (results agent s))) "not connected"))
+    (check-equal? '("x" (reply "ok x") (tools ("lookup") ()) "a")
+      (list-head (shown (car (script-requests script))) 4))
+    (agent-client-tool-set! agent
+      (lambda (json) (make-agent-tool "lookup" "" '() (lambda (call) (done "found")))))
+    (say agent s "b")
+    (offer! agent s '())
+    (say agent s "c")
+    (check-equal? '("not-run" "done" "not-run") (outcomes agent s))
+    (check-equal? 1 (count-of "context-opened" agent s))
+    ;; Changed while the model was calling it.
+    (offer! agent s (list lookup))
+    (say agent s "x")
+    (offer! agent s (list (cons '("description" . "other") (remp (lambda (f) (equal? (car f) "description")) lookup))))
+    (say agent s "d")
+    (check-equal? "done" (car (reverse (outcomes agent s))))))
+
+(test "an error of the agent's own on a session is told, and the user can have it go on"
+  (let ([break? #t])
+    (parameterize ([console-error-port (open-output-string)])
+      (with-script (script agent s) '(("go" ((call "x") (stop length)) "end")) '()
+        (agent-result-saved-set! agent (lambda (session call) (when break? (car 1))))
+        (send! agent s "go")
+        (eventually "it is told"
+          (lambda () (contains? (or (get (session-state agent s) "reason") "") "the agent failed on this session")))
+        (check-equal? "waiting" (get (session-state agent s) "activity"))
+        (set! break? #f)
+        (continue! agent s)
+        (check-equal? 'idle (wait agent s))
+        (check-equal? "end" (last-reply agent s))))))

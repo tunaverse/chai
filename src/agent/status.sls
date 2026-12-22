@@ -1,6 +1,6 @@
 ;;; What a client is told of a session, beside its records.
 (library (agent status)
-  (export session-status activity-of watch? make-watch watch-news! watch-due? pending->json)
+  (export session-status activity-of make-watch watch-news! watch-due?)
   (import (chezscheme) (agent json) (agent errors) (agent live) (agent state) (agent storage)
     (agent store) (agent tree) (agent registry) (agent engine) (agent sessions))
 

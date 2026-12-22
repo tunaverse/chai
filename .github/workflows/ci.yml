@@ -1,0 +1,72 @@
+name: ci
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: chez-agent
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-ai
+          ref: 9d6c968ea5705580d1e61e13cbf0ed3e9fd36d10
+          path: chez-ai
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-json
+          ref: b88db9123ec1eb03fe6af34d08113b532605a074
+          path: chez-json
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-sqlite
+          ref: c5ee17958d4e4f8447495032afb49a6f419c308a
+          path: chez-sqlite
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-digest
+          ref: e013f7438de39679dffd3fca2e344b9e22ae3b5a
+          path: chez-digest
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-host
+          ref: ead147b259339a2652c8be69e8106c33d3f6b0e9
+          path: chez-host
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-test
+          ref: 0b4c95f0722ae00eb52c41c71381aa067e06e546
+          path: chez-test
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-libcurl
+          ref: eb996d483c1da68de97d544a99c25cd7004afbf8
+          path: chez-libcurl
+          submodules: recursive
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev
+      - if: runner.os == 'macOS'
+        run: brew install cmake pkgconf openssl@3 brotli zstd
+      - uses: jaybonthius/setup-chez-scheme@v1
+      - run: make deps build
+        working-directory: chez-agent
+      - run: make -k test
+        working-directory: chez-agent
+        timeout-minutes: 10
+      - run: make -k test LEVEL=3
+        working-directory: chez-agent
+        timeout-minutes: 10

@@ -34,6 +34,21 @@
     (made folder)
     (check-equal? #o700 (get-mode (path-join folder "data")))))
 
+(test "what a session is stays the same when its agent is opened again"
+  (with-folder folder
+    (let ([before #f] [seen (lambda (agent) (session-state agent "a"))])
+      (made folder)
+      (call-with-agent folder plugins
+        (lambda (agent)
+          (change-settings! agent "a" '((name . "A") (effort . high) (environment . (("X" . "y")))))
+          (move! agent "a" (said-id agent "a" "hello"))
+          (set! before (seen agent))))
+      (call-with-agent folder plugins
+        (lambda (agent)
+          (check-equal? before (seen agent))
+          (say agent "a" "again")
+          (check-equal? "ok again" (last-reply agent "a")))))))
+
 (test "a closed agent says that it is closed"
   (with-folder folder
     (let ([agent (open-agent (path-join folder "data") plugins)])
