@@ -166,7 +166,10 @@
 (define (set-room! agent pages)
   (call-with-changes (storage (agent-store agent))
     (lambda (changes) (sqlite-value changes (format "PRAGMA max_page_count = ~a" pages)))))
-(define plenty 1000000000)
+(define (full? agent) (contains? (or (get (session-state agent "s") "reason") "") "nothing can be saved"))
+(define (make-room! agent)
+  (set-room! agent 1000000000)
+  (eventually "there is room" (lambda () (not (full? agent)))))
 
 (test "on a full disk a client is told, what was accepted stays, and the turn goes on when there is room"
   (with-folder folder
@@ -181,12 +184,11 @@
             (say agent "s" "a")
             (send! agent "s" "go")
             (eventually "the disk is full"
-              (lambda () (contains? (or (get (session-state agent "s") "reason") "") "nothing can be saved")))
+              (lambda () (full? agent)))
             (check-raises error? (send! agent "s" (make-string 30000 #\b)))
             (check-equal? 0 (vector-length (get (session-state agent "s") "queue")))
-            (set-room! agent plenty)
-            ;; That nothing can be saved is also something to wait for.
-            (eventually "there is room" (lambda () (eq? 'idle (wait-until-idle agent "s" 1000))))
+            (make-room! agent)
+            (check-equal? 'idle (wait agent "s"))
             (check-equal? "end" (last-reply agent "s"))
             (check-equal? 1 (count-of "tool-result" agent "s"))))))))
 
@@ -212,8 +214,8 @@
       (lambda (agent)
         (check-raises error? (cancel-turn! agent "s" #f (large-request)))
         (eventually "the tool is told" (lambda () told))
-        (set-room! agent plenty)
-        (eventually "there is room" (lambda () (eq? 'idle (wait-until-idle agent "s" 1000))))
+        (make-room! agent)
+        (check-equal? 'idle (wait agent "s"))
         (check-equal? '("done") (outcomes agent "s"))
         (close-agent agent))))
   (let ([stopped #f])
@@ -223,8 +225,8 @@
         (pause! 50)
         (check-raises error? (cancel-turn! agent "s" #f (large-request)))
         (eventually "the reply is stopped" (lambda () stopped))
-        (set-room! agent plenty)
-        (eventually "there is room" (lambda () (eq? 'idle (wait-until-idle agent "s" 1000))))
+        (make-room! agent)
+        (check-equal? 'idle (wait agent "s"))
         (close-agent agent)))))
 
 (test "many sessions save at once, and one that is refused does not touch the others"

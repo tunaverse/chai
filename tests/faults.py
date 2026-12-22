@@ -1,12 +1,12 @@
 """Puts each of these faults into a copy of the sources and checks that a test fails. A test named case:NAME is one of the
 program's.
 
-tests/faults.py MAKE-ARGUMENT... [--only NAME]
+tests/faults.py MAKE-ARGUMENT... [--only PATTERN]
 """
 import os, re, shutil, subprocess, sys
 
-# name, file, what stands there, what the fault puts in its place, tests to run until one fails, and "hangs" when that something
-# never comes is the fault's own sign
+# name, file, what stands there, what the fault puts in its place, tests to run until one fails, and, when the fault's own
+# sign is that something never comes, what the test then says
 PROGRAM = "../../program/chez-agent/"
 
 FAULTS = [
@@ -47,7 +47,7 @@ FAULTS = [
      "(let ([outcome (settle a call)])\n      (cond\n        [(outcome? outcome) outcome]",
      "(let ([outcome 'not-started])\n      (cond\n        [(outcome? outcome) outcome]", ["recovery"]),
     ("a watcher's last record is not compared", "commands.sls",
-     "(equal? (stored-id known) id)", "#t", ["sessions"]),
+     "(equal? (stored-id known) id)", "#t", ["sessions"], "all came again"),
     ("two agents open one folder", "system.sls",
      "(fx= 0 (c-flock fd lock-exclusive-nonblocking))", "#t", ["storage"]),
     ("a move is lost", "commands.sls",
@@ -71,13 +71,14 @@ FAULTS = [
      '[else "crash"]', '[else "stop"]', ["recovery"]),
     ("a session whose last record is a label is taken for finished", "storage.sls",
      "AND type <> 'label' ORDER BY n DESC LIMIT 1)\n         WHERE NOT (r.type = 'created'",
-     "ORDER BY n DESC LIMIT 1)\n         WHERE NOT (r.type IN ('created', 'label')", ["recovery"]),
+     "ORDER BY n DESC LIMIT 1)\n         WHERE NOT (r.type IN ('created', 'label')", ["recovery"],
+     "in labelled"),
     ("a client's old connection takes the new one's place away", "presence.sls",
-     "(when (and now (eq? (cdr now) send))", "(when now", ["case:a_client_that_has_tools"]),
+     "(when (and now (eq? (cdr now) send))", "(when now", ["case:a_client_that_has_tools"], "no tool-call"),
     ("a client's new process is taken for the old one", "client-tools.sls",
-     "[(and now run (not (string=? (car now) run)))", "[(and #f now run (not (string=? (car now) run)))", ["case:a_client_that_has_tools"]),
+     "[(and now run (not (string=? (car now) run)))", "[(and #f now run (not (string=? (car now) run)))", ["case:a_client_that_has_tools"], "'activity': 'working'"),
     ("a client that has a tool is not told that its result is saved", "calls.sls",
-     "(tell-result-saved! agent session id)", "(void)", ["case:a_client_that_has_tools"]),
+     "(tell-result-saved! agent session id)", "(void)", ["case:a_client_that_has_tools"], "no tool-saved"),
     ("a part can name any file", "files.sls",
      "[(and (content-name? name) (file-exists? (file-path folder name)))", "[(file-exists? (file-path folder name))",
      ["case:what_is_asked_wrongly"]),
@@ -86,17 +87,18 @@ FAULTS = [
     ("a command's missing folder means that it never ran", PROGRAM + "bash.sls",
      """(unknown
            "The folder that held this command's state is gone, so it is not known whether it ran.")""", "'not-started",
-     ["case:a_missing_command_folder"]),
+     ["case:a_missing_command_folder"], "'activity': 'idle'"),
     ("a command that is found running is started again", PROGRAM + "bash.sls",
      "(guard (c [(i/o-error? c) #f]) (mkdir (claim folder)) #t)", "#t", ["case:commands_outlive_the_agent"]),
     ("a command that was killed is taken to have failed", PROGRAM + "bash.sls",
-     '[gone? (in-doubt folder "The command was started', '[gone? (failed "The command was started', ["case:a_command_killed_with_the_agent"]),
+     '[gone? (in-doubt folder "The command was started', '[gone? (failed "The command was started', ["case:a_command_killed_with_the_agent"],
+     "'activity': 'idle'"),
     ("files are written over in place", PROGRAM + "files.sls",
      "[over? (and stat (> (car stat) 1))]", "[over? (and stat #t)]", ["case:a_kill_at_each_step_of_a_change"]),
     ("a file with other names is replaced", PROGRAM + "files.sls",
      "[over? (and stat (> (car stat) 1))]", "[over? #f]", ["files"]),
     ("a half-written file is left so", PROGRAM + "files.sls",
-     "(and (get \"over\") now", "(and #f now", ["case:a_kill_at_each_step_of_a_change"]),
+     "(and (get \"over\") now", "(and #f now", ["case:a_kill_at_each_step_of_a_change"], "'activity': 'waiting'"),
     ("what is no UTF-8 is written back as something else", PROGRAM + "files.sls",
      "(unless (bytevector=? rest (string->utf8 text))\n        (error 'path \"this file is not", "(unless #t\n        (error 'path \"this file is not", ["files"]),
     ("line endings are lost", PROGRAM + "files.sls",
@@ -113,7 +115,7 @@ def failure(said):
     for i, line in enumerate(lines):
         if "FAIL in" in line or "ERROR in" in line or "FAIL  " in line:
             if re.search("TimeoutError|it never came|does not come to rest", line + "".join(lines[i + 1:i + 2])):
-                late = late or line
+                late = late or line + " ".join(lines[i + 1:i + 2])
             else:
                 return line, late
     return None, late
@@ -143,8 +145,8 @@ def main(arguments):
     for name in ("host", "net", "o2", "exe", "tests", "process"):
         shutil.copytree(os.path.join(ROOT, "build", name), os.path.join(COPY, "build", name))
     missed = 0
-    for name, file, old, new, tests, *hangs in FAULTS:
-        if only and only not in name:
+    for name, file, old, new, tests, *sign in FAULTS:
+        if only and not re.search(only, name):
             continue
         path = os.path.join(COPY, "src", "agent", file)
         whole = open(path).read()
@@ -157,7 +159,7 @@ def main(arguments):
             if not passed:
                 found, too_late = failure(said)
                 late = late or too_late
-                found = found or (hangs and too_late)
+                found = found or (too_late if sign and too_late and re.search(sign[0], too_late) else None)
                 if found:
                     caught = (test, found)
                     break

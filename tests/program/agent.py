@@ -262,8 +262,23 @@ class Agent:
     def logged(self):
         return open(os.path.join(self.base, "log"), errors="replace").read()
 
+    def end_commands(self):
+        """They outlive the agent, and a test that failed can have left some."""
+        for pid in filter(str.isdigit, os.listdir("/proc") if os.path.isdir("/proc") else []):
+            try:
+                if (os.readlink("/proc/%s/cwd" % pid) + "/").startswith(self.base + "/"):
+                    os.kill(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
+        for g in self.groups():
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except OSError:
+                pass
+
     def remove(self):
         self.kill()
+        self.end_commands()
         self.vendor.stop()
         if self.holder:
             self.holder.kill()

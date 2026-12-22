@@ -560,7 +560,10 @@ EVAL = {"name": "eval", "description": "Evaluates", "parameters": {"type": "obje
 
 def called(c, method="tool-call"):
     while True:
-        m = c.note(20)
+        try:
+            m = c.note(20)
+        except TimeoutError:
+            raise TimeoutError("no %s" % method)
         if m["method"] == method:
             return m["params"]
 
