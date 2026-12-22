@@ -1,7 +1,7 @@
 (library (agent sessions)
   (export child-session create-child-session! session-present? send-message! cancel-session!
     wait-for-session session-last-reply save-plugin-data! plugin-data
-    child-id spent->json last-words)
+    child-id spent->json last-words turn-ending)
   (import (chezscheme) (ai) (agent json) (agent errors) (agent files) (agent settings) (agent state)
     (agent storage) (agent store) (agent registry) (agent engine))
 
@@ -76,18 +76,22 @@
              request files)))
        (wake-session! (session-agent session) (session-id session))]))
 
+  ;; Names the turn, so that who asks again to cancel it is told what this took.
+  (define (turn-ending type s request)
+    (draft type
+      (object (field "turn" (state-turn s))
+        (field "messages" (list->vector (map pending-id (state-pending s)))))
+      request))
+
   (define (cancel-session! session)
     (check-session 'cancel-session! session)
     (when (session-present? session)
       (stop-turn! (session-agent session) (session-id session)
         (lambda (s)
-          (let ([ids (list->vector (map pending-id (state-pending s)))])
-            (cond
-              [(and (state-open? s) (not (state-cancelled? s)))
-               (list (draft "cancel" (object (field "turn" (state-turn s)) (field "messages" ids))))]
-              [(pair? (state-pending s))
-               (list (draft "taken-back" (object (field "messages" ids))))]
-              [else #f]))))))
+          (cond
+            [(and (state-open? s) (not (state-cancelled? s))) (list (turn-ending "cancel" s #f))]
+            [(pair? (state-pending s)) (list (turn-ending "taken-back" s #f))]
+            [else #f])))))
 
   ;; Waits until the session has nothing to do, and gives why its last turn
   ;; ended: done, cancelled, failed, refused, cut or step-limit; and what it

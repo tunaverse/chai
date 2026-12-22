@@ -1,8 +1,10 @@
 (library (agent rpc)
-  (export read-lines! result-line error-line notification-line request-line
+  (export protocol-version read-lines! result-line error-line notification-line request-line
     rpc-refuse rpc-refusal? rpc-refusal-code rpc-refusal-data
     parse-code invalid-request-code no-method-code invalid-params-code internal-code)
   (import (chezscheme) (json) (net) (agent json))
+
+  (define protocol-version 2)
 
   (define parse-code -32700)
   (define invalid-request-code -32600)

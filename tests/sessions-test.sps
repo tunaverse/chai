@@ -1,6 +1,6 @@
 ;;; Sessions made by calls, the list of sessions, settings, and watching.
 (import (chezscheme) (test) (support) (scripted) (ai) (agent) (agent plugin)
-  (only (agent system) pause! path-join))
+  (only (agent system) pause! path-join) (only (agent registry) make-session))
 
 (define-syntax with-script
   (syntax-rules ()
@@ -64,6 +64,15 @@
       (check-equal? '("cancelled") (outcomes agent s))
       (wait agent id)
       (check-equal? "cancelled" (get (last-body agent id "turn-ended") "reason")))))
+
+(test "what a tool's cancel took back is told to who cancels the same turn"
+  (with-script (script agent s) '(("bad" ((slowly 20 5) (fail quota "no" #f)))) ()
+    (send! agent s "bad")
+    (send! agent s "later")
+    (check-equal? 'waiting (wait agent s))
+    (cancel-session! (make-session agent s (current-directory)))
+    (check-equal? 'idle (wait agent s))
+    (check-equal? '("later") (map (lambda (m) (text-content (car m))) (cancel-turn! agent s 2)))))
 
 (test "sessions are listed with the last active first, page by page"
   (with-script (script agent s) '() ()

@@ -4,7 +4,8 @@
     answer-request! move-to! label-record! tree-of history-of change! ask-for-context!
     watch-from)
   (import (chezscheme) (json) (agent json) (agent errors) (agent system) (agent files) (agent state)
-    (agent storage) (agent store) (agent tree) (agent registry) (agent engine) (agent status))
+    (agent storage) (agent store) (agent tree) (agent registry) (agent engine)
+    (only (agent sessions) turn-ending) (agent status))
 
   ;; REQUEST is a client's id for what it asks, or #f. What is asked again
   ;; with the same one is not done again, and is answered as it was.
@@ -81,13 +82,16 @@
             (remove-work-folder! (agent-folder agent) session))
           (reverse sessions)))))
 
+  (define all 1000000)
+
+  ;; No more than LIMIT, unless it is #f.
   (define (sessions agent limit active id)
     (map (lambda (row)
            (object (field "session" (vector-ref row 0)) (field "created" (vector-ref row 1))
              (field "active" (vector-ref row 2)) (optional "parent" (vector-ref row 3))
              (field "working" (session-busy? agent (vector-ref row 0)))
              (string->json (vector-ref row 4))))
-         (stored-session-list (from agent) limit active id)))
+         (stored-session-list (from agent) (or limit all) active id)))
 
   (define (fork! agent session at to)
     (define end (state-end (state-of agent session)))
@@ -132,8 +136,7 @@
     (define ids #f)
     (define (take type s)
       (set! ids (ids-of (state-pending s)))
-      (list
-        (draft type (object (field "turn" (state-turn s)) (field "messages" ids)) request)))
+      (list (turn-ending type s request)))
     (define (record-of-this)
       (let* ([turn (or turn (state-turn (state-of agent session)))]
              [row (record-of-turn (from agent) session turn)])
@@ -241,8 +244,10 @@
         (object (field "through" (state-n state)) (optional "end" (state-end state))
           (optional "at" at) (field "nodes" (list->vector nodes))))))
 
+  (define page 200)
+
   (define (history-of agent session end limit)
-    (history (agent-store agent) session (or end (state-end (state-of agent session))) limit))
+    (history (agent-store agent) session (or end (state-end (state-of agent session))) (or limit page)))
 
   ;; A client that has every record through number N, whose id was ID. A copy
   ;; of the database put back can hold other records under those numbers; it

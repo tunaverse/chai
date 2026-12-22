@@ -5,8 +5,6 @@
     (agent storage) (agent store) (agent registry) (agent engine) (agent client-tools)
     (agent status) (agent commands))
 
-  (define protocol-version 2)
-
   (define own-pid (foreign-procedure "getpid" () int))
   (define own-user (foreign-procedure "geteuid" () unsigned-32))
 
@@ -218,8 +216,6 @@
     (list->vector
       (map (lambda (m) (object (field "id" (car m)) (field "parts" (cdr m)))) messages)))
 
-  (define page 200)
-
   (define (carry-out server client method params)
     (define agent (server-agent server))
     (define store (agent-store agent))
@@ -251,7 +247,7 @@
          (object
            (field "sessions"
              (list->vector
-               (sessions agent (or (optional-count params "limit") most-sessions) (json-ref before "active")
+               (sessions agent (optional-count params "limit") (json-ref before "active")
                  (json-ref before "session"))))))]
       [("create")
        (let ([folder (param params "folder" "an absolute path" absolute-path?)])
@@ -263,7 +259,7 @@
       [("history")
        (call-with-values
          (lambda ()
-           (history-of agent (session) (optional-text params "end") (or (optional-count params "limit") page)))
+           (history-of agent (session) (optional-text params "end") (optional-count params "limit")))
          records->json)]
       [("watch") (watch! agent client (session) params records->json)]
       [("unwatch")
@@ -317,8 +313,6 @@
          (when wanted? (wake-waiters! store))
          (object (field "wanted" wanted?)))]
       [else (rpc-refuse no-method-code (string-append "there is no method " method))]))
-
-  (define most-sessions 1000000)
 
   (define (turn params) (param params "turn" "a turn's number" fixnum?))
 

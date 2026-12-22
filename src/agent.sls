@@ -137,16 +137,14 @@
        (check-session-id 'fork-session! id)
        (let ([messages (fork! agent session at id)]) (values id (contents agent messages)))]))
 
-  (define all-sessions 1000000)
-
   ;; The last active first. BEFORE is the last entry of the page before.
   (define list-sessions
     (case-lambda
-      [(agent) (list-sessions agent all-sessions #f)]
+      [(agent) (list-sessions agent #f #f)]
       [(agent limit) (list-sessions agent limit #f)]
       [(agent limit before)
        (check-agent 'list-sessions agent)
-       (check 'list-sessions "a number of sessions" (count? limit) limit)
+       (check-or-false 'list-sessions "a number of sessions" count? limit)
        (check-or-false 'list-sessions "an entry of the list" pair? before)
        (if before
            (sessions agent limit (cdr (assoc "active" before)) (cdr (assoc "session" before)))
@@ -231,23 +229,28 @@
     (void))
 
   ;; Goes on from the record TO: from just before it when the user said it,
-  ;; and from after it otherwise. FROM is the end the caller saw, or #f.
-  ;; SUMMARY is #t, or what the summary of the branch left is to look for, or
-  ;; #f for none. Gives now, after-summary or nowhere, and what the user said
-  ;; there, each as send! takes it.
+  ;; and from after it otherwise. OPTIONS are from, the end the caller saw;
+  ;; summary, #t or what the summary of the branch left is to look for; and
+  ;; request, as send! takes it. Gives now, after-summary or nowhere, and what
+  ;; the user said there, each as send! takes it.
   (define move!
     (case-lambda
-      [(agent session to) (move! agent session to #f #f #f)]
-      [(agent session to from) (move! agent session to from #f #f)]
-      [(agent session to from summary) (move! agent session to from summary #f)]
-      [(agent session to from summary request)
+      [(agent session to) (move! agent session to '())]
+      [(agent session to options)
        (check-both 'move! agent session)
        (check-text 'move! to)
-       (check-or-false 'move! "a record's id" string? from)
-       (check 'move! "a boolean or a string" (or (boolean? summary) (string? summary)) summary)
-       (check-request 'move! request)
-       (let-values ([(moved messages) (move-to! agent session to from summary request)])
-         (values moved (contents agent messages)))]))
+       (check 'move! "a list of from, summary and request with their values"
+         (and (list? options)
+              (for-all (lambda (o) (and (pair? o) (memq (car o) '(from summary request)))) options))
+         options)
+       (let ([option (lambda (name) (cond [(assq name options) => cdr] [else #f]))])
+         (define from (option 'from))
+         (define summary (option 'summary))
+         (check-or-false 'move! "a record's id" string? from)
+         (check 'move! "a boolean or a string" (or (boolean? summary) (string? summary)) summary)
+         (check-request 'move! (option 'request))
+         (let-values ([(moved messages) (move-to! agent session to from summary (option 'request))])
+           (values moved (contents agent messages))))]))
 
   ;; TEXT is #f to take the label away.
   (define (label! agent session id text)
@@ -261,19 +264,17 @@
     (check-both 'session-tree agent session)
     (tree-of agent session))
 
-  (define page 200)
-
   ;; The LIMIT last records of the branch that ends at END, or at the end of
   ;; the conversation when it is #f, and the END to ask for those before
   ;; them, or #f.
   (define session-history
     (case-lambda
-      [(agent session) (session-history agent session #f page)]
-      [(agent session end) (session-history agent session end page)]
+      [(agent session) (session-history agent session #f)]
+      [(agent session end) (session-history agent session end #f)]
       [(agent session end limit)
        (check-both 'session-history agent session)
        (check-or-false 'session-history "a record's id" string? end)
-       (check 'session-history "a number of records" (count? limit) limit)
+       (check-or-false 'session-history "a number of records" count? limit)
        (history-of agent session end limit)]))
 
   (define (session-state agent session)

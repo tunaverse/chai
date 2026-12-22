@@ -3,8 +3,6 @@
     other-protocol? agent-pid agent-problem)
   (import (chezscheme) (json) (net) (net unix) (agent json) (agent errors) (agent rpc))
 
-  (define protocol-version 2)
-
   (define-record-type connection (nongenerative) (sealed #t)
     (fields socket in (mutable last-id) (mutable news) (mutable greeting)))
 

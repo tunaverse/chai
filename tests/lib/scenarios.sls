@@ -89,7 +89,7 @@
       (case name
         [("branch-summary")
          (say agent "s" "m0" "m1")
-         (move! agent "s" (said-id agent "s" "m1") #f #t)
+         (move! agent "s" (said-id agent "s" "m1") '((summary . #t)))
          (send! agent "s" "n")]
         [("compaction")
          (say agent "s" "m0" "m1" "m2")
