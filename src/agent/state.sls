@@ -386,8 +386,10 @@
                    [wanted (if compact? "summary" (state-wanted s))]
                    [failure (and (not compact?) failure)])])
          ;; What the user saw before he stopped it, the model must know it
-         ;; said.
-         (if (and reply (shown-text? reply)) (add-items s (item-of 'reply e reply)) s))]
+         ;; said. It cannot be asked to go on from its own words.
+         (if (and reply (shown-text? reply))
+             (add-items (state-with s [owed? #f]) (item-of 'reply e reply))
+             s))]
       [("vendor-data-cut") (state-with s [cut n] [failure #f] [tries 0])]
       ;; A second one means that the first came to nothing.
       [("tool-started")

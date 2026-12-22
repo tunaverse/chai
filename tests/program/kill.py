@@ -199,7 +199,8 @@ class Trial:
         """A session that is deleted. What it was running must not go on."""
         lines = open(self.effects).read().splitlines()
         self.cut_off |= {t for t in re.findall(r"echo start (t\d+) >>", json.dumps(self.views[s].records)) if "start " + t in lines and "end " + t not in lines}
-        if [f for f in os.listdir(self.a.data + "/calls") if f.split(".")[0] == s]:
+        calls = self.a.data + "/calls"
+        if [f for f in (os.listdir(calls) if os.path.isdir(calls) else []) if f.split(".")[0] == s]:
             problem("%s was deleted, and left a folder for its calls" % s)
         of = lambda params: params["session"].split(".")[0] == s
         self.outbox[1:] = [(m, p) for m, p in self.outbox[1:] if not of(p)]

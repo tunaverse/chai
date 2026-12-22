@@ -360,3 +360,21 @@
         (continue! agent s)
         (check-equal? 'idle (wait agent s))
         (check-equal? "end" (last-reply agent s))))))
+
+;; No vendor lets the model go on from its own words alone.
+(test "after a reply that the user stopped there is nothing to continue, unless it had said nothing"
+  (for-each
+    (lambda (reply shown?)
+      (with-script (script agent s) `(("go" ,reply)) plain
+        (send! agent s "go")
+        (eventually "it replies" (lambda () (equal? "replying" (get (session-state agent s) "reason"))))
+        (pause! 50)
+        (cancel-turn! agent s)
+        (wait agent s)
+        (check-equal? (if shown? 'out-of-date 'continued)
+          (call-refused (lambda () (continue! agent s) 'continued)))
+        (wait agent s)
+        (check-equal? (if shown? 1 2) (count-of "model-started" agent s))
+        (say agent s "next")
+        (check-equal? "next" (car (reverse (shown (car (script-requests script))))))))
+    `(((slowly 1000 5)) ((tries ((think "hm") (do ,(lambda () (pause! 300)))) "whole"))) '(#t #f)))

@@ -93,13 +93,20 @@
 (define (started? id) (exists (lambda (r) (equal? (get r "call") id)) (all "tool-started")))
 (define (unanswered) (remp result-of (calls-of (latest "message"))))
 
+;; Whether R is what was shown of a reply when the user stopped it.
+(define (stopped-reply? r)
+  (and (string=? (type r) "message-abandoned") (get r "reply") (equal? (get r "failure" "kind") "cancelled")
+       (equal? (get (the (get r "asked")) "purpose") "reply")))
+
 ;; The model was asked for a reply on this path, and has not given one that
 ;; ends the matter.
 (define (owed?)
   (let ([asked (find (lambda (r) (and (string=? (type r) "model-started") (equal? (get r "purpose") "reply")))
                  (path))])
     (and asked
-         (let ([message (find (lambda (r) (and (string=? (type r) "message") (equal? (get r "asked") (saved-id asked))))
+         (let ([message (find (lambda (r)
+                                (and (or (string=? (type r) "message") (stopped-reply? r))
+                                     (equal? (get r "asked") (saved-id asked))))
                           (path))])
            (or (not message) (pair? (calls-of message)))))))
 
@@ -172,10 +179,7 @@
             [("model-started") (apply with (map (lambda (m) 'user) (items (get r "takes"))))]
             [("message") (with 'reply)]
             [("message-abandoned")
-             (if (and (get r "reply") (equal? (get r "failure" "kind") "cancelled")
-                      (equal? (get (the (get r "asked")) "purpose") "reply"))
-                 (with 'reply)
-                 (with))]
+             (if (stopped-reply? r) (with 'reply) (with))]
             [("tool-result") (with 'result)]
             [("instruction") (with 'instruction)]
             [("effort-changed") (with 'effort)]
