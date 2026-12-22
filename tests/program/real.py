@@ -27,7 +27,12 @@ def requests():
     return sum(r["type"] == "model-started" for s in a.sessions() for r in a.records(s))
 
 
-def rest(client, view, serve=None):
+def serve(client, m):
+    if m["method"] == "tool-call":
+        client.send("tool-result", session=m["params"]["session"], call=m["params"]["call"], text="TODO: rename frobnicate to polish")
+
+
+def rest(client, view):
     end = time.time() + 120
     while not (view.state and idle(view)):
         assert time.time() < end, view.state
@@ -36,9 +41,11 @@ def rest(client, view, serve=None):
             m = client.note(1)
         except TimeoutError:
             continue
-        if m["method"] in ("record", "state", "live", "deleted"):
+        if "method" not in m:
+            assert "error" not in m, m
+        elif m["method"] in ("record", "state", "live", "deleted"):
             view.take(m)
-        elif serve:
+        else:
             serve(client, m)
 
 
@@ -64,11 +71,11 @@ def last(view):
     return text_of([r for r in view.records if r["type"] == "message"][-1]["body"]["reply"]["parts"])
 
 
-def say(name, client, view, session, text, expect=None, serve=None, **more):
+def say(name, client, view, session, text, expect=None):
     since = len(view.records)
-    n = client.call("send", session=session, request=name, **(more or {"text": text}))["n"]
+    n = client.call("send", session=session, request=name, text=text)["n"]
     until(client, view, lambda v: len(v.records) >= n, 30)
-    rest(client, view, serve)
+    rest(client, view)
     report(name, view, since)
     if expect:
         assert expect.lower() in last(view).lower(), (name, last(view))
@@ -109,11 +116,7 @@ try:
     assert "survived" in last(v)
     buffer = {"name": "editor_buffer", "description": "The text of the buffer that the user looks at.", "parameters": {"type": "object", "properties": {}}}
     c.call("offer-tools", session="s", tools=[buffer])
-
-    def serve(client, m):
-        if m["method"] == "tool-call":
-            client.send("tool-result", session=m["params"]["session"], call=m["params"]["call"], text="TODO: rename frobnicate to polish")
-    say("a tool that came midway", c, v, "s", "What is in my editor buffer? Use the tool.", "frobnicate", serve)
+    say("a tool that came midway", c, v, "s", "What is in my editor buffer? Use the tool.", "frobnicate")
     end = v.state["end"]
     move("back to before the command", c, v, "s", first(v, "Run `sleep"))
     say("after the move", c, v, "s", "Have I asked you to run a command with sleep in it? Yes or no.", "no")

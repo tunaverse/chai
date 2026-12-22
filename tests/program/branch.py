@@ -100,7 +100,8 @@ class Tree:
             return [("result", id, text_of(b["parts"]))]
         if r["type"] == "message" or (r["type"] == "message-abandoned" and b["failure"]["kind"] == "cancelled" and self.purpose(b["asked"]) == "reply"):
             text = "".join(p["text"] for p in (b.get("reply") or {"parts": []})["parts"] if p["type"] == "text")
-            return [("assistant", id, text)] if text else []
+            # One that only calls tools has its place all the same.
+            return [("assistant", id, text)] if text or r["type"] == "message" else []
         return []
 
     def purpose(self, asked):
