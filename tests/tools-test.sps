@@ -102,7 +102,7 @@
           "end"))
       (echo
        (hook 'call "guard"
-         (lambda (call)
+         (lambda (call judged)
            (case (call-argument call "how")
              [("raise") (car 1)]
              [("loop") (let loop () (loop))]
@@ -114,7 +114,7 @@
       (check-equal? '("denied" "denied" "denied" "denied" "denied" "done") (sorted-outcomes engine s))
       (check (exists (lambda (r) (string=? (caddr r) "Not today.")) (results engine s)))))
 
-(define (asking) (hook 'call "asks" (lambda (call) (ask "May it?"))))
+(define (asking) (hook 'call "asks" (lambda (call judged) (ask "May it?"))))
 (define (requests engine s) (vector->list (get (session-state engine s) "requests")))
 (define (request-for engine s place)
   (let ([suffix (format "_~a" place)])
@@ -149,7 +149,7 @@
 (test "without a user, approvals are refused and questions fail"
   (with-script (script engine s) '(("go" ((call "echo") (call "asker")) "end"))
     (echo (tool "asker" (lambda (call) (done (ask-user! call "Which?"))))
-      (hook 'call "asks" (lambda (call) (if (string=? (call-name call) "echo") (ask "May it?") allow))))
+      (hook 'call "asks" (lambda (call judged) (if (string=? (call-name call) "echo") (ask "May it?") #f))))
     (change-settings! engine s '((unattended . #t)))
     (say engine s "go")
     (check-equal? '("denied" "failed") (sorted-outcomes engine s))))

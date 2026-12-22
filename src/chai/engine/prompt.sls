@@ -5,12 +5,10 @@
   (import (chezscheme) (chai engine json) (chai engine state) (chai engine registry)
     (chai engine core))
 
-  (define (agent-field state name) (json-ref (or (state-agent state) '()) name))
-
   ;; Two values: (NAME . TEXT) ..., and what went wrong with those that are
   ;; left out.
   (define (prompt-sections engine session state)
-    (define registry (engine-registry engine))
+    (define registry (registry-of engine state))
     (define view (view-of engine session state))
     (define problems '())
     (define (gives hook valid? . arguments)
@@ -26,12 +24,9 @@
     (define (sections? value)
       (and (list? value)
            (for-all (lambda (s) (and (pair? s) (string? (car s)) (string? (cdr s)))) value)))
-    (let* ([own
-            (if (equal? (agent-field state "prompt") "replace")
-                '()
-                (apply append (map section (registered registry 'section))))]
-           [all
-            (append own (given "agent" (agent-field state "text"))
+    (let* ([all
+            (append (apply append (map section (registered registry 'section)))
+              (given "agent" (json-ref (or (state-agent state) '()) "text"))
               (given "added" (state-setting state "prompt")))]
            [all
             (fold-left (lambda (all hook) (or (gives hook sections? view all) all)) all

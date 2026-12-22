@@ -9,7 +9,8 @@
 
     session-error? session-error-kind
 
-    register-provider! register-tool! register-agent! register-prompt-section! register-hook!
+    register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
+    register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
     register-listener! register-method! set-default-settings! load-plugin)
   (import (chezscheme) (chai engine errors) (chai engine system) (chai engine files)
     (chai engine settings) (chai engine json) (chai engine state)
@@ -30,10 +31,10 @@
     (check-engine who engine)
     (check-text who session))
 
-  (define (checked-settings who engine settings)
+  (define (checked-settings who registry settings)
     (let ([json (settings->json settings)])
       (check who "a list of settings with their values" json settings)
-      (let ([problem (wrong-settings (engine-registry engine) json)])
+      (let ([problem (wrong-settings registry json)])
         (when problem (assertion-violation who problem)))
       json))
 
@@ -115,7 +116,7 @@
        (check-engine 'create-session! engine)
        (check 'create-session! "an absolute path" (absolute-path? folder) folder)
        (check-session-id 'create-session! id)
-       (let ([settings (checked-settings 'create-session! engine settings)])
+       (let ([settings (checked-settings 'create-session! (registry-at engine folder) settings)])
          (create! engine id folder settings '())
          id)]))
 
@@ -166,7 +167,7 @@
        (check-both 'send! engine session)
        (check 'send! "steer or follow-up" (memq mode '(steer follow-up)) mode)
        (check-request 'send! request)
-       (let* ([settings (checked-settings 'send! engine settings)]
+       (let* ([settings (checked-settings 'send! (registry-of engine (state-of engine session)) settings)]
               [problem (message-settings-problem (symbol->string mode) settings)])
          (when problem (assertion-violation 'send! problem))
          (cdr
@@ -234,7 +235,7 @@
 
   (define (change-settings! engine session settings)
     (check-both 'change-settings! engine session)
-    (change! engine session (checked-settings 'change-settings! engine settings) #f)
+    (change! engine session (checked-settings 'change-settings! (registry-of engine (state-of engine session)) settings) #f)
     (void))
 
   ;; WORDS are what the summary is to look for, or #f.

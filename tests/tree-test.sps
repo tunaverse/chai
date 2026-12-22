@@ -284,7 +284,7 @@
     (check-equal? '("m0" (reply "ok m0") told "n") (said script))))
 
 (test "a cancel first, and then a move, whatever the turn waited for"
-  (with-script (script engine s) ('(("m1" ((call "look")) "one"))) (look (hook 'call "asks" (lambda (call) (ask "?"))))
+  (with-script (script engine s) ('(("m1" ((call "look")) "one"))) (look (hook 'call "asks" (lambda (call judged) (ask "?"))))
     (say engine s "m0")
     (send! engine s "m1")
     (wait engine s)

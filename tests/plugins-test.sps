@@ -43,7 +43,7 @@
   (with-script (script engine s) '(("go" ((call "echo" ("text" . "a"))) "end"))
     (echo
      (hook 'call-arguments "changes" (lambda (call) (list (cons "text" (string-append (call-argument call "text") "!")))))
-     (hook 'call "asks" (lambda (call) (ask (format "Run ~a?" (call-argument call "text"))))))
+     (hook 'call "asks" (lambda (call judged) (ask (format "Run ~a?" (call-argument call "text"))))))
     (send! engine s "go")
     (check-equal? 'waiting (wait engine s))
     (let ([request (vector-ref (get (session-state engine s) "requests") 0)])
@@ -55,7 +55,7 @@
 
 (test "no, and stop: the call is not made, and what waits comes back"
   (with-script (script engine s) '(("go" ((call "echo")) "end"))
-    (echo (hook 'call "asks" (lambda (call) (ask "?"))))
+    (echo (hook 'call "asks" (lambda (call judged) (ask "?"))))
     (send! engine s "go")
     (wait engine s)
     (send! engine s "later")

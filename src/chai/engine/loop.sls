@@ -45,7 +45,7 @@
        #f]
       [(finish)
        (finish-call! engine session (cadr step)
-         (make-outcome (string->symbol (caddr step)) (cadddr step)) #f)
+         (make-outcome (string->symbol (caddr step)) (cadddr step)) '())
        #t]
       [(end-turn) (end-turn! engine session state (cadr step) (caddr step)) #t]))
 
@@ -58,7 +58,7 @@
 
   ;; (HOOK . WORDS) of the first that wants the turn to go on, or #f.
   (define (words-to-go-on engine session state)
-    (let loop ([hooks (registered-hooks (engine-registry engine) 'turn-end)])
+    (let loop ([hooks (registered-hooks (registry-of engine state) 'turn-end)])
       (and (pair? hooks)
            (let* ([result (run-hook engine (car hooks) (lambda () #f) (view-of engine session state))]
                   [said (and (eq? (car result) 'returned) (cadr result))])
@@ -106,11 +106,12 @@
   (define (open-context! engine session state why summary)
     (define old (state-context state))
     ;; A session keeps the configuration that it first asked a model with.
-    (define configured (default-settings (engine-registry engine)))
+    (define registry (registry-of engine state))
+    (define configured (default-settings registry))
     (if (and (not old) (null? (state-configured state)) (pair? configured))
         (engine-save! engine session (state-n state)
           (draft "settings"
-            (object (field "layer" "configured") (field "settings" (settings-to-save engine configured #f)))))
+            (object (field "layer" "configured") (field "settings" (settings-to-save registry configured #f)))))
         (let-values ([(sections problems) (prompt-sections engine session state)])
           (engine-save! engine session (state-n state)
             (draft "context-opened"
@@ -119,14 +120,14 @@
                   (list->vector
                     (map (lambda (section) (object (field "name" (car section)) (field "text" (cdr section))))
                          sections)))
-                (field "tools" (list->vector (offered-tools engine state)))
+                (field "tools" (list->vector (offered-tools engine session state)))
                 (optional "effort" (state-setting state "effort"))
                 (optional "agent" (state-agent-mark state)) (optional "running" (works-text state))
                 (or summary (optional "summary" (and old (context-summary old))))
                 (if (null? problems) '() (field "problems" (list->vector problems)))))))))
 
-  (define (tool-difference engine state)
-    (let* ([now (current-tools state)] [wanted (offered-tools engine state)]
+  (define (tool-difference engine session state)
+    (let* ([now (current-tools state)] [wanted (offered-tools engine session state)]
            [added (remp (lambda (t) (equal? t (tool-named (json-ref t "name") now))) wanted)]
            [removed (remp (lambda (name) (tool-named name wanted))
                       (map (lambda (t) (json-ref t "name")) now))])
@@ -168,8 +169,8 @@
 
   (define (setting state name) (state-setting state name))
 
-  (define (window-of engine provider model)
-    (let* ([provider (and provider (find-provider (engine-registry engine) provider))]
+  (define (window-of registry provider model)
+    (let* ([provider (and provider (find-provider registry provider))]
            [model (and provider model (find-model provider model))])
       (and model (model-window model))))
 
@@ -180,7 +181,7 @@
       (object (field "purpose" purpose) (field "takes" (list->vector takes))
         (field "attempt" (+ 1 (state-tries state))) (optional "provider" provider) (optional "model" model)
         (optional "effort" (setting state "effort")) (optional "agent" (state-agent-mark state))
-        (optional "window" (window-of engine provider model))
+        (optional "window" (window-of (registry-of engine state) provider model))
         (if (null? own) '() (field "settings" own)))))
 
   ;; Always gives an answer, whatever the provider does. ASKED is the id of
@@ -189,7 +190,7 @@
   (define (answer-from-model engine run state asked model system tools effort messages options)
     (define session (run-session run))
     (define name (setting state "provider"))
-    (define provider (find-provider (engine-registry engine) name))
+    (define provider (find-provider (registry-of engine state) name))
     (define (option name default)
       (cond [(assq name options) => cdr] [else default]))
     (define canceller (make-canceller))
@@ -246,25 +247,26 @@
   ;; in milliseconds, and settings for the rest of the turn; or #f.
   (define (advice engine session failure)
     (define state (state-of engine session))
-    (let loop ([hooks (registered-hooks (engine-registry engine) 'retry)])
+    (define registry (registry-of engine state))
+    (let loop ([hooks (registered-hooks registry 'retry)])
       (and (pair? hooks)
            (let* ([result
                    (run-hook engine (car hooks) (lambda () (state-cancelled? (state-of engine session)))
                      (view-of engine session state) failure (state-tries state))]
                   [said (and (eq? (car result) 'returned) (cadr result))])
              (cond
-               [(advice? engine said) said]
+               [(advice? registry said) said]
                [else
                 (when (or said (not (eq? (car result) 'returned)))
                   (passed-over! engine session (car hooks) result))
                 (loop (cdr hooks))])))))
-  (define (advice? engine said)
+  (define (advice? registry said)
     (and (pair? said) (list? said) (for-all pair? said)
          (let ([wait (assq 'wait said)] [settings (assq 'settings said)])
            (and wait (real? (cdr wait)) (>= (cdr wait) 0)
                 (or (not settings)
                     (let ([json (settings->json (cdr settings))])
-                      (and json (not (wrong-settings (engine-registry engine) json)))))))))
+                      (and json (not (wrong-settings registry json)))))))))
 
   (define (abandon! engine session asked answer)
     (define reply (answer-reply answer))
@@ -300,7 +302,7 @@
              (lambda (e)
                (and (pair? e) (memq (car e) names) (or (not (eq? (car e) 'tell)) (string? (cdr e)))))
              x)))
-    (let loop ([hooks (registered-hooks (engine-registry engine) 'request)] [added '()])
+    (let loop ([hooks (registered-hooks (registry-of engine state) 'request)] [added '()])
       (if (null? hooks)
           (reverse added)
           (let* ([result (run-hook engine (car hooks) (lambda () #f) (view-of engine session state))]
@@ -339,7 +341,7 @@
     ;; to ask is worked out again.
     (let loop ()
       (let* ([s (state-of engine session)] [step (assq 'ask (next-step s))]
-             [effort (setting s "effort")] [difference (tool-difference engine s)]
+             [effort (setting s "effort")] [difference (tool-difference engine session s)]
              [told (and step (told-of-agent engine session s))])
         (cond
           [(not step) (void)]
@@ -387,7 +389,7 @@
   ;; What a hook says of a summary that is wanted: a text to take in its
   ;; place, a refusal, or #f.
   (define (summary-verdict engine session state purpose text)
-    (let loop ([hooks (registered-hooks (engine-registry engine) 'summary)])
+    (let loop ([hooks (registered-hooks (registry-of engine state) 'summary)])
       (and (pair? hooks)
            (let* ([result
                    (run-hook engine (car hooks) (lambda () (state-cancelled? (state-of engine session)))

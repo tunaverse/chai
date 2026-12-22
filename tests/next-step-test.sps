@@ -181,6 +181,12 @@
           [("continue") (loop (cdr rest) 0 #f)]
           [else (loop (cdr rest) crashes held?)]))))
 (define (held?) (or (held-by-an-end) (held-by-the-end-of-an-engine?)))
+(define (unanswered-questions)   ; oldest first
+  (as-of (since-the-fork)
+    (let ([answered (map (lambda (r) (get r "request")) (all "answer"))])
+      (remp (lambda (r) (or (get r "call") (member (saved-id r) answered))) (reverse (all "request"))))))
+;; Nothing is asked of a model before these have their answers.
+(define (held-by-a-question?) (exists (lambda (r) (get r "holds")) (unanswered-questions)))
 (define (stopped?) (or (held-by-the-end-of-an-engine?) (and (held-by-an-end) (not (moving?)))))
 
 ;; Whether R is a continue that takes up a turn that had ended.
@@ -362,10 +368,7 @@
   (must 'wakes (eq? (news-wakes?) (and (waking-news? state) #t)))
   (must 'questions
     (equal? (map asked-id (state-questions state))
-      (as-of (since-the-fork)
-        (let ([answered (map (lambda (r) (get r "request")) (all "answer"))])
-          (map saved-id
-            (remp (lambda (r) (or (get r "call") (member (saved-id r) answered))) (reverse (all "request"))))))))
+      (map saved-id (unanswered-questions))))
   (let ([l (latest "label")])
     (must 'label
       (equal? (and l (get l "text"))
@@ -432,7 +435,9 @@
   (define limit
     (let ([steps (setting-now "steps")] [cost (setting-now "cost")]) (if (and steps cost) (min steps cost) (or steps cost))))
   (case (car s)
+    [(open-context) (must 'a-question-comes-before-a-context (or (not (held-by-a-question?)) (equal? (cadr s) "reload")))]
     [(ask)
+     (must 'the-question-comes-first (not (held-by-a-question?)))
      (must 'context-first (on-path "context-opened"))
      (must 'takes
        (equal? (cadr s)
@@ -478,7 +483,7 @@
       (must 'unknown-stops (null? steps))))
   (when (null? steps)
     (must 'whoever-waits-waits-for-somebody
-      (or (stopped?) (state-unknown? state) (pair? (state-requests state)) (pair? (unanswered-made)))))
+      (or (stopped?) (state-unknown? state) (pair? (state-requests state)) (pair? (unanswered-made)) (held-by-a-question?))))
   steps)
 
 ;;; ---------------------------------------------------------------- what happens
@@ -563,7 +568,7 @@
           [(0) (add! "plugin-data" `(("name" . "p") ("value" . ,serial)))]
           [(1) (add! "user-command" `(("command" . "ls") ("parts" . ,parts) ("status" . 0) ,@(pick '(() (("shown" . #t))))))]
           [(2) (add-at! "from-later" '(("x" . 1)) (pick (list #f (end))))]
-          [else (add! "request" '(("kind" . "trust") ("text" . "?")))])])]
+          [else (add! "request" `(("kind" . "trust") ("text" . "?") ,@(if (chance 2) '(("holds" . #t)) '())))])])]
     [(7) (when (chance 3) (try! "context-asked" `(("how" . ,(pick '("summary" "reload"))))))]
     [(8)
      (case (random 5)
@@ -754,6 +759,9 @@
         [(pair? steps) (act! (pick steps)) (loop (+ k 1))]
         [(and (pair? (state-requests state)) (not (state-stopped? state)))
          (add! "answer" `(("request" . ,(asked-id (car (state-requests state)))) ("value" . "allow")))
+         (loop (+ k 1))]
+        [(and (held-by-a-question?) (not (state-stopped? state)))
+         (add! "answer" `(("request" . ,(saved-id (find (lambda (r) (get r "holds")) (unanswered-questions)))) ("value" . "deny")))
          (loop (+ k 1))]
         [else (add! "continue" `(("turn" . ,(state-turn state)))) (loop (+ k 1))]))))
 

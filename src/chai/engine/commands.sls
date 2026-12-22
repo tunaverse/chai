@@ -42,7 +42,7 @@
             (draft "created"
               (object (field "folder" folder)
                 (field "environment" (without-keys (engine-registry engine) environment)))))
-          (if (null? settings) '() (list (draft "settings" (chosen (settings-to-save engine settings #f)))))))
+          (if (null? settings) '() (list (draft "settings" (chosen (settings-to-save (registry-at engine folder) settings #f)))))))
       (void)))
 
   ;; A turn that has ended can still have its last hooks to run.
@@ -195,9 +195,21 @@
     (define (check-scope)
       (case (or (get "scope") "once")
         [("once") (void)]
-        [("session") (unless (json-ref body "action") (wrong "this can only be allowed once"))]
+        [("session") (unless (json-ref body "resources") (wrong "this can only be allowed once"))]
         [("always") (unless (json-ref body "proposed") (wrong "this cannot be allowed for always"))]
         [else (wrong "the scope of an answer is once, session or always, not" (get "scope"))]))
+    ;; Before it is saved, as one that cannot be acted on was not given.
+    (define (hear-hooks)
+      (for-each
+        (lambda (hook)
+          (let* ([result
+                  (run-hook engine hook (lambda () #f) (view-of engine session state)
+                    (object (field "id" id) body) given)]
+                 [said (and (eq? (car result) 'returned) (cadr result))])
+            (cond
+              [(and (verdict? said) (eq? (verdict-kind said) 'deny)) (refuse 'refused (verdict-text said))]
+              [(not (eq? (car result) 'returned)) (refuse 'refused (hook-trouble hook result))])))
+        (registered-hooks (registry-of engine state) 'answer)))
     (define (check-answers)
       (for-each
         (lambda (question)
@@ -214,21 +226,23 @@
          (unless (member (get "value") '("allow" "deny" "stop"))
            (wrong "an approval is answered with allow, deny or stop, not" (get "value")))
          (when (and stop? (not (asked-call asked))) (wrong "there is no turn to stop"))
-         (check-scope)]))
+         (check-scope)])
+      (hear-hooks))
     (save-one! engine session "answer"
       (object (field "request" id) (optional "value" (get "value")) (optional "scope" (get "scope"))
         (optional "words" (get "words")) (optional "answers" (get "answers"))
         (if (equal? (get "scope") "session")
             (field "allowed"
-              (object (field "action" (json-ref body "action")) (field "resources" (json-ref body "resources"))))
+              (filter (lambda (f) (member (car f) '("action" "resources" "patterns"))) body))
             '())
         (if stop? (field "messages" (ids-of (state-pending state))) '())
         (field "origin" (or (get "origin") user-origin)))
       request))
 
   (define (change! engine session settings request)
-    (define provider (session-setting (state-of engine session) "provider"))
-    (save-one! engine session "settings" (chosen (settings-to-save engine settings provider)) request))
+    (define state (state-of engine session))
+    (save-one! engine session "settings"
+      (chosen (settings-to-save (registry-of engine state) settings (session-setting state "provider"))) request))
 
   ;; INSTRUCTIONS are what the summary is to look for, or #f.
   (define (ask-for-context! engine session how instructions request)

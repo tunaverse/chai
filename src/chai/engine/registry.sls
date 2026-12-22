@@ -1,16 +1,18 @@
 (library (chai engine registry)
   (export
     make-registry call-with-registry registry-owner-set! engine-here find-registered registered find-tool registered-tools
-    find-provider find-agent registered-hooks registered-listeners default-settings
+    find-provider find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
+    registered-sources default-settings registry-layers registry-from registry-base registry-rules
     registry-problem wrong-settings without-keys
 
     make-agent-tool agent-tool-name agent-tool-description agent-tool-parameters agent-tool-start
-    agent-tool-settle agent-tool-cancel agent-tool-traits
-    register-provider! register-tool! register-agent! register-prompt-section! register-hook!
+    agent-tool-settle agent-tool-cancel agent-tool-traits agent-tool-home touches-problem
+    register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
+    register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
     register-listener! register-method! set-default-settings! load-plugin
-    make-hook hook-name hook-procedure hook-limit
+    make-hook hook-name hook-procedure hook-limit hook-home
 
-    allow deny ask verdict? verdict-kind verdict-text
+    allow allowed-by deny ask verdict? verdict-kind verdict-text verdict-details
 
     make-outcome outcome? outcome-kind outcome-content outcome-details outcome-ends-turn?
     outcome-text ending-turn done failed not-run unknown
@@ -18,8 +20,8 @@
     make-session session? session-engine session-id session-folder
 
     make-call call-with-arguments call-id call-name call-arguments call-argument call-session call-folder
-    call-environment call-work-folder make-services
-    intend! call-lock! call-progress! ask-user! call-cancelled?)
+    call-environment call-work-folder call-trait wrapped-command in-environments make-services
+    intend! call-lock! call-progress! ask-user! question-fields call-cancelled?)
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine apart) (chai engine settings))
 
   (define-record-type entry (nongenerative) (sealed #t) (fields kind name value))
@@ -28,11 +30,24 @@
   ;; up needs no lock.
   (define-record-type registry (nongenerative) (sealed #t)
     (fields mutex
+            from                ; whose it is, for whoever meets a rule of it, or #f
+            base                ; the folder where relative paths in its rules begin, or #f
+            over                ; the registries that this one counts before, the nearest first
             (mutable entries)   ; latest first
             (mutable defaults)
+            (mutable rules)     ; those of its default settings
             (mutable key-variables)    ; the environment's variables that hold a provider's key
             (mutable owner))           ; the engine that it is of, once that is open
-    (protocol (lambda (new) (lambda () (new (make-mutex) '() '() '() #f)))))
+    (protocol
+      (lambda (new)
+        (case-lambda
+          [() (new (make-mutex) #f #f '() '() '() '#() '() #f)]
+          [(from base over owner) (new (make-mutex) from base over '() '() '#() '() owner)]))))
+
+  ;; It and those it counts before, the nearest first.
+  (define (registry-layers registry)
+    (cons registry (apply append (map registry-layers (registry-over registry)))))
+  (define (all-entries registry) (apply append (map registry-entries (registry-layers registry))))
 
   (define-syntax with-registry
     (syntax-rules ()
@@ -63,13 +78,13 @@
 
   (define (find-registered registry kind name)
     (let ([entry (find (lambda (e) (and (eq? (entry-kind e) kind) (equal? (entry-name e) name)))
-                   (registry-entries registry))])
+                   (all-entries registry))])
       (and entry (entry-value entry))))
 
   ;; (name . value) of each, in the order in which the names first came: what
   ;; replaces a section of the prompt takes its place there.
   (define (registered registry kind)
-    (let loop ([rest (reverse (registry-entries registry))] [found '()])
+    (let loop ([rest (reverse (all-entries registry))] [found '()])
       (cond
         [(null? rest) (reverse found)]
         [(not (eq? (entry-kind (car rest)) kind)) (loop (cdr rest) found)]
@@ -88,11 +103,39 @@
   ;; start: the call to an outcome. settle: the call and what it gave intend!
   ;; to an outcome, or not-started; asked after a crash, and after an error
   ;; that came later than intend!. cancel: the same, to ask it to end. Both
-  ;; may be #f. traits: what the tool says of itself, as a JSON object.
+  ;; may be #f. traits: what the tool says of itself, as a JSON object. home:
+  ;; the registry that it is in, or #f.
   (define-record-type (agent-tool new-agent-tool agent-tool?) (nongenerative) (sealed #t)
-    (fields name description parameters start settle cancel traits))
+    (fields name description parameters start settle cancel traits home))
 
   (define trait-names '(reads-only alone needs-user))
+
+  ;; What a call of a tool touches is an action and the arguments that say on
+  ;; what: paths, commands, or other names.
+  (define touch-kinds '("paths" "commands" "names"))
+  (define (touches-problem touches)
+    (define (text? x) (and (string? x) (not (string=? x ""))))
+    (cond
+      [(not (and (pair? touches) (list? touches) (for-all pair? touches) (text? (json-ref touches "action"))))
+       "touches must name an action"]
+      [(find (lambda (e) (not (or (equal? (car e) "action") (member (car e) touch-kinds)))) touches)
+       => (lambda (e) (format "touches has no field ~a" (car e)))]
+      [(for-all (lambda (e) (or (equal? (car e) "action") (and (vector? (cdr e)) (for-all text? (vector->list (cdr e))))))
+         touches)
+       #f]
+      [else "touches must give lists of arguments' names"]))
+  (define (touches->json touches)
+    (map (lambda (e)
+           (let ([name (json-value (car e))])
+             (cons name
+               (if (string=? name "action") (json-value (cdr e)) (json-value (if (list? (cdr e)) (list->vector (cdr e)) (cdr e)))))))
+         touches))
+  (define (trait->json trait)
+    (if (symbol? trait) (cons (symbol->string trait) #t) (cons "touches" (touches->json (cdr trait)))))
+  (define (trait? t)
+    (or (memq t trait-names)
+        (and (pair? t) (eq? (car t) 'touches) (list? (cdr t)) (for-all pair? (cdr t))
+             (not (touches-problem (touches->json (cdr t)))))))
 
   (define make-agent-tool
     (case-lambda
@@ -107,15 +150,18 @@
        (for-each
          (lambda (p) (check 'make-agent-tool "a procedure or #f" (or (not p) (procedure? p)) p))
          (list settle cancel))
-       (check 'make-agent-tool (format "a list of some of ~s" trait-names)
-         (and (list? traits) (for-all (lambda (t) (memq t trait-names)) traits)) traits)
+       (check 'make-agent-tool (format "a list of some of ~s, and touches with an action" trait-names)
+         (and (list? traits) (for-all trait? traits)) traits)
        (let ([tool (make-tool name description parameters)])
-         (new-agent-tool name description (tool-parameters tool) start settle cancel
-           (map (lambda (t) (cons (symbol->string t) #t)) traits)))]))
+         (new-agent-tool name description (tool-parameters tool) start settle cancel (map trait->json traits)
+           #f))]))
 
   (define (register-tool! tool)
     (check 'register-tool! "made by make-agent-tool" (agent-tool? tool) tool)
-    (register! 'register-tool! 'tool (agent-tool-name tool) tool))
+    (register! 'register-tool! 'tool (agent-tool-name tool)
+      (new-agent-tool (agent-tool-name tool) (agent-tool-description tool) (agent-tool-parameters tool)
+        (agent-tool-start tool) (agent-tool-settle tool) (agent-tool-cancel tool) (agent-tool-traits tool)
+        (open-registry 'register-tool!))))
   (define (find-tool registry name) (find-registered registry 'tool name))
   (define (registered-tools registry) (map cdr (registered registry 'tool)))
 
@@ -131,27 +177,92 @@
             (registry-key-variables-set! registry (cons variable (registry-key-variables registry))))))
       (register! 'register-provider! 'provider name provider)))
   (define (without-keys registry environment)
-    (without-fields environment (registry-key-variables registry)))
+    (without-fields environment (apply append (map registry-key-variables (registry-layers registry)))))
   (define (find-provider registry name) (find-registered registry 'provider name))
 
-  ;; FIELDS are as those of an agent's file, its text among them.
-  (define (register-agent! name fields)
-    (check-name 'register-agent! name)
+  (define (checked-fields who name fields problem-of)
+    (check-name who name)
     (let* ([json (settings->json fields)]
            [definition (and json (append (field "name" name) (without-fields json '("name"))))])
-      (check 'register-agent! "a list of fields with their values" json fields)
-      (cond [(agent-problem definition) => (lambda (problem) (assertion-violation 'register-agent! problem name))])
-      (register! 'register-agent! 'agent name definition)))
-  (define (find-agent registry name) (find-registered registry 'agent name))
+      (check who "a list of fields with their values" json fields)
+      (cond [(problem-of definition) => (lambda (problem) (assertion-violation who problem name))])
+      definition))
+
+  ;; FIELDS are as those of an agent's file, its text among them. One that
+  ;; cannot be used has a problem, which says why.
+  (define (register-agent! name fields)
+    (register! 'register-agent! 'agent name (checked-fields 'register-agent! name fields agent-problem)))
+  ;; Whoever defined it, and whether that comes before or after.
+  (define (change-agent! name fields)
+    (let ([changes (without-fields (checked-fields 'change-agent! name fields agent-problem) '("name"))])
+      (register! 'change-agent! 'agent-change (gensym) (cons name changes))))
+  (define-syntax define-agent
+    (syntax-rules () [(_ name [field value] ...) (register-agent! name (list (cons 'field value) ...))]))
+  (define-syntax change-agent
+    (syntax-rules () [(_ name [field value] ...) (change-agent! name (list (cons 'field value) ...))]))
+  (define (changed-agent registry definition)
+    (fold-left
+      (lambda (definition change)
+        (if (equal? (cadr change) (json-ref definition "name"))
+            (remp (lambda (f) (memq (cdr f) '(#f null))) (replace-fields definition (cddr change)))
+            definition))
+      definition (registered registry 'agent-change)))
+  (define (find-agent registry name)
+    (let ([found (find-registered registry 'agent name)]) (and found (changed-agent registry found))))
+  (define (registered-agents registry)
+    (map (lambda (a) (changed-agent registry (cdr a))) (registered registry 'agent)))
+
+  ;; FIELDS: description, rules, and without-tools, the names of the tools
+  ;; that it leaves out.
+  (define (register-mode! name fields)
+    (let ([mode (checked-fields 'register-mode! name fields mode-problem)])
+      (register! 'register-mode! 'mode name (if (assoc "rules" mode) mode (append mode (field "rules" '#()))))))
+  (define (find-mode registry name) (find-registered registry 'mode name))
+  (define (registered-modes registry) (map cdr (registered registry 'mode)))
+
+  ;; Each is (ACTION EFFECT) or (ACTION PATTERN EFFECT). They count where the
+  ;; user has none that matches.
+  (define (register-rules! name rules)
+    (check-name 'register-rules! name)
+    (let ([json (settings->json (list (cons 'rules rules)))])
+      (check 'register-rules! "a list of rules" (not (settings-problem json values values values)) rules)
+      (register! 'register-rules! 'rules name (json-ref json "rules"))))
+
+  ;; PROCEDURE gets a call and the program with its arguments that the call is
+  ;; about to run, a list of strings, and gives those to run in their place.
+  (define (register-environment! name procedure)
+    (check-name 'register-environment! name)
+    (check-procedure 'register-environment! procedure)
+    (register! 'register-environment! 'environment name procedure))
+
+  ;; What a source gives, what THUNK registers. It counts only where the
+  ;; source gives it. FROM says whose it is, and relative paths in its rules
+  ;; begin at FOLDER, or at a session's own when it is #f.
+  (define (registrations from folder thunk)
+    (check 'registrations "a string" (string? from) from)
+    (let ([new (make-registry from folder '() (registry-owner (open-registry 'registrations)))])
+      (call-with-registry new thunk)
+      new))
+  ;; PROCEDURE gets a session's folder, and gives the registrations that count
+  ;; for sessions there, the nearest first. It is asked whenever something is
+  ;; looked up, so it must be quick; when it raises, the session stops.
+  (define (register-source! name procedure)
+    (check-name 'register-source! name)
+    (check-procedure 'register-source! procedure)
+    (register! 'register-source! 'source name procedure))
+  (define (registered-sources registry) (map cdr (registered registry 'source)))
 
   (define hook-points
-    '(message context request call-arguments call result summary turn-end retry))
+    '(message context tools request call-arguments call answer result summary turn-end retry))
   (define events
     '(started closing session-created session-archived session-deleted settings-changed turn-begun
       turn-ended call-begun call-ended work-begun work-ended subagent-begun subagent-ended moved forked))
 
-  ;; limit is in milliseconds.
-  (define-record-type hook (nongenerative) (sealed #t) (fields name procedure limit))
+  ;; limit is in milliseconds. home is the registry that it is in.
+  (define-record-type hook (nongenerative) (sealed #t)
+    (fields name procedure limit home)
+    (protocol
+      (lambda (new) (lambda (name procedure limit) (new name procedure limit (open-registry 'make-hook))))))
 
   (define usual-seconds 10)
 
@@ -189,22 +300,30 @@
   (define (register-method! name procedure)
     (check-name 'register-method! name)
     (check-procedure 'register-method! procedure)
-    (register! 'register-method! 'method name procedure))
+    (register! 'register-method! 'method name (make-hook name procedure method-patience)))
+  (define method-patience 60000)
 
+  ;; Rules are kept apart: they hold as they are now, also for a session that
+  ;; has the other settings since it began, and beside those of others.
   (define (set-default-settings! settings)
     (let ([registry (open-registry 'set-default-settings!)] [settings (settings->json settings)])
       (check 'set-default-settings! "a list of settings with their values" settings settings)
       (with-registry registry
-        (registry-defaults-set! registry (replace-fields (registry-defaults registry) settings)))))
-  (define (default-settings registry) (registry-defaults registry))
+        (when (assoc "rules" settings) (registry-rules-set! registry (or (json-ref settings "rules") '#())))
+        (registry-defaults-set! registry
+          (replace-fields (registry-defaults registry) (without-fields settings '("rules")))))))
+  (define (default-settings registry)
+    (fold-left (lambda (settings layer) (replace-fields settings (registry-defaults layer))) '()
+      (reverse (registry-layers registry))))
 
   ;; What is wrong with the defaults can be told only once every provider and
   ;; agent is there. #f when nothing is.
-  (define (registry-problem registry) (wrong-settings registry (registry-defaults registry)))
+  (define (registry-problem registry)
+    (wrong-settings registry (append (default-settings registry) (field "rules" (registry-rules registry)))))
 
   (define (wrong-settings registry settings)
     (settings-problem settings (lambda (name) (find-provider registry name))
-      (lambda (name) (find-agent registry name))))
+      (lambda (name) (find-agent registry name)) (lambda (name) (find-mode registry name))))
 
   ;; Each file has definitions of its own, so that two can use one name.
   (define (load-plugin path)
@@ -213,14 +332,29 @@
     (let ([place (copy-environment (environment '(chezscheme) '(ai) '(chai plugin)) #t)])
       (load path (lambda (form) (eval form place)))))
 
-  (define-record-type verdict (nongenerative) (sealed #t) (fields kind text))
-  (define allow (make-verdict 'allow #f))
+  ;; details is a JSON object, for the record.
+  (define-record-type verdict (nongenerative) (sealed #t) (fields kind text details))
+  (define allow (make-verdict 'allow #f '()))
+  (define (allowed-by rule) (make-verdict 'allow #f (field "rule" rule)))
   (define (deny why)
     (check 'deny "a string" (string? why) why)
-    (make-verdict 'deny why))
-  (define (ask question)
-    (check 'ask "a string" (string? question) question)
-    (make-verdict 'ask question))
+    (make-verdict 'deny why '()))
+  ;; DETAILS: action, resources and patterns, which are what an answer for the
+  ;; session would let through; rule, the one that asked; and proposed, what
+  ;; an answer for always would write.
+  (define ask
+    (case-lambda
+      [(question) (ask question '())]
+      [(question details)
+       (check 'ask "a string" (string? question) question)
+       (let ([json (json-value details)])
+         (check 'ask "a list of details with their values"
+           (and (list? json)
+                (for-all
+                  (lambda (e) (and (pair? e) (member (car e) '("action" "resources" "patterns" "rule" "proposed"))))
+                  json))
+           details)
+         (make-verdict 'ask question json))]))
 
   ;; content is for the model: a string, or texts, images and documents.
   ;; details is a JSON object for clients, or #f.
@@ -262,18 +396,31 @@
   (define-record-type session (nongenerative) (sealed #t) (fields engine id folder))
 
   (define-record-type services (nongenerative) (sealed #t)
-    (fields intend lock progress ask cancelled? work-folder))
+    (fields intend lock progress ask cancelled? work-folder wrap))
 
   (define-record-type call (nongenerative) (sealed #t)
-    (fields id name arguments session environment services))
+    (fields id name arguments session environment traits services))
 
   (define (call-with-arguments call arguments)
     (make-call (call-id call) (call-name call) arguments (call-session call) (call-environment call)
-      (call-services call)))
+      (call-traits call) (call-services call)))
+  ;; What the call's tool says of itself, or #f.
+  (define (call-trait call name) (json-ref (call-traits call) (symbol->string name)))
+  (define (in-environments registry call words)
+    (fold-left
+      (lambda (words environment)
+        (let ([new ((cdr environment) call words)])
+          (check (string->symbol (car environment)) "a list of strings"
+            (and (pair? new) (list? new) (for-all string? new)) new)
+          new))
+      words (registered registry 'environment)))
   (define (call-argument call name) (json-ref (call-arguments call) name))
   (define (call-folder call) (session-folder (call-session call)))
   (define (service call which . arguments) (apply (which (call-services call)) arguments))
   (define (call-work-folder call) (service call services-work-folder))
+  ;; What a tool is to run where it would run WORDS, a program and its
+  ;; arguments, once each registered environment has had its say.
+  (define (wrapped-command call words) (service call services-wrap call words))
   (define (intend! call data) (service call services-intend data))
   (define (call-lock! call key)
     (check 'call-lock! "a string" (string? key) key)
@@ -285,14 +432,15 @@
   ;; an alist of name, text, kind (text, choice or choices) and choices, and
   ;; the answers are an alist by name.
   (define (ask-user! call questions)
-    (define plain? (string? questions))
-    (define fields
-      (if plain?
-          (vector (object (field "name" "answer") (field "text" questions) (field "kind" "text")))
-          (json-value questions)))
-    (check 'ask-user! "a question or a list of fields" (question-fields? fields) questions)
-    (let ([answers (service call services-ask fields)])
-      (if plain? (json-ref answers "answer") answers)))
+    (let ([answers (service call services-ask (question-fields 'ask-user! questions))])
+      (if (string? questions) (json-ref answers "answer") answers)))
+  (define (question-fields who questions)
+    (let ([fields
+           (if (string? questions)
+               (vector (object (field "name" "answer") (field "text" questions) (field "kind" "text")))
+               (json-value questions))])
+      (check who "a question or a list of fields" (question-fields? fields) questions)
+      fields))
   (define (question-fields? fields)
     (define (field? f)
       (and (pair? f) (string? (json-ref f "name")) (string? (json-ref f "text"))

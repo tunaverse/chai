@@ -36,7 +36,9 @@
         (let ([result
                (run-hook engine hook (lambda () #f) (cadr event) (caddr event))])
           (unless (eq? (car result) 'returned) (report (car event) (hook-trouble hook result)))))
-      (registered-listeners (engine-registry engine) (car event))))
+      (registered-listeners
+        (if (cadr event) (registry-to-show engine (session-folder (cadr event))) (engine-registry engine))
+        (car event))))
 
   (define (start-listening! engine)
     (tell-of-saves! (engine-store engine)

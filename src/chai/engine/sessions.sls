@@ -44,8 +44,8 @@
        (define given (settings->json settings))
        (unless given (assertion-violationf who "~s is not a list of settings" settings))
        (unless (session-present? child)
-         (let ([problem (wrong-settings (engine-registry engine) given)]
-               [parent (state-of-session (call-session call))])
+         (let* ([parent (state-of-session (call-session call))] [registry (registry-of engine parent)]
+                [problem (wrong-settings registry given)])
            (when problem (error who problem))
            (when (>= (depth engine parent) most-depth)
              (errorf who "sessions can be nested no deeper than ~a" most-depth))
@@ -63,7 +63,7 @@
              (draft "settings"
                (object (field "layer" "chosen")
                  (field "settings"
-                   (settings-to-save engine given (state-setting parent "provider"))))))))
+                   (settings-to-save registry given (state-setting parent "provider"))))))))
        child]))
 
   (define not-inherited
@@ -72,7 +72,7 @@
   ;; What the hooks make of what is sent, or #f when they leave it.
   (define (content-by-hooks engine session content origin)
     (define state (state-of engine session))
-    (let loop ([hooks (registered-hooks (engine-registry engine) 'message)] [changed #f])
+    (let loop ([hooks (registered-hooks (registry-of engine state) 'message)] [changed #f])
       (if (null? hooks)
           changed
           (let* ([result
@@ -120,7 +120,7 @@
          (unless (memq mode '(steer follow-up)) (assertion-violationf who "~s is not steer or follow-up" mode))
          (unless settings (assertion-violationf who "~s is not a list of settings" (option 'settings)))
          (let ([problem
-                (or (wrong-settings (engine-registry engine) settings)
+                (or (wrong-settings (registry-of engine (state-of-session session)) settings)
                     (message-settings-problem (symbol->string mode) settings))])
            (when problem (assertion-violation who problem)))
          (post-message! save-patiently! engine (session-id session) content (object (field "kind" "plugin"))

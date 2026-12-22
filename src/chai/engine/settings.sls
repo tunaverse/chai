@@ -1,5 +1,5 @@
 (library (chai engine settings)
-  (export json-value settings->json settings-problem agent-problem
+  (export json-value settings->json settings-problem agent-problem mode-problem
     message-settings-problem)
   (import (chezscheme) (json) (chai engine json) (chai engine system))
 
@@ -61,7 +61,10 @@
       (list (cons "name" word?) (cons "description" string?) (cons "text" string?)
         (cons "prompt" (one-of "add" "replace")) (cons "skills" words?) (cons "context-files" words?)
         (cons "subagents" words?) (cons "context" (one-of "new" "parent"))
-        (cons "hidden" (one-of "user" "models" "both")))))
+        (cons "hidden" (one-of "user" "models" "both")) (cons "problem" string?))))
+
+  (define of-modes
+    (list (cons "name" word?) (cons "description" string?) (cons "rules" rules?) (cons "without-tools" words?)))
 
   (define of-sessions
     (append shared
@@ -115,10 +118,17 @@
     (or (problem-in definition of-agents "field of an agent")
         (and (not (json-ref definition "name")) "an agent has a name")))
 
-  ;; FIND-PROVIDER and FIND-AGENT take a name and give #f when there is none.
-  (define (settings-problem settings find-provider find-agent)
+  (define (mode-problem definition) (problem-in definition of-modes "field of a mode"))
+
+  ;; What finds a provider, an agent and a mode takes a name, and gives #f when
+  ;; there is none.
+  (define (settings-problem settings find-provider find-agent find-mode)
     (define (missing name find what)
       (let ([value (json-ref settings name)])
         (and (string? value) (not (find value)) (format "there is no ~a named ~s" what value))))
+    (define (broken-agent)
+      (let* ([name (json-ref settings "agent")] [found (and (string? name) (find-agent name))]
+             [problem (and (pair? found) (json-ref found "problem"))])
+        (and problem (format "the agent ~s cannot be used: ~a" name problem))))
     (or (problem-in settings of-sessions "setting") (missing "provider" find-provider "provider")
-        (missing "agent" find-agent "agent"))))
+        (missing "agent" find-agent "agent") (missing "mode" find-mode "mode") (broken-agent))))

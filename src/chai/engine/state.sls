@@ -11,9 +11,9 @@
 
     state-n state-end state-created state-configured state-folder state-forked-from state-parent state-offered state-labels state-spent
     state-first state-pending state-turn state-ended state-works state-work-count state-questions
-    state-answers state-allowed
+    state-answers state-allowed state-holding?
 
-    state-settings state-setting state-agent state-agent-mark session-setting merge-settings
+    state-settings state-setting state-chosen-setting state-agent state-agent-mark session-setting merge-settings
     turn-settings own-settings
 
     state-context state-sections state-agent-told state-tools state-effort state-changes
@@ -28,7 +28,7 @@
     context-n context-id context-system context-tools context-effort context-summary
     pending-id pending-body steer? starts?
     call-state-id call-state-name call-state-arguments
-    call-state-by call-state-status call-state-done? call-state-data call-state-locks call-state-rule
+    call-state-by call-state-status call-state-done? call-state-data call-state-locks
     call-state-words call-state-answers
     asked-id asked-call asked-kind asked-body
     work-name work-call work-tool
@@ -87,6 +87,7 @@
     chosen          ; those of the session itself
     by-hand         ; the names of those that were chosen since the agent was
     agent-chosen    ; (id of the settings that set it . its definition), or #f
+    agent-configured   ; the same, of the configuration
     forked-from     ; the session that this one is a fork of, or #f
     parent          ; (session . call) for the session of a subagent, or #f
     offered         ; (client . its tools) ...
@@ -103,7 +104,7 @@
     work-count
     news            ; what became of work, and what it asked, oldest first
     quiet           ; news up to this number starts no turn by itself; #t for all, #f for none
-    questions       ; requests that belong to no call
+    questions       ; requests that belong to no call. No model is asked while one holds
     answers         ; (request . answer) ... to those
     allowed         ; what the user allowed for as long as the session lasts
     ;; Of the branch.
@@ -168,7 +169,7 @@
     id name
     part            ; the tool-call in the reply, or #f when another call made this one
     by              ; the id of that one, or #f
-    changed-arguments rule
+    changed-arguments
     status          ; new, cut, asked, allowed, denied, started or done
     data locks outcome
     words           ; what the user said with a refusal
@@ -202,9 +203,10 @@
 
   (define of-agents
     '("provider" "model" "effort" "max-output" "tools" "without-tools" "mode" "steps" "minutes" "cost"))
-  (define (state-agent s) (and (state-agent-chosen s) (cdr (state-agent-chosen s))))
+  (define (agent-now s) (or (state-agent-chosen s) (state-agent-configured s)))
+  (define (state-agent s) (and (agent-now s) (cdr (agent-now s))))
   (define (state-agent-mark s)
-    (let ([agent (state-agent-chosen s)])
+    (let ([agent (agent-now s)])
       (and agent (object (field "name" (json-ref (cdr agent) "name")) (field "set" (car agent))))))
 
   ;; What the user chose since he chose the agent comes before the agent's.
@@ -215,6 +217,8 @@
       (merge-settings (merge-settings (state-configured s) chosen) (only of-agents (or (state-agent s) '())))
       (only (state-by-hand s) chosen)))
   (define (session-setting s name) (json-ref (state-settings s) name))
+  ;; What was chosen for the session itself, whatever its agent has.
+  (define (state-chosen-setting s name) (json-ref (state-chosen s) name))
 
   ;; Those of the message that began this turn, or that begins the next.
   (define (turn-settings s)
@@ -266,6 +270,8 @@
     (define quiet (state-quiet s))
     (and (not (eq? quiet #t))
          (exists (lambda (n) (or (not quiet) (> (news-n n) quiet))) (untold s))))
+
+  (define (state-holding? s) (exists (lambda (r) (json-ref (asked-body r) "holds")) (state-questions s)))
 
   (define (split-pending s ids what)
     (for-each
@@ -344,7 +350,11 @@
            [parent (and (get "parent") (cons (get "parent" "session") (get "parent" "call")))])]
         [("settings")
          (if (equal? (get "layer") "configured")
-             (state-with s [configured (merge-settings (state-configured s) (get "settings"))])
+             (state-with s
+               [configured (merge-settings (state-configured s) (without-fields (get "settings") '("agent")))]
+               [agent-configured
+                (let ([agent (get "settings" "agent")])
+                  (if (pair? agent) (cons (entry-id e) agent) (state-agent-configured s)))])
              (choose s (entry-id e) (or (get "settings") '())))]
         [("tools-offered")
          (state-with s
@@ -501,8 +511,7 @@
                 (map (lambda (x)
                        (if (eq? x c)
                            (call-state-with c
-                             [changed-arguments (or (call-state-changed-arguments c) (get "arguments"))]
-                             [rule (or (call-state-rule c) (get "rule"))])
+                             [changed-arguments (or (call-state-changed-arguments c) (get "arguments"))])
                            x))
                      (state-calls s))])]
           [(and (get "by") (find-call s (get "by")))
@@ -513,7 +522,7 @@
                    (append (state-calls s)
                      (list
                        (call-state-with blank-call-state [id id] [name (get "name")]
-                         [by (get "by")] [changed-arguments (get "arguments")] [rule (get "rule")]
+                         [by (get "by")] [changed-arguments (get "arguments")]
                          [status 'new] [locks '()] [answers '()])))]))]
           [else (misfit "no such call" id)])))
     (define (check-settled) (unless (settled? s) (misfit "a call has no result")))

@@ -143,6 +143,7 @@
           `(finish ,c "cancelled" ,cancelled-text)))
     (define (ask takes when)
       (cond
+        [(and (state-holding? s) (not (state-setting s "unattended"))) '()]
         [(not (state-context s)) '((open-context "start"))]
         [(state-stale s) `((open-context ,(state-stale s)))]
         [else `((ask ,(ids takes) ,news ,when))]))

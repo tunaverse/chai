@@ -2,8 +2,8 @@
 ;;; when room is made.
 (import (chezscheme) (test) (support) (scripted) (json) (ai) (chai engine) (chai plugin)
   (only (ai format) request-messages request-system request-tools request-cache)
-  (only (chai engine system) path-join) (only (chai engine json) json-ref)
-  (chai engine settings) (chai engine patterns))
+  (only (chai engine system) path-join)
+  (chai engine settings))
 
 (define-syntax with-script
   (syntax-rules ()
@@ -91,7 +91,9 @@
 
 (test "an agent whose text stands in place of the prompt has a context of its own"
   (with-script (script engine s) '()
-    ((lambda () (register-prompt-section! "identity" (lambda (session) "You are.")))
+    ((lambda ()
+       (register-prompt-section! "identity"
+         (lambda (session) (and (not (equal? (json-ref (session-agent session) "prompt") "replace")) "You are."))))
      (agent "mail" '(text . "Mail only.") '(prompt . "replace")))
     (say engine s "one")
     (change-settings! engine s '((agent . "mail")))
@@ -231,6 +233,28 @@
     (settings->json '((rules (edit deny) (bash "git push*" ask)) (tools) (metadata ("a" . 1)))))
   (for-each
     (lambda (settings what)
-      (check (contains? (settings-problem (settings->json settings) values values) what)))
+      (check (contains? (settings-problem (settings->json settings) values values values) what)))
     '(((colour . "red")) ((steps . 0)) ((rules (edit maybe))) ((compaction-share . 2)) ((agent . ((text . "x")))))
     '("no setting named \"colour\"" "not a value for steps" "not a value for rules" "for compaction-share" "for agent")))
+
+(test "the configuration's agent counts until another is chosen, and what is chosen by hand before it"
+  (with-script (script engine s) '()
+    ((agent "main" '(text . "Do it.") '(effort . high)) (agent "other" '(text . "Another."))
+     (lambda () (set-default-settings! '((agent . "main")))))
+    (check-equal? "main" (get (session-state engine s) "agent"))
+    (change-settings! engine s '((effort . low)))
+    (say engine s "a")
+    (check-equal? '("Do it.") (request-system (last-request script)))
+    (check-equal? '("main" "low") (list (get (session-state engine s) "agent") (get (last-asked engine s) "effort")))
+    (change-settings! engine s '((agent . "other")))
+    (check-equal? "other" (get (session-state engine s) "agent"))
+    (change-settings! engine s '((agent . #f)))
+    (check-equal? "main" (get (session-state engine s) "agent"))))
+
+(test "one field of an agent is changed whoever defined it, and an agent that cannot be used says why"
+  (with-script (script engine s) '()
+    ((lambda () (change-agent "a" [model "mine"] [steps #f]) (define-agent "a" [model "theirs"] [steps 3] [text "Text."])
+       (register-agent! "bad" '((problem . "line 2 is wrong")))))
+    (change-settings! engine s '((agent . "a")))
+    (check-equal? '("mine" #f) (list (now engine s "model") (now engine s "steps")))
+    (check (contains? (guard (c [#t (condition-text c)]) (change-settings! engine s '((agent . "bad")))) "line 2 is wrong"))))

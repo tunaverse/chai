@@ -1,10 +1,13 @@
 ;;; What a plugin can have done for it outside a call.
 (library (chai engine services)
-  (export session-setting session-status session-records start-session! change-session-settings!
+  (export session-setting session-agent session-agents session-mode session-rules session-parent
+    session-answers session-status session-records start-session! change-session-settings! ask! answer-to answer-approval!
     save-shared-data! shared-data ask-model show-notice! tell-clients! keep-running!)
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine files) (chai engine settings)
-    (prefix (only (chai engine state) session-setting turn-settings) state:) (chai engine storage)
+    (only (chai engine state) state-setting state-agent state-parent state-allowed state-answers state-folder
+      turn-settings state-chosen-setting)
+    (chai engine storage)
     (chai engine store) (chai engine registry) (chai engine core) (chai engine commands)
     (prefix (only (chai engine status) session-status) status:))
 
@@ -14,18 +17,68 @@
   (define (check-text who value) (check who "a string" (string? value) value))
   (define (state-of-session session) (state-of (session-engine session) (session-id session)))
 
-  (define (checked-settings who engine settings)
+  (define (checked-settings who registry settings)
     (let ([json (settings->json settings)])
       (check who "a list of settings with their values" json settings)
-      (let ([problem (wrong-settings (engine-registry engine) json)])
+      (let ([problem (wrong-settings registry json)])
         (when problem (assertion-violation who problem)))
       json))
 
-  ;; As the session runs now, whoever chose it; #f when it is not set.
+  ;; As its turn runs, or the next will, whoever chose it; #f when it is not
+  ;; set.
   (define (session-setting session name)
     (check-session 'session-setting session)
     (check 'session-setting "a symbol" (symbol? name) name)
-    (state:session-setting (state-of-session session) (symbol->string name)))
+    (state-setting (state-of-session session) (symbol->string name)))
+
+  ;; The definition of the agent that it runs with, or ().
+  (define (session-agent session)
+    (check-session 'session-agent session)
+    (or (state-agent (state-of-session session)) '()))
+  ;; Of every agent that there is for it.
+  (define (session-agents session)
+    (check-session 'session-agents session)
+    (registered-agents (registry-of-session session)))
+  (define (registry-of-session session) (registry-of (session-engine session) (state-of-session session)))
+
+  ;; The definition of its mode, or #f when none is set. One that is no longer
+  ;; there has only a name.
+  (define (session-mode session)
+    (let ([name (session-setting session 'mode)])
+      (and name (or (find-mode (registry-of-session session) name) (object (field "name" name))))))
+
+  ;; The session whose call began this one, or #f.
+  (define (session-parent session)
+    (check-session 'session-parent session)
+    (let ([parent (state-parent (state-of-session session))] [engine (session-engine session)])
+      (and parent (stored-session-exists? (storage (engine-store engine)) (car parent))
+           (view-of engine (car parent) (state-of engine (car parent))))))
+
+  ;; Each source of rules that it has, as (KIND FROM FOLDER RULE ...). KIND is
+  ;; default, for those of register-rules!; user; source, for those of a
+  ;; source; agent, session or message. FROM names it, and relative paths in
+  ;; the rules begin at FOLDER.
+  (define (session-rules session)
+    (check-session 'session-rules session)
+    (let* ([state (state-of-session session)] [registry (registry-of-session session)] [agent (session-agent session)])
+      (define (source kind from folder rules)
+        (if (pair? (items rules)) (list (cons* kind from (or folder (state-folder state)) (items rules))) '()))
+      (append
+        (apply append (map (lambda (r) (source 'default (car r) #f (cdr r))) (registered registry 'rules)))
+        (apply append
+          (map (lambda (layer)
+                 (source (if (registry-from layer) 'source 'user) (or (registry-from layer) "your settings")
+                   (registry-base layer) (registry-rules layer)))
+               (registry-layers registry)))
+        (source 'agent (format "the agent ~a" (json-ref agent "name")) #f (json-ref agent "rules"))
+        (source 'session "this session" #f (state-chosen-setting state "rules"))
+        (source 'message "this message" #f (json-ref (turn-settings state) "rules")))))
+
+  ;; What its user allowed for as long as it lasts: action, resources and
+  ;; patterns of each.
+  (define (session-answers session)
+    (check-session 'session-answers session)
+    (state-allowed (state-of-session session)))
 
   ;; As clients get it.
   (define (session-status session)
@@ -51,14 +104,54 @@
        (define engine (engine-here who))
        (check who "an absolute path" (absolute-path? folder) folder)
        (check who "an id for a session" (session-id? id) id)
-       (create! engine id folder (checked-settings who engine settings) '())
+       (create! engine id folder (checked-settings who (registry-at engine folder) settings) '())
        (view-of engine id (state-of engine id))]))
 
   (define (change-session-settings! session settings)
     (define who 'change-session-settings!)
     (check-session who session)
     (change! (session-engine session) (session-id session)
-      (checked-settings who (session-engine session) settings) #f)
+      (checked-settings who (registry-of (session-engine session) (state-of-session session)) settings) #f)
+    (void))
+
+  (define ask-options '(kind holds request))
+
+  ;; Asks the user, outside a call, and gives the question's id without waiting
+  ;; for the answer. QUESTION is what ask gives, to allow or to deny, or what
+  ;; ask-user! takes. OPTIONS: kind, for clients; holds, whether no model is
+  ;; asked before the answer; and request, with which it is asked only once.
+  (define ask!
+    (case-lambda
+      [(session question) (ask! session question '())]
+      [(session question options)
+       (define who 'ask!)
+       (define (option name) (cond [(assq name options) => cdr] [else #f]))
+       (check-session who session)
+       (check who (format "a list of some of ~s with their values" ask-options)
+         (and (list? options) (for-all (lambda (o) (and (pair? o) (memq (car o) ask-options))) options)) options)
+       (cdar
+         (engine-save! (session-engine session) (session-id session) #f
+           (draft "request"
+             (object
+               (field "kind"
+                 (cond [(option 'kind) => symbol->string] [(verdict? question) "approval"] [else "question"]))
+               (if (verdict? question)
+                   (object (field "text" (verdict-text question)) (verdict-details question))
+                   (field "questions" (question-fields who question)))
+               (if (option 'holds) (field "holds" #t) '()))
+             (option 'request))))]))
+  ;; To a question of ask!, as the record has it, or #f.
+  (define (answer-to session id)
+    (check-session 'answer-to session)
+    (cond [(assoc id (state-answers (state-of-session session))) => cdr] [else #f]))
+
+  ;; Answers in the user's place an approval that waits. VALUE is allow or
+  ;; deny.
+  (define (answer-approval! session id value)
+    (check-session 'answer-approval! session)
+    (check 'answer-approval! "allow or deny" (memq value '(allow deny)) value)
+    (answer-request! (session-engine session) (session-id session) id
+      (object (field "value" (symbol->string value)) (field "origin" (object (field "kind" "plugin")))) #f)
     (void))
 
   ;; VALUE is JSON.
@@ -82,11 +175,11 @@
        (check-session who session)
        (check-text who purpose)
        (check-text who system)
-       (let* ([engine (session-engine session)] [given (checked-settings who engine settings)]
-              [state (state-of-session session)])
-         (define (setting name) (or (json-ref given name) (state:session-setting state name)))
+       (let* ([engine (session-engine session)] [state (state-of-session session)]
+              [registry (registry-of engine state)] [given (checked-settings who registry settings)])
+         (define (setting name) (or (json-ref given name) (state-setting state name)))
          (define name (setting "provider"))
-         (define provider (and name (find-provider (engine-registry engine) name)))
+         (define provider (and name (find-provider registry name)))
          (unless provider (error who "no provider is set"))
          (unless (setting "model") (error who "no model is set"))
          (let* ([reply

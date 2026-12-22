@@ -10,6 +10,7 @@
     cancel-model-call! stop-turn!
     lock-for! unlock-for! hold-lock!
 
+    registry-at registry-of registry-to-show
     settings-to-save session-environment command-environment view-of run-hook hook-trouble
     announce! events-left? next-event event-heard! engine-tell-clients engine-tell-clients-set! hold-open! release!
     held-open?)
@@ -49,6 +50,21 @@
 
   (define-syntax with-engine
     (syntax-rules () [(_ engine body ...) (undisturbed (with-mutex (engine-mutex engine) body ...))]))
+
+  ;; What counts for the sessions of a folder. Refused when a source cannot
+  ;; tell, as a rule that forbids something could be what is missing.
+  (define (registry-at engine folder)
+    (define all (engine-registry engine))
+    (define found
+      (call-with-registry all
+        (lambda ()
+          (guard (c [(not (session-gone? c)) (refuse 'refused (condition-text c))])
+            (apply append (map (lambda (source) (source folder)) (reverse (registered-sources all))))))))
+    (if (null? found) all (make-registry #f #f (append found (list all)) engine)))
+  (define (registry-of engine state) (registry-at engine (state-folder state)))
+  ;; For what only shows a session, which must not fail with it.
+  (define (registry-to-show engine folder)
+    (guard (c [#t (engine-registry engine)]) (registry-at engine folder)))
 
   (define (state-of engine session) (session-state (engine-store engine) session))
   (define (version-of engine session)
@@ -186,13 +202,10 @@
         (hashtable-keys locks))
       (condition-broadcast (engine-changed engine))))
 
-  ;; An event that no listener wants is dropped, but for the last, which ends
-  ;; the thread that tells them.
   (define (announce! engine event session body)
-    (when (or (eq? event 'closing) (pair? (registered-listeners (engine-registry engine) event)))
-      (with-engine engine
-        (engine-events-set! engine (cons (list event session body) (engine-events engine)))
-        (condition-broadcast (engine-changed engine)))))
+    (with-engine engine
+      (engine-events-set! engine (cons (list event session body) (engine-events engine)))
+      (condition-broadcast (engine-changed engine))))
   (define (events-left? engine) (with-engine engine (pair? (engine-events engine))))
   ;; The oldest, once there is one. It stays until it was heard.
   (define (next-event engine)
@@ -228,8 +241,7 @@
   ;; As the session keeps them: an agent whole, so that it goes on when its
   ;; file is gone, and an environment without keys, as a client can give all
   ;; of its own.
-  (define (settings-to-save engine settings provider)
-    (define registry (engine-registry engine))
+  (define (settings-to-save registry settings provider)
     (map (lambda (s)
            (define value (cdr s))
            (cons (car s)
@@ -253,7 +265,7 @@
 
   ;; What run-apart gives.
   (define (run-hook engine hook stop? . arguments)
-    (call-with-registry (engine-registry engine)
+    (call-with-registry (hook-home hook)
       (lambda ()
         (run-apart (hook-limit hook) stop? (lambda () (apply (hook-procedure hook) arguments))))))
 

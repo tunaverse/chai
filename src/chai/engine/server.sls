@@ -262,10 +262,21 @@
         (append user-origin (optional "client" label))))
     (define (new-session name)
       (param params name "an id for a session: letters, digits, dots, - and _" session-id?))
-    (define (settings)
+    (define (registry-here) (registry-of engine (state-of engine (session))))
+    ;; Of a session, or of a folder where one is to be made, or for all.
+    (define (registry-asked)
+      (cond
+        [(optional-text params "session") (registry-here)]
+        [(param params "folder" "an absolute path" (lambda (v) (or (not v) (absolute-path? v))))
+         => (lambda (folder) (registry-at engine folder))]
+        [else (engine-registry engine)]))
+    (define (described names definitions)
+      (list->vector
+        (map (lambda (d) (filter (lambda (f) (member (car f) names)) d)) definitions)))
+    (define (settings registry)
       (let* ([given
               (name-and-values params "settings")]
-             [problem (wrong-settings (engine-registry engine) given)])
+             [problem (wrong-settings registry given)])
         (when problem (wrong-param problem))
         given))
     (define (message-settings mode settings)
@@ -294,7 +305,7 @@
                  (json-ref before "session"))))))]
       [("create")
        (let ([folder (param params "folder" "an absolute path" absolute-path?)])
-         (create! engine (new-session "session") folder (settings) (given-environment params))
+         (create! engine (new-session "session") folder (settings (registry-at engine folder)) (given-environment params))
          (object))]
       [("delete") (delete! engine (text params "session")) (object)]
       [("state") (session-status engine (session))]
@@ -309,13 +320,10 @@
       [("agents")
        (object
          (field "agents"
-           (list->vector
-             (map (lambda (a)
-                    (filter
-                      (lambda (f)
-                        (member (car f) '("name" "description" "model" "effort" "mode" "hidden")))
-                      (cdr a)))
-                  (registered (engine-registry engine) 'agent)))))]
+           (described '("name" "description" "model" "effort" "mode" "hidden" "problem")
+             (registered-agents (registry-asked)))))]
+      [("modes")
+       (object (field "modes" (described '("name" "description") (registered-modes (registry-asked)))))]
       [("history")
        (call-with-values
          (lambda ()
@@ -336,7 +344,7 @@
              (object (field "mode" mode) (optional "typed" (optional-text params "typed"))
                (optional "label" (optional-text params "label"))
                (optional "replaces" (optional-text params "replaces"))
-               (message-settings mode (settings)))
+               (message-settings mode (settings (registry-here))))
              request)))]
       [("take-back")
        (object
@@ -357,7 +365,7 @@
                (if (null? answers) '() (field "answers" answers)))
              (field "origin" (origin)))
            request))]
-      [("settings") (place->json (change! engine (session) (settings) request))]
+      [("settings") (place->json (change! engine (session) (settings (registry-here)) request))]
       [("compact") (place->json (ask-for-context! engine (session) "summary" (optional-text params "instructions") request))]
       [("reload") (place->json (ask-for-context! engine (session) "reload" #f request))]
       [("move")
@@ -398,19 +406,17 @@
   (define (plugin-method engine method params)
     (define procedure (find-registered (engine-registry engine) 'method method))
     (unless procedure (rpc-refuse no-method-code (string-append "there is no method " method)))
-    (let ([result (run-hook engine (make-hook method procedure method-patience) (lambda () #f) params)])
+    (let ([result (run-hook engine procedure (lambda () #f) params)])
       (case (car result)
         [(returned) (cadr result)]
         [(raised) (rpc-refuse internal-code (condition-text (cadr result)))]
         [else (rpc-refuse internal-code "it took too long")])))
 
-  (define method-patience 60000)
-
   (define (turn params) (param params "turn" "a turn's number" fixnum?))
 
   (define (given-environment params)
     (let ([given (name-and-values params "environment")])
-      (or (and (not (settings-problem (object (field "environment" given)) not not)) given)
+      (or (and (not (settings-problem (object (field "environment" given)) not not not)) given)
           (wrong-param "environment must be an object of strings"))))
 
   (define (watch! engine client session params records->json)
@@ -444,7 +450,11 @@
           (apply object
             (map (lambda (trait) (if (eq? (json-ref t trait) #t) (field trait #t) '()))
                  '("rerunnable" "reads-only" "alone" "needs-user")))
-          (optional "touches" (json-ref t "touches")))))
+          (let ([touches (json-ref t "touches")])
+            (cond
+              [(not touches) '()]
+              [(touches-problem touches) => wrong-param]
+              [else (field "touches" touches)])))))
     (define tools
       (map offered (vector->list (param params "tools" "a list of tools" vector?))))
     (define names (map (lambda (t) (json-ref t "name")) tools))
@@ -454,7 +464,7 @@
           (when (member (car names) taken)
             (wrong-param (format "there is already a tool named ~a" (car names))))
           (loop (cdr names) (cons (car names) taken)))))
-    (define own (map agent-tool-name (registered-tools (engine-registry engine))))
+    (define own (map agent-tool-name (registered-tools (registry-of engine (state-of engine session)))))
     (check-names own)
     (save-when! (engine-store engine) session
       (lambda (s)
