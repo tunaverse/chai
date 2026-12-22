@@ -51,14 +51,14 @@
              (errorf who "sessions can be nested no deeper than ~a" most-depth))
            (agent-save! agent (session-id child) 0
              (draft "created"
-               (object (field "folder" (call-folder call)) (field "environment" (call-environment call))
+               (object (field "folder" (call-folder call)) (field "environment" (session-environment parent))
                  (field "parent"
                    (object (field "session" (session-id (call-session call)))
                      (field "call" (call-id call))))))
              (draft "settings"
                (replace-fields
                  (without-fields (state-settings parent) '("name" "environment" "archived"))
-                 given)))))
+                 (settings-to-save agent given))))))
        child]))
 
   ;; With the REQUEST of an earlier message nothing is sent, so a call that is

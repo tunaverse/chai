@@ -10,7 +10,7 @@
   (define (home call)
     (cond
       [(assoc "HOME" (call-environment call)) => cdr]
-      [else (or (getenv "HOME") (host-user-home) (error 'path "you have no home folder"))]))
+      [else (or (host-user-home) (error 'path "you have no home folder"))]))
 
   ;; Chez's path-absolute? is true of "~/x", which nothing below it expands.
   (define (absolute call path)

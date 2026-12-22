@@ -17,7 +17,10 @@
   (define (in folder name) (string-append folder "/" name))
   (define (claim folder) (in folder "claim"))
   (define (output folder) (in folder "output"))
-  ;; What a command is stopped for, so that the next agent can say it too.
+  ;; There once the user stopped the command, for the thread that waits for
+  ;; it: the command may not have begun yet.
+  (define (cancelled folder) (in folder "cancelled"))
+  ;; What else a command is stopped for, so that the next agent can say it too.
   (define (stopped folder) (in folder "stopped"))
 
   (define (write-text path text)
@@ -57,9 +60,6 @@
     (guard (c [(i/o-file-does-not-exist-error? c) #t])
       (call-with-port (host-open-regular-file (output folder)) lock!)))
 
-  (define (full-environment over)
-    (append over (remp (lambda (e) (assoc (car e) over)) (environment-variables))))
-
   (define (spawn! call folder command)
     ;; Any other way to open it would let a command that starts at this moment
     ;; inherit it, and hold its lock.
@@ -70,7 +70,7 @@
           (lock! port)
           (spawn-process "/bin/sh" (list "-c" runner "sh" folder command)
             (process-options [new-session #t] [directory (call-folder call)]
-              [environment (full-environment (call-environment call))] [stdin 'null] [stdout port]
+              [environment (call-environment call)] [stdin 'null] [stdout port]
               [stderr 'stdout])))
         (lambda () (close-port port)))))
 
@@ -170,6 +170,12 @@
       [(> (size-of folder) (most-output)) (format "it wrote more than ~a bytes" (most-output))]
       [else #f]))
 
+  (define (in-doubt folder what)
+    (unknown
+      (output-and folder
+        (format "[~a The output above is what it wrote. It may have done part of its work: check before running it again.]"
+          what))))
+
   ;; OWN is the process, or #f when an earlier agent started it. not-started
   ;; when the command never ran, and now cannot.
   (define (wait call folder data own)
@@ -195,10 +201,10 @@
               ;; lock goes.
               [(exit-code folder) => (lambda (code) (exited folder code))]
               [(file-exists? (stopped folder)) (stop-and-tell (read-text (stopped folder)))]
-              [gone?
-               (unknown
-                 (output-and folder
-                   "[The command was started and was then killed. The output above is what it wrote. It may have done part of its work: check before running it again.]"))]
+              [(file-exists? (cancelled folder))
+               (stop! folder)
+               (in-doubt folder "The user stopped the command.")]
+              [gone? (in-doubt folder "The command was started and was then killed.")]
               [(why-stop folder limit deadline)
                => (lambda (why)
                     ;; The disk may be full, of this command's output even.
@@ -216,10 +222,13 @@
       [(not (and (real? timeout) (> timeout 0))) (failed "timeout must be a number of seconds")]
       [else
        (let* ([try (new-try call)] [folder (in (call-work-folder call) try)]
-              [data (list (cons "try" try) (cons "timeout" timeout) (cons "began" (seconds-now)))])
+              [data (list (cons "try" try) (cons "timeout" timeout) (cons "began" (seconds-now))
+                (cons "boot" (boot-id)))])
          (prepare! folder)
          (intend! call data)
-         (wait call folder data (spawn! call folder command)))]))
+         (if (file-exists? (cancelled folder))
+             (not-run "The user stopped this before it began.")
+             (wait call folder data (spawn! call folder command))))]))
 
   (define (try-folder call data) (in (call-work-folder call) (cdr (assoc "try" data))))
 
@@ -229,12 +238,22 @@
         [(not (file-exists? (in folder "status")))
          (unknown
            "The folder that held this command's state is gone, so it is not known whether it ran.")]
+        ;; The names of files that were made just before a power cut can be
+        ;; lost, so what is not there proves nothing.
+        [(not (equal? (cdr (assoc "boot" data)) (boot-id)))
+         (cond
+           [(not (file-exists? (output folder)))
+            (unknown "The machine restarted, and it is not known whether the command had begun.")]
+           [(exit-code folder) => (lambda (code) (exited folder code))]
+           [else (in-doubt folder "The machine restarted while the command ran.")])]
         ;; It is made before the command is started.
         [(not (file-exists? (output folder))) 'not-started]
         [else (wait call folder data #f)])))
 
   (define (cancel call data)
     (let ([folder (try-folder call data)])
+      ;; The disk may be full, or the call just ended.
+      (guard (c [(i/o-error? c) (void)]) (write-text (cancelled folder) ""))
       (when (file-exists? (output folder)) (stop! folder))))
 
   (define bash-tool

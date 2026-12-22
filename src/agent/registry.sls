@@ -1,7 +1,7 @@
 (library (agent registry)
   (export
     make-registry call-with-registry find-tool registered-tools find-provider registered-hooks
-    prompt-sections default-settings registry-problem
+    prompt-sections default-settings registry-problem without-keys
 
     make-agent-tool agent-tool-name agent-tool-description agent-tool-parameters
     agent-tool-start agent-tool-settle agent-tool-cancel
@@ -24,8 +24,9 @@
   ;; needs a lock to look something up.
   (define-record-type registry (nongenerative) (sealed #t)
     (fields (mutable tools) (mutable providers) (mutable hooks) (mutable sections)
-            (mutable defaults))
-    (protocol (lambda (new) (lambda () (new '() '() '() '() '())))))
+            (mutable defaults)
+            (mutable key-variables))   ; the environment's variables that hold a provider's key
+    (protocol (lambda (new) (lambda () (new '() '() '() '() '() '())))))
 
   (define filling (make-thread-parameter #f))
 
@@ -80,8 +81,15 @@
     (let ([registry (open-registry 'register-provider!)])
       (check-name 'register-provider! name)
       (check 'register-provider! "a provider" (provider? provider) provider)
+      ;; Kept when another provider takes this one's place, as the variable
+      ;; still holds a key.
+      (let ([variable (provider-key-variable provider)])
+        (when variable
+          (registry-key-variables-set! registry (cons variable (registry-key-variables registry)))))
       (registry-providers-set! registry
         (replace-named (cons name provider) (registry-providers registry)))))
+  (define (without-keys registry environment)
+    (without-fields environment (registry-key-variables registry)))
   (define (find-provider registry name)
     (cond [(assoc name (registry-providers registry)) => cdr] [else #f]))
 

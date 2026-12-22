@@ -45,7 +45,7 @@
   (define (the-call agent session state c services)
     (make-call (call-state-id c) (call-state-name c)
       (or (tool-call-arguments (call-state-part c)) '())
-      (view-of agent session state) (session-environment state) services))
+      (view-of agent session state) (command-environment agent state) services))
 
   ;; The nth question of a call that is run again is the nth it asked.
   (define (asker agent session id)

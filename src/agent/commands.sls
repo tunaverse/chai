@@ -34,8 +34,10 @@
       (save! (agent-store agent) session 0
         (append
           (list
-            (draft "created" (object (field "folder" folder) (field "environment" environment))))
-          (if (null? settings) '() (list (draft "settings" settings)))))
+            (draft "created"
+              (object (field "folder" folder)
+                (field "environment" (without-keys (agent-registry agent) environment)))))
+          (if (null? settings) '() (list (draft "settings" (settings-to-save agent settings))))))
       (void)))
 
   ;; The children go too, so none of them may be at work either.
@@ -150,7 +152,7 @@
       request))
 
   (define (change! agent session settings request)
-    (save-one! agent session "settings" settings request))
+    (save-one! agent session "settings" (settings-to-save agent settings) request))
 
   (define (ask-for-context! agent session how request)
     (save-one! agent session "context-asked" (object (field "how" how)) request))

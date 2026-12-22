@@ -11,9 +11,11 @@
     done failed not-run unknown
     outcome-kind outcome-content outcome-text outcome-details
 
+    boot-id
+
     allow deny ask
 
     session-id session-folder save-plugin-data! plugin-data
     child-session create-child-session! session-present? send-message! cancel-session!
     wait-for-session session-last-reply)
-  (import (agent registry) (agent sessions)))
+  (import (agent registry) (agent sessions) (only (agent system) boot-id)))

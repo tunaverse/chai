@@ -10,8 +10,8 @@
     cancel-model-call! stop-turn!
     lock-for! unlock-for! hold-lock!
 
-    session-environment hook-limit hook-trouble view-of)
-  (import (chezscheme) (ai) (agent json) (agent errors) (agent system) (agent apart) (agent live) (agent presence)
+    settings-to-save session-environment command-environment hook-limit hook-trouble view-of)
+  (import (chezscheme) (only (process) environment-variables) (ai) (agent json) (agent errors) (agent system) (agent apart) (agent live) (agent presence)
     (agent state) (agent store) (agent registry))
 
   (define-record-type agent (nongenerative) (sealed #t)
@@ -177,9 +177,22 @@
         (hashtable-keys locks))
       (condition-broadcast (agent-changed agent))))
 
+  ;; A client can give its whole environment, keys included.
+  (define (settings-to-save agent settings)
+    (map (lambda (s)
+           (if (and (string=? (car s) "environment") (cdr s))
+               (cons (car s) (without-keys (agent-registry agent) (cdr s)))
+               s))
+         settings))
+
   (define (session-environment state)
     (replace-fields (or (json-ref (state-created state) "environment") '())
       (or (state-setting state "environment") '())))
+
+  ;; What a command prints is saved, and sent to a provider.
+  (define (command-environment agent state)
+    (without-keys (agent-registry agent)
+      (replace-fields (environment-variables) (session-environment state))))
 
   (define hook-limit (make-parameter 10000))
 

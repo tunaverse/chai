@@ -1,6 +1,7 @@
 ;;; The program's bash, in an agent that lives. What becomes of a command when
 ;;; the agent dies is tested with the program itself.
-(import (chezscheme) (test) (support) (scripted) (agent)
+(import (chezscheme) (test) (support) (scripted) (ai) (agent)
+  (only (agent registry) make-call make-services make-session agent-tool-start agent-tool-cancel outcome-kind)
   (only (agent system) path-join pause! monotonic-milliseconds) (chez-agent bash))
 
 (define (with-commands commands procedure)
@@ -95,3 +96,40 @@
         (check (> (length texts) 2))
         (check (for-all (lambda (c) (char=? c #\€)) (string->list (apply string-append texts))))
         (check-equal? "€€€€€€" (caddr (car (results agent s))))))))
+
+;; Between the intent and the command there is a moment in which there is
+;; nothing to signal yet.
+(test "a cancel that comes just before the command begins ends it too"
+  (let* ([folder (new-folder)] [marker (path-join folder "ran")])
+    (define call
+      (make-call "c" "bash" (list (cons "command" (format "sleep 2; echo x > '~a'" marker)))
+        (make-session #f "s" (work-folder-of folder)) '(("PATH" . "/usr/bin:/bin"))
+        (make-services (lambda (data) ((agent-tool-cancel bash-tool) call data)) void (lambda (text) (void)) void
+          (lambda () #f) (lambda () folder))))
+    (let ([ms (took (lambda () (check (not (eq? 'done (outcome-kind ((agent-tool-start bash-tool) call)))))))])
+      (check (< ms 1500)))
+    (pause! 2200)
+    (check (not (file-exists? marker)))
+    (remove-folder folder)))
+
+(test "a command does not get the keys of the providers, and they are not saved with a session"
+  (putenv "CHEZ_AGENT_TEST_KEY" "secret-1")
+  (let ([folder (new-folder)]
+        [script (make-script '(("go" ((call "bash" ("command" . "env; echo $OTHER"))) "end")))])
+    (define (key-provider) (openai-compatible "x" "https://x.example/v1" (key-from-variable "CHEZ_AGENT_TEST_KEY")))
+    (call-with-agent folder
+      (scripted-plugins script (lambda () (register-tool! bash-tool))
+        (lambda () (register-provider! "x" (key-provider)))
+        ;; What has its name now has its key from elsewhere.
+        (lambda () (register-provider! "x" (openai-compatible "x" "https://x.example/v1" (fixed-key "k")))))
+      (lambda (agent)
+        (let* ([given '((environment . (("CHEZ_AGENT_TEST_KEY" . "secret-2") ("OTHER" . "other"))))]
+               [s (create-session! agent (work-folder-of folder) given)])
+          (say agent s "go")
+          (let ([out (caddr (car (results agent s)))])
+            (check (contains? out "PATH="))
+            (check (contains? out "\nother\n"))
+            (check (not (contains? out "secret"))))
+          (change-settings! agent s given)
+          (check-equal? '#t (for-all (lambda (r) (not (contains? (format "~s" r) "secret"))) (records agent s))))))
+    (remove-folder folder)))

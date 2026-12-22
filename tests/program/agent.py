@@ -1,5 +1,5 @@
 """Runs the program, and a client of it written apart from its Scheme code."""
-import json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time
+import json, os, random, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -210,6 +210,32 @@ class Agent:
             if self.process.poll() is None:
                 self.process.send_signal(how)
             self.process.wait()
+
+    def groups(self):
+        """The process groups of the commands that have not ended."""
+        found = []
+        for folder, _, files in os.walk(os.path.join(self.data, "calls")):
+            if "pid" in files and not open(os.path.join(folder, "status")).read().strip():
+                pid = open(os.path.join(folder, "pid")).read().strip()
+                if pid:
+                    found.append(int(pid))
+        return found
+
+    def reboot(self):
+        """Leaves what an agent finds after the machine was started again, whose number for this start cannot be changed. Gives the
+        number that takes its place in what was saved."""
+        for g in self.groups():
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        db = sqlite3.connect(self.data + "/sessions.db", isolation_level=None, timeout=20)
+        [(boot,)] = db.execute("SELECT value FROM meta WHERE key = 'boot'").fetchall()
+        earlier = "%s%012x" % (boot[:-12], random.getrandbits(48))
+        db.execute("UPDATE meta SET value = ? WHERE key = 'boot'", (earlier,))
+        db.execute("UPDATE record SET body = replace(body, ?, ?) WHERE type = 'tool-started'", (boot, earlier))
+        db.close()
+        return boot, earlier
 
     def query(self, sql, *arguments):
         db = sqlite3.connect(os.path.join(self.data, "sessions.db"), timeout=20)

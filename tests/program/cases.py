@@ -67,17 +67,6 @@ def wait_for(ready, seconds=15):
         time.sleep(0.005)
 
 
-def groups(a):
-    """The process groups of the commands that have not ended."""
-    found = []
-    for folder, _, files in os.walk(os.path.join(a.data, "calls")):
-        if "pid" in files and not open(os.path.join(folder, "status")).read().strip():
-            pid = open(os.path.join(folder, "pid")).read().strip()
-            if pid:
-                found.append(int(pid))
-    return found
-
-
 # ---------------------------------------------------------------- starting and stopping
 
 @case
@@ -261,7 +250,7 @@ def commands_outlive_the_agent(a):
     found = {t.split("\n")[0]: (o, t) for _, o, t in results(v.records)}
     assert found["before"] == ("failed", "before\nafter\n[exit status 4]") and found["quick"] == ("done", "quick\n"), found
     assert found["slow"][0] == "failed" and "longer than 1.5 seconds" in found["slow"][1], found
-    assert sorted(open(a.work + "/ran").read().split()) == ["a", "b", "c"] and not groups(a)
+    assert sorted(open(a.work + "/ran").read().split()) == ["a", "b", "c"] and not a.groups()
     good(a)
 
 
@@ -273,7 +262,7 @@ def a_command_killed_with_the_agent(a):
     c.call("send", session="s", text=script("m1", [tool("subagent", task=script("k1", [tool("bash", command="echo a | tee -a ran; sleep 60")]))]))
     wait_for(lambda: os.path.exists(a.work + "/ran"))
     a.kill()
-    [os.killpg(g, signal.SIGKILL) for g in groups(a)]
+    [os.killpg(g, signal.SIGKILL) for g in a.groups()]
     a.serve()
     c = again(a, v)
     # The child's stop shows in the parent.
@@ -369,15 +358,6 @@ def threads_that_cannot_be_started(a):
     c.call("delete", session="s")
 
 
-def restarted_machine(a):
-    """What the agent finds after the machine was started again."""
-    for g in groups(a):
-        os.killpg(g, signal.SIGKILL)
-    db = sqlite3.connect(a.data + "/sessions.db", isolation_level=None)
-    db.execute("UPDATE meta SET value = 'another' WHERE key = 'boot'")
-    db.close()
-
-
 @case
 def a_kill_in_the_first_start_after_a_reboot(a):
     if not os.path.exists(DIE):
@@ -392,7 +372,7 @@ def a_kill_in_the_first_start_after_a_reboot(a):
             c.call("send", session=n, text=script("m" + n, delay=0.05, words=60))
         wait_for(lambda: all("model-started" in kinds(a.records(n)) for n in names))
         a.kill()
-        restarted_machine(a)
+        a.reboot()
         a.serve(die_at="fdatasync:after:%d" % save, wait=False)
         time.sleep(0.5)
         a.kill()
@@ -404,6 +384,51 @@ def a_kill_in_the_first_start_after_a_reboot(a):
             assert state["activity"] == "waiting" and "restarted" in state["reason"], (save, n, state["activity"], state.get("reason"))
             assert kinds(a.records(n)).count("model-started") == 1, (save, n)
         a.kill()
+
+
+@case
+def a_power_cut_that_loses_what_a_command_left(a):
+    """Names that were made just before it need not be on the disk, though the record that was saved then is."""
+    command = "echo sent >> ran; sleep 0.6; echo out"
+    lost = [("output", "claim"), ("claim",), ("output",), ()]
+    for i, names in enumerate(lost):
+        s = "s%d" % i
+        shutil.rmtree(a.work)
+        os.makedirs(a.work)
+        a.serve()
+        c = a.client()
+        v = open_session(a, c, s)
+        c.call("send", session=s, text=script("m" + s, [tool("bash", command=command)]))
+        wait_for(lambda: os.path.exists(a.work + "/ran"))
+        a.kill()
+        [folder] = [f for f, _, files in os.walk(a.data + "/calls") if "pid" in files]
+        a.reboot()
+        for name in names:
+            os.rmdir(folder + "/claim") if name == "claim" else os.remove(folder + "/" + name)
+        a.serve()
+        c = again(a, v, s)
+        until(c, v, lambda v: v.state["activity"] == "waiting" and "restarted" in v.state["reason"])
+        c.go_on(s)
+        until(c, v, lambda v: v.state["activity"] == "waiting" and "not known" in v.state["reason"])
+        assert open(a.work + "/ran").read() == "sent\n" and [r[1] for r in results(v.records)] == ["unknown"], names
+        c.call("cancel", session=s, turn=1)
+        until(c, v, idle)
+        a.kill()
+    # One whose exit status is there is not in doubt.
+    a.serve()
+    c = a.client()
+    v = open_session(a, c, "ended")
+    c.call("send", session="ended", text=script("m", [tool("bash", command="sleep 0.4; echo out; exit 3")]))
+    until(c, v, lambda v: "tool-started" in kinds(v.records))
+    a.kill()
+    time.sleep(0.8)
+    a.reboot()
+    a.serve()
+    c = again(a, v, "ended")
+    until(c, v, lambda v: v.state["activity"] == "waiting")
+    c.go_on("ended")
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+    assert results(v.records) == [("bash", "failed", "out\n[exit status 3]")]
 
 
 def dies_at(a, die_at, text):
@@ -630,6 +655,23 @@ def clients_in_the_middle_of_a_reply(a):
 
 
 @case
+def keys_stay_out_of_commands_and_the_database(a):
+    a.environment["OPENAI_API_KEY"] = "sk-secret"
+    a.serve()
+    c = a.client()
+    c.call("create", session="s", folder=a.work, environment={"OPENAI_API_KEY": "sk-secret", "GREETING": "hello"})
+    v = View()
+    c.call("watch", session="s")
+    turn(c, v, "s", script("m1", [tool("bash", command="env | sort"), tool("subagent", task=script("k1", [tool("bash", command="env")]))]))
+    seen = json.dumps(v.records) + "".join(json.dumps(a.records(s)) for s in a.sessions())
+    assert "GREETING=hello" in seen and "PATH=" in seen and "sk-secret" not in seen
+    a.kill()
+    for name in os.listdir(a.data):
+        if name.startswith("sessions.db"):
+            assert b"sk-secret" not in open(os.path.join(a.data, name), "rb").read(), name
+
+
+@case
 def what_is_asked_wrongly(a):
     a.serve()
     s = socket.socket(socket.AF_UNIX)
@@ -770,12 +812,12 @@ def subagents(a):
     turns = v.state["turn"]
     c.call("send", session="s", text=script("m2", [tool("subagent", task=script("k3", [tool("bash", command="sleep 60")]))]))
     until(c, v, lambda v: v.state["children"] and v.state["children"][0]["activity"] == "working")
-    wait_for(lambda: groups(a))
+    wait_for(lambda: a.groups())
     start = time.time()
     c.call("cancel", session="s", turn=turns)
     until(c, v, lambda v: idle(v) and v.state["turn"] > turns)
     assert time.time() - start < 4 and results(v.records)[-1][1] == "cancelled"
-    wait_for(lambda: not groups(a))
+    wait_for(lambda: not a.groups())
 
 
 @case
