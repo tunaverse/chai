@@ -74,13 +74,14 @@
     (let ([value (call-argument call (symbol->string name))]) (if value (list (cons name value)) '())))
 
   ;; An agent that has its parent's conversation has its parent's prompt too,
-  ;; so what it is to be stands before its task.
+  ;; so what it is to be stands before its task. A model that is not told that
+  ;; the call it sees asked for was made tries to make it.
   (define (first-message child task)
     (define agent (session-agent child))
     (define text (json-ref agent "text"))
     (if (equal? (json-ref agent "context") "parent")
         (string-append
-          (format "From here on you are another agent, ~a, whom the agent of the conversation so far gives a task. Do only that task. Your last reply goes to that agent, not to the user."
+          (format "What the last message above asks for is already done: its agent has called subagent, and you are that subagent, the agent ~a. You have a copy of its conversation to look things up in. Do the task below yourself, and nothing else. Your last reply goes to that agent, and not to the user."
             (json-ref agent "name"))
           (if text (string-append "\n\n" text) "") "\n\nThe task:\n" task)
         task))

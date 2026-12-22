@@ -167,13 +167,11 @@
 (test "a tool that is told to end is told of the arguments that it began with"
   (let ([told #f])
     (with-script (script engine s) '(("go" ((call "long" ("x" . 1))) "end"))
-      ((tool "long" (lambda (call) (intend! call '()) (let loop () (if (call-cancelled? call) (failed "x") (begin (pause! 5) (loop))))) #f
+      ((tool "long" (lambda (call) (intend! call '()) (call-background! call) (let loop () (if (call-cancelled? call) (failed "x") (begin (pause! 5) (loop))))) #f
          (lambda (call data) (set! told (call-arguments call))))
        (hook 'call-arguments "changes" (lambda (call) '(("x" . 2)))))
-      (send! engine s "go")
-      (eventually "it runs" (lambda () (pair? (bodies engine s "tool-started"))))
-      (cancel-turn! engine s)
-      (wait engine s)
+      (say engine s "go")
+      (end-work! engine s "long-1")
       (check-equal? '(("x" . 2)) told))))
 
 (test "a call that another call made asks its user, and is refused, or ends with the turn"

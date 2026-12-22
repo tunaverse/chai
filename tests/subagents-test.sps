@@ -170,7 +170,7 @@
       (check-equal? (shown asked) (list-head (shown of-child) n))
       (check-equal? (+ n 1) (length (shown of-child)))
       (let ([first (car (reverse (shown of-child)))])
-        (for-each (lambda (text) (check (contains? first text))) '("another agent, second" "You are the second." "The task:\nlook")))
+        (for-each (lambda (text) (check (contains? first text))) '("the agent second" "You are the second." "The task:\nlook")))
       (check-equal? (list s "second") (list (get (last-body engine child "forked") "parent" "session") (get (session-state engine child) "agent")))
       (check-equal? 5 (get (vector-ref (get (find (lambda (b) (get b "spent")) (bodies engine s "tool-result")) "spent") 0) "output")))))
 

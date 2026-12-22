@@ -1,10 +1,11 @@
 """The program on Anthropic's own API, with its cheapest model. It costs money, under a cent, and needs ANTHROPIC_API_KEY.
-It stops itself after 45 requests."""
+It stops itself after 80 requests."""
 from chai import *
 from branch import Tree
 
 INIT = """
 (set-default-settings! '((provider . "anthropic") (model . "claude-haiku-5-5") (max-output . 1200) (effort . "low")))
+(define-agent "second" [description "Knows this conversation. Answers questions about it."] [context 'parent] [text "Answer in one word."])
 (register-prompt-section! "terse" (lambda (session) "Be terse. Use the tools given, and do only what is asked."))
 """
 a = Chai()
@@ -34,9 +35,9 @@ def serve(client, m):
 
 def rest(client, view):
     end = time.time() + 120
-    while not (view.state and idle(view)):
+    while not (view.state and idle(view) and not view.state["work"]):
         assert time.time() < end, view.state
-        assert requests() < 45, "too many requests"
+        assert requests() < 80, "too many requests"
         try:
             m = client.note(1)
         except TimeoutError:
@@ -57,6 +58,8 @@ def report(name, view, since):
             print("  message", b["reply"]["stop"], [(p["type"], (p.get("text") or p.get("arguments") or "")[:110]) for p in b["reply"]["parts"]])
         elif r["type"] == "tool-result":
             print("  result", b["name"], b["outcome"], repr(text_of(b["parts"])[:80]))
+        elif r["type"] in ("work-ended", "work-told", "work-asked"):
+            print(" ", r["type"], b["work"], b.get("outcome", ""), repr(text_of(b.get("parts", []))[:80]))
         elif r["type"] == "message-abandoned":
             print("  ABANDONED", b["failure"])
         elif r["type"] == "turn-ended":
@@ -137,13 +140,24 @@ try:
     c.call("watch", session="s", **v.place())
     until(c, v, idle)
     say("a subagent", c, v, "s", "Use the subagent tool with the task: Reply with the single word marigold. Then tell me its reply.", "marigold")
+    say("a command in the background", c, v, "s", "Start `sleep 3; echo $((19*19))` in the background and reply only: started. Once you are told that it has ended, tell me what it printed.", "361")
+    assert [r["body"]["outcome"] for r in v.records if r["type"] == "tool-result"][-1] == "running"
+    say("an agent that knows this conversation", c, v, "s", "Use the subagent tool with agent second and the task: Which word did notes.txt hold after the edit? Then tell me its reply.", "beta")
+    second = next(r["body"]["details"]["session"] for r in reversed(v.records) if r["type"] == "tool-result")
+    assert "beta" in [text_of(r["body"]["parts"]) for r in v.records if r["type"] == "tool-result"][-1].lower()
+    first_ = next(r["body"]["reply"]["usage"] for r in a.records(second)[::-1] if r["type"] == "message")
+    print("  its usage", {k: first_.get(k) for k in ("uncached", "cache-read", "cache-write")})
+    say("the same agent again", c, v, "s", "Ask that same agent again, with again, this task: What was the password? Then tell me its reply.", "heliotrope")
+    assert next(r["body"]["details"]["session"] for r in reversed(v.records) if r["type"] == "tool-result") == second
+    say("an agent that asks back", c, v, "s", "Use the subagent tool with this task: Ask your parent agent, with ask and parent, which colour it wants. Then reply with that colour only. When it asks you, answer teal. Then tell me its reply.", "teal")
+    assert "work-asked" in kinds(v.records)
     since = len(v.records)
     c.call("compact", session="s")
     until(c, v, lambda v: any(r["type"] in ("context-opened", "turn-ended") for r in v.records[since:]), 90)
     rest(c, v)
     report("compaction", v, since)
     assert v.records[-1]["type"] == "context-opened" or v.records[-2]["type"] == "context-opened"
-    say("after compaction", c, v, "s", "What does my buffer say to rename? One word.", "frobnicate")
+    say("after compaction", c, v, "s", "What does my buffer say to rename? Name it in one word.", "frobnicate")
     c.call("settings", session="s", settings={"effort": "high"})
     say("more effort", c, v, "s", "What is 12 times 12? Only the number.", "144")
     for s in a.sessions():
