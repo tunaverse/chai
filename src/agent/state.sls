@@ -544,8 +544,8 @@
   ;; of a move.
   (define (same-conversation? a b)
     (define (shown s)
-      (let ([items (state-items s)])
-        (if (and (pair? items) (eq? (item-kind (car items)) 'told)) (cdr items) items)))
+      (let loop ([items (state-items s)])
+        (if (and (pair? items) (eq? (item-kind (car items)) 'told)) (loop (cdr items)) items)))
     (define (context s) (and (state-context s) (context-id (state-context s))))
     (define (same? a b)
       (cond

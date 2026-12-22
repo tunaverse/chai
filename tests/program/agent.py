@@ -223,14 +223,18 @@ class Agent:
 
     def reboot(self):
         """Leaves what an agent finds after the machine was started again, whose number for this start cannot be changed. Gives the
-        number that takes its place in what was saved."""
+        number that takes its place in what was saved, or None."""
         for g in self.groups():
             try:
                 os.killpg(g, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         db = sqlite3.connect(self.data + "/sessions.db", isolation_level=None, timeout=20)
-        [(boot,)] = db.execute("SELECT value FROM meta WHERE key = 'boot'").fetchall()
+        found = db.execute("SELECT value FROM meta WHERE key = 'boot'").fetchall() if db.execute("SELECT 1 FROM sqlite_schema").fetchall() else []
+        if not found:  # it was killed before it had saved any
+            db.close()
+            return None
+        [(boot,)] = found
         earlier = "%s%012x" % (boot[:-12], random.getrandbits(48))
         db.execute("UPDATE meta SET value = ? WHERE key = 'boot'", (earlier,))
         db.execute("UPDATE record SET body = replace(body, ?, ?) WHERE type = 'tool-started'", (boot, earlier))

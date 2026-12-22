@@ -1,6 +1,6 @@
 ;;; Sessions made by calls, the list of sessions, settings, and watching.
 (import (chezscheme) (test) (support) (scripted) (ai) (agent) (agent plugin)
-  (only (agent system) pause! path-join) (only (agent registry) make-session))
+  (only (agent system) pause! path-join monotonic-milliseconds) (only (agent registry) make-session))
 
 (define-syntax with-script
   (syntax-rules ()
@@ -195,12 +195,13 @@
 (test "who comes in the middle of a reply sees all of it, and a slow watcher holds nobody up"
   (with-script (script agent s) '(("go" ((slowly 60 5)))) ()
     (let-values ([(tell seen) (watcher)])
-      (let ([stop-slow! (watch-session agent s (lambda (kind value) (pause! 1000)))])
+      (let ([stop-slow! (watch-session agent s (lambda (kind value) (pause! 5000)))])
         (send! agent s "go")
         (eventually "it replies" (lambda () (equal? "replying" (get (session-state agent s) "reason"))))
         (pause! 60)
-        (let ([stop! (watch-session agent s tell)])
+        (let ([stop! (watch-session agent s tell)] [start (monotonic-milliseconds)])
           (wait agent s)
+          (check (< (- (monotonic-milliseconds) start) 4000))
           (let* ([live (seen 'live)] [text (apply string-append (map (lambda (l) (get l "text")) live))])
             (check-equal? 0 (get (car live) "at"))
             (check (> (length live) 1))

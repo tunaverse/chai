@@ -100,6 +100,16 @@
       (check-equal? '(nowhere "m1") (go agent s (said-id agent s "m1")))
       (check-equal? (+ n 1) (length (records agent s))))))
 
+(test "choosing where one is does nothing, however often the model was told of moves there"
+  (with-script (script agent s) ('(("m1" ((call "act")) "one"))) (act)
+    (say agent s "m0" "m1")
+    (go agent s (said-id agent s "m1"))
+    (let ([told (end agent s)])
+      (say agent s "m1")
+      (check-equal? '(now) (go agent s told))
+      (check-equal? '(nowhere) (go agent s told))
+      (check-equal? 2 (count-of "moved" agent s)))))
+
 (test "a move can be undone, and nothing is rewritten"
   (with-script (script agent s) ('(("m1" ((call "act")) "one"))) (act)
     (say agent s "m0" "m1" "m2" "m3")

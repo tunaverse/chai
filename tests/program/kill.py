@@ -1,5 +1,5 @@
-"""Kills the program, its commands and a client that has tools at random, during sessions that do everything at once, moves
-among them. Half the time the program ends itself, at a system call that writes. kill.py SEED KILLS [FAULTS]"""
+"""Kills the program, its commands and a client that has tools at random, during sessions that do everything at once, moves,
+deletes and reboots among them. Half the time the program ends itself, at a system call that writes. kill.py SEED KILLS [FAULTS]"""
 import collections, random, re, sqlite3, traceback
 from agent import *
 from branch import IN_TREE, Tree, against_log, calls_of
@@ -50,7 +50,7 @@ class Trial:
         self.control = os.path.join(self.work, "control")
         self.offers, self.views, self.accepted, self.settings = {}, {}, {}, {}
         self.outbox, self.busy, self.answered = [], True, set()
-        self.wants, self.moves, self.forks, self.told = {}, [], [], {}
+        self.wants, self.moves, self.forks, self.told, self.cut_off = {}, [], [], {}, set()
         for i in range(3):
             s = "s%d-%d" % (number, i)
             self.views[s] = View()
@@ -86,7 +86,7 @@ class Trial:
             if slot is None:
                 return tool("read", path=self.shared)
             self.edits[t] = slot
-            return tool("edit", path=self.shared, old="slot %d free\n" % slot, new="slot %d %s\n" % (slot, t), token=t)
+            return tool("edit", path=random.choice([self.shared, "~/../work/w%d/shared" % self.number]), old="slot %d free\n" % slot, new="slot %d %s\n" % (slot, t), token=t)
         if kind == "ledger":
             return tool("ledger", line=t, token=t)
         if kind == "eval":
@@ -115,12 +115,14 @@ class Trial:
     def disturb(self):
         s = random.choice(list(self.views))
         v = self.views[s]
-        what = random.choice(["say"] * 6 + ["take-back", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name"] + ["move"] * 7 + ["label"])
+        what = random.choice(["say"] * 6 + ["take-back", "delete", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name"] + ["move"] * 7 + ["label"])
         counts[what] += 1
         if what == "say":
             self.say(s)
         elif what == "take-back":
             self.outbox.append(("take-back", dict(session=s, request=token())))
+        elif what == "delete" and len(self.views) > 2 and random.random() < 0.5:
+            self.outbox.append(("delete", dict(session=s)))
         elif what == "cancel" and v.state and v.state["open"]:
             self.outbox.append(("cancel", dict(session=s, turn=v.state["turn"])))
         elif what in ("compact", "reload"):
@@ -142,7 +144,7 @@ class Trial:
             tree = Tree(v.records)
             at = [r["id"] for r in v.records if tree.place(r["id"]) and (r["type"] in IN_TREE or r["type"] == "user-message")]
             if at:
-                new, at = "f%d-%d" % (self.number, len(self.views)), random.choice(at)
+                new, at = "f%d-%s" % (self.number, token()), random.choice(at)
                 self.outbox.append(("fork", dict(session=s, at=at, to=new)))
                 self.forks.append((s, at, new))
                 self.views[new] = View()
@@ -181,7 +183,10 @@ class Trial:
                 self.outbox.append(("answer", dict(session=s, id=q["id"], request=token(),
                                                    value=random.choice(["allow", "allow", "deny"]) if q["kind"] == "approval" else "blue")))
         why = state.get("reason", "")
-        if state["activity"] == "waiting" and any(x in why for x in ("not known", "crashed", "what was sent meanwhile waits")):
+        if ("restarted" in why or "crashed" in why) and s in self.views and len(self.views) > 2 and random.random() < 0.3:
+            self.outbox.append(("delete", dict(session=s)))
+            return
+        if state["activity"] == "waiting" and any(x in why for x in ("not known", "crashed", "restarted", "what was sent meanwhile waits")):
             key = (s, "go on", state.get("through", state.get("turn")), why)
             if "through" not in state or key not in self.answered:
                 self.answered.add(key)
@@ -189,6 +194,36 @@ class Trial:
                 counts["continue: " + why[:20]] += 1
         for child in state.get("children", []):
             self.respond(child["session"], child)
+
+    def forget(self, s):
+        """A session that is deleted. What it was running must not go on."""
+        lines = open(self.effects).read().splitlines()
+        self.cut_off |= {t for t in re.findall(r"echo start (t\d+) >>", json.dumps(self.views[s].records)) if "start " + t in lines and "end " + t not in lines}
+        if [f for f in os.listdir(self.a.data + "/calls") if f.split(".")[0] == s]:
+            problem("%s was deleted, and left a folder for its calls" % s)
+        of = lambda params: params["session"].split(".")[0] == s
+        self.outbox[1:] = [(m, p) for m, p in self.outbox[1:] if not of(p)]
+        self.accepted = {k: n for k, n in self.accepted.items() if k[0] != s}
+        self.forks = [f for f in self.forks if s not in (f[0], f[2])]
+        for d in (self.views, self.wants, self.offers, self.told):
+            d.pop(s, None)
+        self.watched.discard(s)
+
+    def rebooted(self):
+        """The machine was started again, and what had just been made for a command need not be on the disk."""
+        for folder, _, files in os.walk(os.path.join(self.a.data, "calls")):
+            if "pid" in files and random.random() < 0.5:
+                for name in random.choice([["output"], ["claim"], ["output", "claim"]]):
+                    path = os.path.join(folder, name)
+                    if os.path.exists(path):
+                        os.rmdir(path) if name == "claim" else os.remove(path)
+        ids = self.a.reboot()
+        if ids:
+            for v in self.views.values():
+                for r in v.records:
+                    if r["type"] == "tool-started":
+                        r["body"] = json.loads(json.dumps(r["body"]).replace(*ids))
+            counts["reboots"] += 1
 
     def flush(self):
         while self.outbox:
@@ -201,10 +236,12 @@ class Trial:
                     self.moves.append((params, result))
                     counts["moved " + result["moved"]] += 1
                 counts["did " + method] += 1
+                if method == "delete":
+                    self.forget(params["session"])
             except Refused as e:
                 if method == "move" and e.args[0] in (3, 6):
                     self.wants[params["session"]] = dict(summary="summary" in params)
-                elif e.args[0] not in (3,):
+                elif e.args[0] not in ((3, 6) if method == "delete" else (3,)):
                     problem("%s %s refused: %s" % (method, params, e.args))
                 counts["refused " + method] += 1
             self.outbox.pop(0)
@@ -231,8 +268,8 @@ class Trial:
                             pass
                 try:
                     m = self.client.note(0.01)
-                    if "session" in m.get("params", {}):
-                        s = m["params"]["session"]
+                    s = m.get("params", {}).get("session")
+                    if s in self.views:
                         self.views[s].take(m)
                         if m["method"] == "state":
                             self.respond(s, m["params"]["state"])
@@ -289,7 +326,9 @@ class Trial:
                 windows[rows[-1]["type"]] += 1
 
     def check(self):
-        number = self.number
+        for name in os.listdir(self.work):
+            if name.endswith(".new"):
+                problem("%s is left" % name)
         lines = collections.Counter(open(self.effects).read().splitlines())
         ledger = collections.Counter(l.split()[1] for l in open(self.work + "/ledger").read().splitlines()) if os.path.exists(self.work + "/ledger") else {}
         shared = dict(l.split(" ")[1:] for l in open(self.shared).read().splitlines())
@@ -300,6 +339,9 @@ class Trial:
         for t, n in lines.items():
             if n > 1:
                 problem("%s happened %d times" % (t, n))
+        for t in self.cut_off:
+            if lines["end " + t]:
+                problem("%s went on after its session was deleted" % t)
         for t, n in ledger.items():
             if n > 1:
                 problem("the ledger has %s %d times" % (t, n))
@@ -527,6 +569,8 @@ try:
                     counts["ended at " + point.rsplit(":", 1)[0]] += 1
                 t.kill()
                 kills += 1
+                if random.random() < 0.15:
+                    t.rebooted()
             agent.serve()
             end = time.time() + 60
             while not t.run(end, False) and time.time() < end:

@@ -48,7 +48,7 @@ def good(a):
         rows = a.records(s)
         wrong = Tree(rows).problems() + against_log(rows, [e for e in whole if e.get("session") == s], whole)[0]
         assert not wrong, (s, wrong)
-    assert "xception" not in a.logged(), a.logged()[-2000:]
+    assert a.logged() == "", a.logged()[-2000:]
 
 
 def refused(code, client, method, **params):
@@ -484,11 +484,10 @@ def a_kill_at_each_step_of_a_change(a):
     if not os.path.exists(DIE):
         return "only on Linux"
     moments = [("write", "half", 3), ("write", "before", 1), ("write", "half", 1), ("write", "after", 1), ("fsync", "before", 1), ("fsync", "after", 1),
-               ("rename", "before", 1), ("rename", "after", 1), ("fsync", "after", 2), ("mkdir", "before", 8), ("mkdir", "after", 9)]
-    linked = [("write", w, n) for n in (1, 2, 3) for w in ("half", "after")] + [("fsync", "after", 3)]
+               ("rename", "before", 1), ("rename", "after", 1), ("fsync", "after", 2), ("mkdir", "before", 3), ("mkdir", "after", 4)]
+    linked = [("write", w, n) for n in (1, 2, 3, 4) for w in ("half", "after")] + [("fsync", "after", 3)]
     text = script("m1", [tool("edit", path="f", old="one", new="1"), tool("edit", path="real/f", old="two", new="two and more")],
                   [tool("write", path="new/folder/g", content="g\n" * 1000)])
-    died = 0
     for hard, chosen in [(False, m) for m in moments] + [(True, m) for m in linked]:
         what = ("linked" if hard else "plain", chosen)
         for folder in (a.work, a.data):
@@ -501,23 +500,21 @@ def a_kill_at_each_step_of_a_change(a):
         if hard:
             os.link(real, a.work + "/other")
         v = dies_at(a, "%s:%s:%d" % chosen, text)
-        if v is not None:
-            died += 1
-            if not hard:
-                assert open(real).read() in ("one\ntwo\n", "1\ntwo\n", "one\ntwo and more\n", "1\ntwo and more\n"), what
-            a.serve()
-            c = a.client()
-            v = open_session(a, c)
-            c.call("send", session="s", text=text, request="r")
-            until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+        assert v is not None, (what, "it did not die")
+        if not hard:
+            assert open(real).read() in ("one\ntwo\n", "1\ntwo\n", "one\ntwo and more\n", "1\ntwo and more\n"), what
+        a.serve()
+        c = a.client()
+        v = open_session(a, c)
+        c.call("send", session="s", text=text, request="r")
+        until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
         assert open(real).read() == "1\ntwo and more\n", (what, open(real).read())
-        assert [r[1] for r in results(v.records)] == ["done"] * 3 if v else True, (what, results(v.records))
+        assert [r[1] for r in results(v.records)] == ["done"] * 3, (what, results(v.records))
         assert os.path.islink(a.work + "/f") and stat.S_IMODE(os.stat(real).st_mode) == 0o751, what
         assert os.listdir(a.work + "/real") == ["f"] and os.listdir(a.work + "/new/folder") == ["g"], (what, os.listdir(a.work + "/real"))
         if hard:
             assert os.path.samefile(real, a.work + "/other"), what
         a.kill()
-    assert died >= 14, died
 
 
 @case
@@ -526,14 +523,11 @@ def a_kill_at_each_step_of_a_command(a):
         return "only on Linux"
     text = script("m1", [tool("bash", command="echo x >> ran; sleep 0.2; echo out")])
     spawns = [("posix_spawnattr_init", "before", 1), ("posix_spawnattr_destroy", "before", 1)]
-    died = []
-    for chosen in spawns + [("write", "before", 1), ("write", "after", 2)] + [("mkdir", "after", n) for n in (4, 5, 6, 7)]:
+    for chosen in spawns + [("write", "before", 1), ("write", "after", 2)] + [("mkdir", "after", n) for n in (3, 4, 5, 6)]:
         for folder in (a.work, a.data):
             shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(a.work)
-        if dies_at(a, "%s:%s:%d" % chosen, text) is None:
-            continue
-        died.append(chosen)
+        assert dies_at(a, "%s:%s:%d" % chosen, text) is not None, (chosen, "it did not die")
         a.serve()
         c = a.client()
         v = open_session(a, c)
@@ -541,7 +535,6 @@ def a_kill_at_each_step_of_a_command(a):
         until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
         assert open(a.work + "/ran").read() == "x\n" and results(v.records) == [("bash", "done", "out\n")], (chosen, results(v.records))
         a.kill()
-    assert len(died) >= 6 and set(spawns) <= set(died), died
 
 
 @case

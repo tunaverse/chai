@@ -3,16 +3,17 @@ program's.
 
 tests/faults.py MAKE-ARGUMENT... [--only NAME]
 """
-import os, shutil, subprocess, sys
+import os, re, shutil, subprocess, sys
 
-# name, file, what stands there, what the fault puts in its place, tests to run until one fails
+# name, file, what stands there, what the fault puts in its place, tests to run until one fails, and "hangs" when that something
+# never comes is the fault's own sign
 PROGRAM = "../../program/chez-agent/"
 
 FAULTS = [
     ("a decision is saved though another record came first", "store.sls",
      "[(and expected (not (= expected (state-n state)))) #f]", "", ["turn", "tree"]),
     ("the end of a turn empties the queue", "state.sls",
-     "(state-with (next-turn s) [ended body])", "(state-with (next-turn s) [ended body] [pending '()])",
+     "(state-with (next-turn s) [ended body]", "(state-with (next-turn s) [ended body] [pending '()]",
      ["next-step"]),
     ("a turn that ended still owes its reply", "state.sls",
      "[open? #f] [owed? #f]", "[open? #f]", ["next-step"]),
@@ -40,10 +41,11 @@ FAULTS = [
     ("locks are lost with the agent", "opening.sls",
      "(for-each (lambda (session) (take-locks! agent session)) sessions)", "(void)", ["recovery"]),
     ("a tool's intent is not saved", "calls.sls",
-     "(define (intend new)\n      (unless", "(define (intend new)\n      (unless #t", ["recovery", "tools"]),
+     "(define (save-intent! a data)\n    (define id (attempt-id a))\n    (unless",
+     "(define (save-intent! a data)\n    (define id (attempt-id a))\n    (unless #t", ["recovery", "tools"]),
     ("a call that was cut is run again", "calls.sls",
-     "(let ([outcome (settle)])\n        (cond\n          [(outcome? outcome) outcome]",
-     "(let ([outcome 'not-started])\n        (cond\n          [(outcome? outcome) outcome]", ["recovery"]),
+     "(let ([outcome (settle a call)])\n      (cond\n        [(outcome? outcome) outcome]",
+     "(let ([outcome 'not-started])\n      (cond\n        [(outcome? outcome) outcome]", ["recovery"]),
     ("a watcher's last record is not compared", "commands.sls",
      "(equal? (stored-id known) id)", "#t", ["sessions"]),
     ("two agents open one folder", "system.sls",
@@ -88,7 +90,7 @@ FAULTS = [
     ("a command that is found running is started again", PROGRAM + "bash.sls",
      "(guard (c [(i/o-error? c) #f]) (mkdir (claim folder)) #t)", "#t", ["case:commands_outlive_the_agent"]),
     ("a command that was killed is taken to have failed", PROGRAM + "bash.sls",
-     "[gone?\n               (unknown", "[gone?\n               (failed", ["case:a_command_killed_with_the_agent"]),
+     '[gone? (in-doubt folder "The command was started', '[gone? (failed "The command was started', ["case:a_command_killed_with_the_agent"]),
     ("files are written over in place", PROGRAM + "files.sls",
      "[over? (and stat (> (car stat) 1))]", "[over? (and stat #t)]", ["case:a_kill_at_each_step_of_a_change"]),
     ("a file with other names is replaced", PROGRAM + "files.sls",
@@ -103,6 +105,18 @@ FAULTS = [
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COPY = os.path.join(ROOT, "build", "faults")
+
+
+def failure(said):
+    """The first failure that says what is wrong. One that only says that something took too long can have any cause."""
+    lines, late = said.splitlines(), None
+    for i, line in enumerate(lines):
+        if "FAIL in" in line or "ERROR in" in line or "FAIL  " in line:
+            if re.search("TimeoutError|it never came|does not come to rest", line + "".join(lines[i + 1:i + 2])):
+                late = late or line
+            else:
+                return line, late
+    return None, late
 
 
 def run(arguments, test):
@@ -129,7 +143,7 @@ def main(arguments):
     for name in ("host", "net", "o2", "exe", "tests", "process"):
         shutil.copytree(os.path.join(ROOT, "build", name), os.path.join(COPY, "build", name))
     missed = 0
-    for name, file, old, new, tests in FAULTS:
+    for name, file, old, new, tests, *hangs in FAULTS:
         if only and only not in name:
             continue
         path = os.path.join(COPY, "src", "agent", file)
@@ -137,13 +151,17 @@ def main(arguments):
         if whole.count(old) != 1:
             sys.exit("%r is %d times in %s" % (old, whole.count(old), file))
         open(path, "w").write(whole.replace(old, new))
-        caught = None
+        caught = late = None
         for test in tests:
             passed, said = run(arguments, test)
             if not passed:
-                caught = (test, next((line for line in said.splitlines() if "FAIL in" in line or "ERROR in" in line or "FAIL  " in line), ""))
-                break
-        print("%-60s %s" % (name, "caught by %s: %s" % caught if caught else "NOT CAUGHT"), flush=True)
+                found, too_late = failure(said)
+                late = late or too_late
+                found = found or (hangs and too_late)
+                if found:
+                    caught = (test, found)
+                    break
+        print("%-60s %s" % (name, "caught by %s: %s" % caught if caught else "NOT CAUGHT, only late: %s" % late if late else "NOT CAUGHT"), flush=True)
         missed += not caught
         open(path, "w").write(whole)
     shutil.rmtree(COPY)
