@@ -129,12 +129,12 @@
     (check-equal? 'no-session (call-refused (lambda () (session-tree engine "none"))))
     (check-equal? 0 (count-of "settings" engine s))))
 
-(test "an engine that cannot be opened as asked is not opened"
+(test "an engine that cannot be opened as asked leaves the folder to the next"
   (let ([folder (new-folder)])
     (check-raises error?
       (open-engine folder (lambda () (set-default-settings! '((provider . "nobody"))))))
     (check-raises (lambda (c) (eq? c 'mine)) (open-engine folder (lambda () (raise 'mine))))
-    (check (not (file-exists? (path-join folder "sessions.db"))))
+    (close-engine (open-engine folder void))
     (remove-folder folder)))
 
 (test "plugins in files have names of their own, and replace what came before"
@@ -226,12 +226,97 @@
         (check-raises assertion-violation? (open-engine path void)))
       '("~/x" "~" "x" ""))))
 
-;;; ---------------------------------------------------------------- serving
-
 (define (serve-in-thread engine path limit)
   (let ([why #f])
     (fork-thread (lambda () (set! why (guard (c [#t c]) (serve-engine! engine path limit)))))
     (lambda () why)))
+
+;;; ---------------------------------------------------------------- found again, and taken elsewhere
+
+(define (found engine text) (map (lambda (e) (get e "session")) (list-sessions engine #f #f text)))
+
+(test "sessions are found by their name, their folder and what was said"
+  (with-script (script engine s) '(("ask" "the \"moon\" is 100% full_up")) ()
+    (create-session! engine "/tmp" '((name . "On tides")) "t")
+    (say engine s "ask")
+    (say engine "t" "what of Größe?")
+    (check-equal? '(("s") ("t") ("t") ("t") ("s") ("s") ("t") () () ())
+      (map (lambda (text) (found engine text))
+        '("\"MOON\" is" "TIDES" "/tmp" "Größe" "100%" "full_up" "of G" "full-up" "1%0" "parts")))
+    (check-equal? 2 (length (found engine "")))))
+
+(define slow
+  (tool "slow"
+    (lambda (call)
+      (intend! call '())
+      (call-background! call)
+      (let loop () (if (call-cancelled? call) (failed "x") (begin (pause! 5) (loop)))))))
+
+(test "a session is taken elsewhere with its records, and what was open there waits for the user"
+  (with-script (script engine s) '(("one" ((call "slow")) "first") ("cut" ((slowly 1000 5)))) (slow)
+    (say engine s "one")
+    (let ([whole (records engine s)] [folder (new-folder)])
+      (send! engine s "cut")
+      (eventually "it replies" (lambda () (equal? "replying" (get (session-state engine s) "reason"))))
+      (let ([open (records engine s)] [other (make-script '())])
+        (call-with-engine folder (scripted-plugins other slow)
+          (lambda (there)
+            (import-session! there "i" whole)
+            (check-equal? 'refused (call-refused (lambda () (import-session! there "i" whole))))
+            (check-equal? 'refused (call-refused (lambda () (import-session! there "j" (cdr whole)))))
+            (check-equal? 'refused (call-refused (lambda () (import-session! there "j" (list '(("n" . 1)))))))
+            ;; Its work is not here.
+            (eventually "the work ends" (lambda () (pair? (bodies there "i" "work-ended"))))
+            (check-equal? "unknown" (get (last-body there "i" "work-ended") "outcome"))
+            (check-equal? whole (list-head (records there "i") (length whole)))
+            (check-equal? 'idle (wait there "i"))
+            (say there "i" "next")
+            (check-equal? '("one" (reply "" "slow")) (list-head (shown (car (script-requests other))) 2))
+            (forget-requests! other)
+            (import-session! there "j" open)
+            (check-equal? 'waiting (wait there "j"))
+            (check (contains? (get (session-state there "j") "reason") "imported"))
+            (check-equal? '() (script-requests other))
+            (continue! there "j")
+            (check-equal? 'idle (wait there "j"))
+            (check (member "cut" (shown (car (script-requests other))))))))
+      (remove-folder folder))))
+
+(test "records that name another file than one of Chai's own are refused"
+  (with-script (script engine s) '() ()
+    (define (record n id parent type body)
+      (append (list (cons "n" n) (cons "id" id)) (if parent (list (cons "parent" parent)) '())
+        (list (cons "type" type) (cons "version" 1) (cons "unknown" "stop") (cons "time" 5) (cons "body" body))))
+    (check-equal? 'refused
+      (call-refused
+        (lambda ()
+          (import-session! engine "i"
+            (list (record 1 "a" #f "created" '(("folder" . "/tmp")))
+              (record 2 "b" #f "user-message" '(("parts" . #((("type" . "image") ("media-type" . "image/png") ("file" . "../sessions.db")))) ("mode" . "follow-up"))))))))
+    (check-equal? '("s") (map (lambda (e) (get e "session")) (list-sessions engine)))))
+
+(test "a listener hears that a session is opened"
+  (let ([opened '()])
+    (with-script (script engine s) '() ((listener 'session-opened "notes" (lambda (session body) (set! opened (cons (session-id session) opened)))))
+      ((watch-session engine s void))
+      (eventually "it is told" (lambda () (equal? '("s") opened))))))
+
+(test "Chai stays while work goes on"
+  (let ([folder (new-folder)])
+    (define path (path-join folder "socket"))
+    (call-with-engine folder (scripted-plugins (make-script '(("one" ((call "slow")) "first"))) slow)
+      (lambda (engine)
+        (create-session! engine folder '() "s")
+        (say engine "s" "one")
+        (let ([why (serve-in-thread engine path 100)])
+          (pause! 1500)
+          (check-equal? #f (why))
+          (end-work! engine "s")
+          (eventually "it ends" why)
+          (check-equal? 'idle (why)))))
+    (remove-folder folder)))
+
+;;; ---------------------------------------------------------------- serving
 
 (test "Chai answers at a socket until it has had nothing to do for long enough, or is closed"
   (let ([folder (new-folder)])

@@ -141,6 +141,57 @@
     (say engine s "next")
     (check-equal? '("go" (reply "" "last") (result "x" #f) "next") (last-shown script))))
 
+;;; ---------------------------------------------------------------- tools that call tools
+
+(define maker
+  (tool "maker"
+    (lambda (call)
+      (let ([outcome (call-tool! call (or (call-argument call "tool") "echo") '((text . "x")))])
+        (done (format "~a: ~a" (outcome-kind outcome) (outcome-text outcome)))))))
+(define (shown-results script) (filter (lambda (m) (and (pair? m) (eq? (car m) 'result))) (last-shown script)))
+
+(test "a tool has another run, which the model is not shown, and rules and hooks judge it as any call"
+  (with-script (script engine s) '(("go" ((call "maker"))) ("none" ((call "maker" ("tool" . "nothing")))))
+    (maker echo (hook 'call "sees" (lambda (call judged) (and (equal? (call-name call) "echo") (equal? (call-argument call "text") "no") (deny "No."))))
+     (hook 'call-arguments "changes" (lambda (call) (and (equal? (call-name call) "echo") (branch-data (call-session call) "no") '(("text" . "no"))))))
+    (say engine s "go")
+    (check-equal? 1 (length (shown-results script)))
+    (check-equal? '("echo" "maker") (map car (results engine s)))
+    (check-equal? "done" (substring (caddr (cadr (results engine s))) 0 4))
+    (let ([nested (car (bodies engine s "tool-result"))] [maker (cadr (bodies engine s "tool-result"))])
+      (check-equal? (list (get maker "call") '(("text" . "x")) (string-append (get maker "call") ".1"))
+        (list (get nested "by") (get nested "arguments") (get nested "call"))))
+    (say engine s "none")
+    (check (contains? (caddr (car (reverse (results engine s)))) "not-run: There is no tool named \"nothing\""))))
+
+(test "a call that another call made asks its user, and is refused, or ends with the turn"
+  (with-script (script engine s) '(("go" ((call "maker") (call "maker")) "end") ("long" ((call "maker" ("tool" . "gate"))) "end"))
+    (maker echo
+     (tool "gate" (lambda (call) (intend! call '()) (let loop () (if (call-cancelled? call) (failed "stopped") (begin (pause! 5) (loop))))))
+     (hook 'call "asks" (lambda (call judged) (and (equal? (call-name call) "echo") (ask "May it?")))))
+    (send! engine s "go")
+    (eventually "both ask" (lambda () (= 2 (vector-length (get (session-state engine s) "requests")))))
+    (vector-for-each
+      (lambda (r value) (answer! engine s (get r "id") value '((words . "Mine."))))
+      (get (session-state engine s) "requests") '#(allow deny))
+    (wait engine s)
+    (let ([texts (map caddr (filter (lambda (r) (equal? (car r) "maker")) (results engine s)))])
+      (check (exists (lambda (t) (contains? t "done: ")) texts))
+      (check (member "denied: The user refused to let this run. They said: Mine." texts)))
+    (send! engine s "long")
+    (eventually "it runs" (lambda () (exists (lambda (b) (equal? (get b "name") "gate")) (bodies engine s "tool-started"))))
+    (cancel-turn! engine s)
+    (check-equal? 'idle (wait engine s))
+    (check-equal? "cancelled" (last-reason engine s))
+    (check-equal? '("gate" "maker") (map car (list-tail (results engine s) 4)))))
+
+(test "a tool's calls that it leaves behind end with it"
+  (with-script (script engine s) '(("go" ((call "careless")) "end"))
+    ((tool "careless" (lambda (call) (fork-thread (lambda () (guard (c [#t (void)]) (call-tool! call "deaf" '())))) (pause! 100) (done "x")))
+     (tool "deaf" (lambda (call) (intend! call '()) (let loop ([n 0]) (when (< n 100) (pause! 5) (loop (+ n 1)))) (done "late"))))
+    (say engine s "go")
+    (check-equal? '(("deaf" "unknown") ("careless" "done")) (map (lambda (r) (list (car r) (cadr r))) (results engine s)))))
+
 (test "tools that may not run beside others run alone"
   (let ([inside 0] [beside? #f] [mutex (make-mutex)])
     (define (run name traits)

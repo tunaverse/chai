@@ -99,6 +99,18 @@
   (check-equal? '("a") (without-ends folder))
   (check-equal? 2 (length (list-sessions engine))))
 
+(after-dying (engine folder "background")
+  (eventually "the work ends" (lambda () (pair? (bodies engine "s" "work-ended"))))
+  (check-equal? 'idle (wait engine "s"))
+  (check-equal? '("a") (without-ends folder))
+  (check-equal? '(("act" "running")) (map (lambda (r) (list (car r) (cadr r))) (results engine "s")))
+  (check-equal? '(1 1) (list (count-of "work-ended" engine "s") (count-of "work-told" engine "s"))))
+
+(after-dying (engine folder "nested")
+  (check-equal? 'idle (wait engine "s"))
+  (check-equal? '("a" "b" "c") (without-ends folder))
+  (check-equal? '(("act" "done" "a") ("act" "done" "settled") ("act" "done" "c") ("maker" "done" "a settled c")) (results engine "s")))
+
 (after-dying (engine folder "branch-summary")
   (check-equal? 'idle (wait engine "s"))
   (check-equal? 1 (count-of "moved" engine "s"))

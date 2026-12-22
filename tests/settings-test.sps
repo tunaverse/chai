@@ -65,6 +65,46 @@
       (call-with-engine folder (scripted-plugins script (agent "a" '(prompt . "sometimes"))) void))
     (remove-folder folder)))
 
+;; Of a setting that each layer has, the last one's counts, and the one below
+;; once that is taken away.
+(test "init.ss, a project, the agent, what is chosen by hand and a message come one after the other"
+  (with-script (script engine s) '()
+    ((lambda ()
+       (set-default-settings! '((effort . low) (max-output . 1)))
+       (register-source! "project"
+         (lambda (folder) (list (registrations "project" folder (lambda () (set-default-settings! '((effort . medium)))))))))
+     (agent "a" '(effort . high)))
+    (define (asked-with) (get (last-asked engine s) "effort"))
+    (define (ask! . settings) (send! engine s "x" 'follow-up #f settings) (wait engine s) (asked-with))
+    (check-equal? "medium" (ask!))
+    (check-equal? 1 (now engine s "max-output"))
+    (change-settings! engine s '((agent . "a")))
+    (check-equal? "high" (ask!))
+    (change-settings! engine s '((effort . xhigh)))
+    (check-equal? "xhigh" (ask!))
+    (check-equal? "max" (ask! '(effort . max)))
+    (check-equal? "xhigh" (ask!))
+    (change-settings! engine s '((effort . #f)))
+    (check-equal? "high" (ask!))
+    (change-settings! engine s '((agent . #f)))
+    (check-equal? "medium" (ask!))))
+
+(test "a session that had no model yet takes the one that the configuration has now"
+  (let ([folder (new-folder)] [script (make-script '())])
+    (define (provider) (register-provider! "scripted" (script-provider script)))
+    (call-with-engine folder (lambda () (provider) (set-default-settings! '((steps . 9))))
+      (lambda (engine)
+        (create-session! engine folder '() "s")
+        (say engine "s" "x")
+        (check-equal? "no provider is set" (get (last-body engine "s" "turn-ended") "message"))))
+    (call-with-engine folder (scripted-plugins script)
+      (lambda (engine)
+        (continue! engine "s")
+        (wait engine "s")
+        (check-equal? "ok x" (last-reply engine "s"))
+        (check-equal? 9 (now engine "s" "steps"))))
+    (remove-folder folder)))
+
 (define (told script) (filter (lambda (m) (and (pair? m) (eq? (car m) 'told))) (shown (last-request script))))
 
 (test "what differs in another agent's prompt and tools is told after the conversation, on each branch"

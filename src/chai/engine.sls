@@ -44,15 +44,17 @@
     (check who "an id for a session: letters, digits, dots, - and _" (session-id? id) id))
 
   ;; ADD-PLUGINS calls register-provider! and its like. When it raises,
-  ;; nothing has been opened.
+  ;; nothing stays open.
   (define (open-engine folder add-plugins)
     (check 'open-engine "a path" (absolute-path? folder) folder)
     (check 'open-engine "a procedure" (procedure? add-plugins) add-plugins)
     (let ([registry (make-registry)])
-      (call-with-registry registry add-plugins)
-      (let ([problem (registry-problem registry)])
-        (when problem (error 'open-engine (string-append "in the default settings, " problem))))
-      (or (start-engine! folder registry (lambda () #f))
+      (or (start-engine! folder registry
+            (lambda ()
+              (call-with-registry registry add-plugins)
+              (let ([problem (registry-problem registry)])
+                (when problem (error 'open-engine (string-append "in the default settings, " problem))))
+              #f))
           (error 'open-engine "another Chai has this folder open" folder))))
 
   (define reply-patience 600000)
