@@ -408,7 +408,8 @@
                    (or (equal? (all "resources" other) (all "resources" request))
                        (and (= (length (all "patterns" other)) (length (all "resources" other)))
                             (for-all (lambda (pattern) (member pattern (all "patterns" request))) (all "patterns" other)))))
-          (answer-approval! session (json-ref other "id") 'allow)))
+          ;; It can have its answer by now, or have ended.
+          (guard (c [(error? c) (void)]) (answer-approval! session (json-ref other "id") 'allow))))
       (vector->list (json-ref (session-status session) "requests"))))
 
   (define (hear-answer path home)

@@ -193,6 +193,17 @@
       (send! engine other "go")
       (check-equal? 'waiting (wait engine other)))))
 
+(test "an answer is taken though another question that it would settle cannot be answered any more"
+  (with-calls (engine s folder)
+    (register-hook! 'answer "strict" (lambda (session request answer) (and (equal? (get answer "origin" "kind") "plugin") (deny "It has its answer."))))
+    '((mode . ask)) ((bash "make a") (bash "make a"))
+    (eventually "both ask" (lambda () (= 2 (length (requests engine s)))))
+    (answer! engine s (get (car (requests engine s)) "id") 'allow '((scope . session)))
+    (eventually "one has run" (lambda () (= 1 (length (ran)))))
+    (check-equal? 1 (length (requests engine s)))
+    (answer! engine s (get (only-request engine s) "id") 'allow)
+    (check-equal? 'idle (wait engine s))))
+
 (define (allowed-text folder) (call-with-input-file (allowed-file folder) get-string-all))
 
 (test "always writes a rule for the project, which counts at once, settles what else waits, and says so"
