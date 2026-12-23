@@ -40,4 +40,4 @@
   ;; To be called by ADD, for a folder that is in none with a project of its
   ;; own.
   (define (with-projects folder)
-    (register-prompt-section! "skills" (skills-list '() (add-projects! (home-of-test folder))))))
+    (add-skills! (quote ()) (add-projects! (home-of-test folder)))))

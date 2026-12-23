@@ -1,5 +1,5 @@
 (library (chai engine status)
-  (export session-status activity-of make-watch (rename (watch-through watch-place)) watch-news! watch-due?)
+  (export session-status failed-plugins-field activity-of make-watch (rename (watch-through watch-place)) watch-news! watch-due?)
   (import (chezscheme) (chai engine json) (chai engine errors) (chai engine live)
     (chai engine state) (chai engine next-step) (chai engine storage) (chai engine store)
     (chai engine tree) (chai engine registry) (chai engine core) (chai engine sessions))
@@ -47,6 +47,14 @@
 
   (define (vector-of f entries) (list->vector (map f entries)))
 
+  ;; Those of the user's own configuration, as a project's stop its sessions.
+  (define (failed-plugins-field engine)
+    (let ([failed (failed-plugins (engine-registry engine))])
+      (if (null? failed)
+          '()
+          (field "failed-plugins"
+            (vector-of (lambda (p) (object (field "name" (plugin-name p)) (field "problem" (plugin-problem p)))) failed)))))
+
   (define (session-status engine session)
     (define store (engine-store engine))
     (define (request->json r)
@@ -74,7 +82,7 @@
         (field "children" (list->vector (children engine session state)))
         (field "settings" (without-fields settings '("environment" "agent")))
         (optional "agent" (or (json-ref (or (state-agent state) '()) "name") (json-ref settings "agent")))
-        (optional "usage" (state-usage state)) (optional "window" (state-window state))
+        (optional "usage" (state-usage state)) (optional "window" (state-window state)) (failed-plugins-field engine)
         (field "spent" (spent->json state))))
     (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'unreadable))
                (object (field "activity" "unreadable") (field "reason" (condition-text c)))])

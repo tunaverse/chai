@@ -6,12 +6,17 @@
   (import (except (chezscheme) process) (process) (digest) (chai engine system) (chai engine registry)
     (only (chai engine core) engine-folder))
 
-  ;; Loads plugin.ss of the repository at URL, as load-plugin does. Without a
+  ;; Loads plugin.ss of the repository at URL, as load-plugin does a file. Without a
   ;; commit it is what its main branch had when it was fetched or updated last.
   (define-syntax use-plugin
-    (syntax-rules (commit)
-      [(_ url) (load-fetched-plugin! url #f)]
-      [(_ url [commit id]) (load-fetched-plugin! url id)]))
+    (lambda (x)
+      ;; As in load-plugin.
+      (define (word? id word) (and (identifier? id) (eq? (syntax->datum id) word)))
+      (syntax-case x ()
+        [(_ url) #'(load-fetched-plugin! url #f #f)]
+        [(_ url [r]) (word? #'r 'required) #'(load-fetched-plugin! url #f #t)]
+        [(_ url [c id]) (word? #'c 'commit) #'(load-fetched-plugin! url id #f)]
+        [(_ url [c id] [r]) (and (word? #'c 'commit) (word? #'r 'required)) #'(load-fetched-plugin! url id #t)])))
 
   (define not-for-us '("GIT_DIR" "GIT_WORK_TREE" "GIT_INDEX_FILE" "GIT_OBJECT_DIRECTORY" "GIT_NAMESPACE"))
 
@@ -92,13 +97,16 @@
     (define (digit? c) (or (char<=? #\0 c #\9) (char<=? #\a c #\f)))
     (and (string? x) (<= 7 (string-length x) 40) (for-all digit? (string->list x))))
 
-  (define (load-fetched-plugin! url commit)
+  ;; It has the last part of its address for a name.
+  (define (load-fetched-plugin! url commit required?)
     (unless (and (string? url) (> (string-length url) 1)) (assertion-violationf 'use-plugin "~s is not an address" url))
-    (unless (or (not commit) (commit? commit)) (assertion-violationf 'use-plugin "~s is not a commit" commit))
-    (let* ([place (place-of (engine-folder (engine-here 'use-plugin)) url)]
-           [files (call-with-place place (lambda () (files-of url place commit)))] [plugin (path-join files "plugin.ss")])
-      (unless (file-exists? plugin) (error 'use-plugin (format "~a has no file plugin.ss" url)))
-      (parameterize ([source-directories (list files)]) (load-plugin plugin))))
+    (run-plugin! (last-part url) url required?
+      (lambda ()
+        (unless (or (not commit) (commit? commit)) (assertion-violationf 'use-plugin "~s is not a commit" commit))
+        (let* ([place (place-of (engine-folder (engine-here 'use-plugin)) url)]
+               [files (call-with-place place (lambda () (files-of url place commit)))] [plugin (path-join files "plugin.ss")])
+          (unless (file-exists? plugin) (error 'use-plugin (format "~a has no file plugin.ss" url)))
+          (parameterize ([source-directories (list files)]) (load-code plugin))))))
 
   ;; Fetches what is new of each plugin that was used in FOLDER. Gives a list
   ;; of the address, the commit before and the one now, or a condition.

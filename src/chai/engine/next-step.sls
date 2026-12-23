@@ -1,51 +1,17 @@
 (library (chai engine next-step)
-  (export next-step idle? work-left? compaction-point refusal-text)
-  (import (chezscheme) (ai) (chai engine json) (chai engine state))
+  (export next-step idle? work-left? places-to-keep-from refusal-text)
+  (import (chezscheme) (chai engine json) (chai engine state))
 
-  (define image-size 4000)
-
-  (define (parts-size parts)
-    (apply + (map (lambda (part) (text-size (json-ref part "text"))) (items parts))))
-  (define (text-size text) (if text (string-length text) image-size))
-
-  (define (item-size i)
-    (define value (item-value i))
-    (case (item-kind i)
-      [(user command news) (parts-size value)]
-      [(result) (parts-size (vector-ref value 1))]
-      [(instruction told left) (string-length value)]
-      [(reply)
-       (apply +
-         (map (lambda (part)
-                (cond
-                  [(text? part) (string-length (text-content part))]
-                  [(tool-call? part) (string-length (tool-call-arguments-text part))]
-                  [else 0]))
-              (reply-parts value)))]
-      [else 0]))
-
-  (define characters-per-token 7/2)
-  (define tokens-kept 20000)
-
-  ;; The item from which to keep all as it is: the earliest place that leaves
-  ;; after it no more than what is to be kept, or than a third of the text;
-  ;; else the latest one. A place is before a reply or what the user said, and
-  ;; so never between a call and its result. #f when nothing would be left to
+  ;; The ids of the items from which a compaction can keep all as it is, oldest
+  ;; first: replies and what the user said, as a place between a call and its
+  ;; result is none; but for the first of them, before which there is nothing to
   ;; summarise.
-  (define (compaction-point s)
-    (define limit
-      (min (* characters-per-token (or (state-setting s "compaction-keep") tokens-kept))
-        (div (apply + (map item-size (state-items s))) 3)))
-    (define (place? i) (memq (item-kind i) '(user reply)))
-    (define (before? point) (lambda (i) (and (place? i) (< (item-n i) (item-n point)))))
-    (let loop ([rest (state-items s)] [size 0] [point #f])
-      (if (or (null? rest) (and point (> size limit)))
-          (and point (exists (before? point) (state-items s)) point)
-          (let ([size (+ size (item-size (car rest)))])
-            (loop (cdr rest) size
-              (if (and (place? (car rest)) (or (not point) (<= size limit)) (pair? (cdr rest)))
-                  (car rest)
-                  point))))))
+  (define (places-to-keep-from s)
+    (define places (filter (lambda (i) (memq (item-kind i) '(user reply))) (reverse (state-items s))))
+    (if (null? places)
+        '()
+        (map item-id (filter (lambda (i) (> (item-n i) (item-n (car places)))) places))))
+  (define (can-be-summarised? s) (pair? (places-to-keep-from s)))
 
   (define share-filled 85/100)
 
@@ -58,8 +24,7 @@
          (not (equal? (state-setting s "compaction") "off"))
          (> (+ (count "uncached") (count "cache-read") (count "cache-write") (count "output"))
            (* (or (state-setting s "compaction-share") share-filled) (state-window s)))
-         (compaction-point s)
-         #t))
+         (can-be-summarised? s)))
 
   (define refused-text "The user refused to let this run.")
   (define (refusal-text c)
@@ -174,7 +139,7 @@
        `((end-turn ,(if (equal? (json-ref failure "kind") "refusal") "refused" "failed")
            ,(json-ref failure "message")))]
       [(state-moving s) `((summarize-branch ,(state-retry-at s)))]
-      [(and (equal? (state-wanted s) "summary") (compaction-point s))
+      [(and (equal? (state-wanted s) "summary") (can-be-summarised? s))
        `((summarize ,(state-retry-at s)))]
       [(equal? (state-wanted s) "summary")
        (if (state-owed? s)

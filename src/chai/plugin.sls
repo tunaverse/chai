@@ -2,7 +2,7 @@
   (export
     register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
-    register-listener! register-method! set-default-settings! load-plugin use-plugin
+    register-listener! register-method! register-setting! set-default-settings! load-plugin load-code use-plugin without-plugin
 
     make-agent-tool
     call-id call-name call-arguments call-argument call-session call-folder call-environment

@@ -10,7 +10,7 @@
       turn-settings state-chosen-setting state-works work-child work-call open-calls call-state-child call-state-id call-asked)
     (chai engine storage)
     (chai engine store) (chai engine registry) (chai engine core) (except (chai engine commands) message-work!)
-    (prefix (only (chai engine commands) message-work!) engine:)
+    (prefix (only (chai engine commands) message-work!) engine:) (only (chai engine sessions) origin-from)
     (prefix (only (chai engine status) session-status) status:))
 
   (define (check who what valid? value)
@@ -62,25 +62,29 @@
         (exists (lambda (c) (and (equal? (call-state-child c) child) (call-state-id c))) (open-calls s))))
 
   ;; Each source of rules that it has, as (KIND FROM FOLDER RULE ...). KIND is
-  ;; default, for those of register-rules!; user; source, for those of a
-  ;; source; agent, session or message. FROM names it, and relative paths in
+  ;; default, for those of register-rules!; user; source, for those that a
+  ;; source or a plugin's default settings bring; agent, session or message. FROM names it, and relative paths in
   ;; the rules begin at FOLDER.
   (define (session-rules session)
     (check-session 'session-rules session)
     (let* ([state (state-of-session session)] [registry (registry-of-session session)] [agent (session-agent session)])
       (define (source kind from folder rules)
-        (if (pair? (items rules)) (list (cons* kind from (or folder (state-folder state)) (items rules))) '()))
+        (if (pair? rules) (list (cons* kind from (or folder (state-folder state)) rules)) '()))
       (append
-        (apply append (map (lambda (r) (source 'default (car r) #f (cdr r))) (registered registry 'rules)))
+        (apply append (map (lambda (r) (source 'default (car r) #f (items (cdr r)))) (registered registry 'rules)))
         (apply append
           (map (lambda (layer)
-                 (source (if (registry-from layer) 'source 'user) (or (registry-from layer) "your settings")
-                   (registry-base layer) (registry-rules layer)))
+                 (define from (registry-from layer))
+                 (apply append
+                   (map (lambda (rules)
+                          (source (if (or from (car rules)) 'source 'user) (or from (car rules) "your settings") (registry-base layer)
+                            (cdr rules)))
+                        (default-rules layer))))
                (registry-layers registry)))
-        (source 'agent (format "the agent ~a" (json-ref agent "name")) #f (json-ref agent "rules"))
-        (source 'session "this session" #f (state-chosen-setting state "rules"))
-        (source 'message "this message" #f (json-ref (turn-settings state) "rules"))
-        (source 'message "the message that began this" #f (json-ref (session-own session) "rules")))))
+        (source 'agent (format "the agent ~a" (json-ref agent "name")) #f (items (json-ref agent "rules")))
+        (source 'session "this session" #f (items (state-chosen-setting state "rules")))
+        (source 'message "this message" #f (items (json-ref (turn-settings state) "rules")))
+        (source 'message "the message that began this" #f (items (json-ref (session-own session) "rules"))))))
 
   ;; What its user allowed for as long as it lasts: action, resources and
   ;; patterns of each.
@@ -175,7 +179,7 @@
     (check-session 'answer-approval! session)
     (check 'answer-approval! "allow or deny" (memq value '(allow deny)) value)
     (answer-request! (session-engine session) (session-id session) id
-      (object (field "value" (symbol->string value)) (field "origin" (object (field "kind" "plugin")))) #f)
+      (object (field "value" (symbol->string value)) (field "origin" (origin-from 'answer-approval! #f '()))) #f)
     (void))
 
   ;; VALUE is JSON.
@@ -227,7 +231,7 @@
        (check-text 'show-notice! text)
        (check 'show-notice! "info, warning or error" (memq level '(info warning error)) level)
        (engine-save! (session-engine session) (session-id session) #f
-         (draft "notice" (object (field "text" text) (field "level" (symbol->string level)))))
+         (draft "notice" (object (field "text" text) (field "level" (symbol->string level)) (optional "from" (plugin-name-here)))))
        (void)]))
 
   ;; An event of the plugin's own, to every client. VALUE is JSON.
@@ -240,8 +244,10 @@
   (define (keep-running!)
     (define engine (engine-here 'keep-running!))
     (define held? #t)
-    (hold-open! engine)
-    (lambda ()
+    (define (release-once!)
       (when held?
         (set! held? #f)
-        (release! engine)))))
+        (release! engine)))
+    (hold-open! engine)
+    (undone-with-plugin! 'keep-running! release-once!)
+    release-once!))

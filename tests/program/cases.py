@@ -1091,6 +1091,11 @@ def plugins_from_git(a):
     a.command("restart")
     a.process.wait()
     assert a.client().call("says") == "two"
+    a.command("stop")
+    first = git("rev-parse", "main~1").stdout.decode().strip()
+    a.init('(use-plugin "file://%s" [commit "%s"] [required])' % (source, first))
+    a.serve()
+    assert a.client().call("says") == "one"
 
 
 @case

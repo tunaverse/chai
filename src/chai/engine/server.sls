@@ -234,7 +234,7 @@
         (wake-waiters! (engine-store engine))))
     (client-greeted?-set! client #t)
     (object about (field "files" (files-folder (engine-folder engine)))
-      (optional "problem" (engine-problem engine))))
+      (optional "problem" (engine-problem engine)) (failed-plugins-field engine)))
 
   (define (place->json saved)
     (if saved (object (field "n" (car saved)) (field "id" (cdr saved))) (object)))
@@ -275,16 +275,18 @@
       (list->vector
         (map (lambda (d) (filter (lambda (f) (member (car f) names)) d)) definitions)))
     (define (settings registry)
-      (let* ([given
-              (name-and-values params "settings")]
-             [problem (wrong-settings registry given)])
+      (let* ([given (name-and-values params "settings")] [problem (wrong-settings registry given)])
         (when problem (wrong-param problem))
         given))
-    (define (message-settings mode settings)
-      (cond
-        [(message-settings-problem mode settings) => wrong-param]
-        [(null? settings) '()]
-        [else (field "settings" settings)]))
+    (define (message-settings registry mode)
+      (let ([given (name-and-values params "settings")])
+        (cond
+          [(wrong-message-settings registry mode given) => wrong-param]
+          [(null? given) '()]
+          [else (field "settings" given)])))
+    (define (plugin->json p)
+      (object (field "name" (plugin-name p)) (optional "from" (plugin-from p)) (field "state" (symbol->string (plugin-state p)))
+        (optional "problem" (plugin-problem p))))
     (define (summary)
       (let ([given (assoc "summary" params)])
         (cond
@@ -325,6 +327,10 @@
              (registered-agents (registry-asked)))))]
       [("modes")
        (object (field "modes" (described '("name" "description") (registered-modes (registry-asked)))))]
+      [("plugins")
+       (object
+         (field "plugins"
+           (list->vector (map plugin->json (apply append (map registered-plugins (registry-layers (registry-asked))))))))]
       [("models") (object (field "models" (list->vector (known-models (registry-asked)))))]
       [("history")
        (call-with-values
@@ -346,7 +352,7 @@
              (object (field "mode" mode) (optional "typed" (optional-text params "typed"))
                (optional "label" (optional-text params "label"))
                (optional "replaces" (optional-text params "replaces"))
-               (message-settings mode (settings (registry-here))))
+               (message-settings (registry-here) mode))
              request)))]
       [("take-back")
        (object
@@ -430,7 +436,7 @@
 
   (define (given-environment params)
     (let ([given (name-and-values params "environment")])
-      (or (and (not (settings-problem (object (field "environment" given)) not not not)) given)
+      (or (and (not (settings-problem (object (field "environment" given)) (known-settings 'session '()) not not not)) given)
           (wrong-param "environment must be an object of strings"))))
 
   (define (watch! engine client session params records->json)

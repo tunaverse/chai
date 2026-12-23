@@ -287,7 +287,7 @@
 
   ;; What a tool registers while it runs goes where the tool itself is.
   (define (at-home tool thunk)
-    (if (agent-tool-home tool) (call-with-registry (agent-tool-home tool) thunk) (thunk)))
+    (if (agent-tool-home tool) (call-as-plugin (agent-tool-home tool) thunk) (thunk)))
 
   (define (checked a result)
     (unless (or (outcome? result) (eq? result 'not-started))

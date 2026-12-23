@@ -1,6 +1,6 @@
 (library (chai engine settings)
-  (export json-value settings->json settings-problem agent-problem mode-problem
-    message-settings-problem)
+  (export json-value settings->json settings-problem agent-problem mode-problem rules-problem
+    message-settings-problem known-settings own-setting? make-declared declared-of declared-scopes)
   (import (chezscheme) (json) (chai engine json) (chai engine system))
 
   ;; What a plugin's author writes, as it is saved: symbols are texts, and
@@ -46,7 +46,14 @@
           x))
     (if (list? x) (list->vector (map rule x)) x))
 
-  (define (agent? x) (or (word? x) (and (object? x) (not (agent-problem x)))))
+  ;; A setting that a plugin has. of: session, agent and message, those of them
+  ;; that can have it.
+  (define-record-type declared (nongenerative) (sealed #t) (fields name of valid?))
+  (define declared-scopes '(session agent message))
+  ;; Each with its name, as the tables here.
+  (define (declared-for scope declared)
+    (map (lambda (d) (cons (declared-name d) (lambda (x) (guard (c [#t #f]) ((declared-valid? d) x)))))
+         (filter (lambda (d) (memq scope (declared-of d))) declared)))
 
   ;; An agent and a session can both have these.
   (define shared
@@ -59,8 +66,7 @@
   (define of-agents
     (append (list (cons "model" (lambda (x) (or (word? x) (and (pair? (items x)) (words? x)))))) shared
       (list (cons "name" word?) (cons "description" string?) (cons "text" string?)
-        (cons "prompt" (one-of "add" "replace")) (cons "skills" words?) (cons "context-files" words?)
-        (cons "subagents" words?) (cons "context" (one-of "new" "parent"))
+        (cons "prompt" (one-of "add" "replace")) (cons "context" (one-of "new" "parent"))
         (cons "hidden" (one-of "user" "models" "both")) (cons "problem" string?))))
 
   (define of-modes
@@ -68,30 +74,44 @@
 
   (define of-sessions
     (append shared
-      (list (cons "name" string?) (cons "agent" agent?) (cons "prompt" string?)
+      (list (cons "name" string?) (cons "prompt" string?)
         (cons "folder" absolute-path?) (cons "folders" paths?) (cons "environment" (object-of string?))
         (cons "steering" (one-of "all" "one-at-a-time"))
         (cons "follow-ups" (one-of "all" "one-at-a-time")) (cons "compaction" (one-of "on" "off"))
-        (cons "compaction-share" share?) (cons "compaction-keep" count?) (cons "compaction-model" word?)
+        (cons "compaction-share" share?) (cons "compaction-model" word?)
         (cons "compaction-instructions" string?) (cons "branch-summary" (one-of "on" "off"))
-        (cons "cache" (one-of "on" "long" "off")) (cons "command-time" amount?) (cons "unattended" boolean?)
+        (cons "cache" (one-of "on" "long" "off")) (cons "unattended" boolean?)
         (cons "archived" boolean?) (cons "metadata" object?) (cons "plugins" object?))))
 
   ;; What is of the session as such, and not of how one turn runs.
   (define not-of-a-message
     '("name" "agent" "folder" "folders" "environment" "archived" "metadata" "plugins"))
 
+  ;; Those that a SCOPE, session or message, can have, DECLARED by plugins among
+  ;; them: (NAME . what says whether a value is one of it) each.
+  (define (known-settings scope declared)
+    (define (agent? x) (or (word? x) (and (object? x) (not (agent-problem x declared)))))
+    (append
+      (if (eq? scope 'message)
+          (remp (lambda (s) (member (car s) not-of-a-message)) of-sessions)
+          (cons (cons "agent" agent?) of-sessions))
+      (declared-for scope declared)))
+
+  (define (own-setting? name)
+    (or (assoc name of-sessions) (assoc name of-agents) (member name not-of-a-message)))
+
   ;; Why a message sent as MODE cannot have SETTINGS for the turn it begins, or
-  ;; #f.
-  (define (message-settings-problem mode settings)
+  ;; #f. Whether their values are right is for settings-problem.
+  (define (message-settings-problem mode settings declared)
+    (define (only-of-sessions? s)
+      (and (not (assoc (car s) (known-settings 'message declared))) (assoc (car s) (known-settings 'session declared))))
     (cond
       [(null? settings) #f]
       [(string=? mode "steer") "a steer joins a turn, and so has no settings of its own"]
-      [(exists (lambda (s) (and (member (car s) not-of-a-message) (car s))) settings)
-       => (lambda (name) (format "~a is not a setting of one message" name))]
+      [(find only-of-sessions? settings) => (lambda (s) (format "~a is not a setting of one message" (car s)))]
       [else #f]))
 
-  (define lists '("tools" "without-tools" "rules" "folders" "skills" "context-files" "subagents"))
+  (define lists '("tools" "without-tools" "rules" "folders"))
 
   (define (settings->json settings)
     (define (setting->json s)
@@ -114,15 +134,16 @@
             [else (format "~s is not a value for ~a" (cdr s) (car s))])))
       values))
 
-  (define (agent-problem definition)
-    (or (problem-in definition of-agents "field of an agent")
+  (define (agent-problem definition declared)
+    (or (problem-in definition (append of-agents (declared-for 'agent declared)) "field of an agent")
         (and (not (json-ref definition "name")) "an agent has a name")))
 
   (define (mode-problem definition) (problem-in definition of-modes "field of a mode"))
+  (define (rules-problem rules) (problem-in (list (cons "rules" rules)) of-sessions "setting"))
 
-  ;; What finds a provider, an agent and a mode takes a name, and gives #f when
-  ;; there is none.
-  (define (settings-problem settings find-provider find-agent find-mode)
+  ;; KNOWN is what known-settings gives. What finds a provider, an agent and a
+  ;; mode takes a name, and gives #f when there is none.
+  (define (settings-problem settings known find-provider find-agent find-mode)
     (define (missing name find what)
       (let ([value (json-ref settings name)])
         (and (string? value) (not (find value)) (format "there is no ~a named ~s" what value))))
@@ -130,5 +151,5 @@
       (let* ([name (json-ref settings "agent")] [found (and (string? name) (find-agent name))]
              [problem (and (pair? found) (json-ref found "problem"))])
         (and problem (format "the agent ~s cannot be used: ~a" name problem))))
-    (or (problem-in settings of-sessions "setting") (missing "provider" find-provider "provider")
+    (or (problem-in settings known "setting") (missing "provider" find-provider "provider")
         (missing "agent" find-agent "agent") (missing "mode" find-mode "mode") (broken-agent))))

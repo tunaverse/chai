@@ -1,6 +1,6 @@
 (library (chai client)
   (export connect hello call hang-up! next-news refused? refused-message ended?
-    other-protocol? engine-pid engine-problem)
+    other-protocol? engine-pid engine-problem failed-plugins)
   (import (chezscheme) (json) (net) (net unix) (chai engine json) (chai engine errors)
     (chai engine rpc))
 
@@ -66,4 +66,8 @@
   (define (other-protocol? c) (and (refused? c) (eqv? (refused-code c) 1)))
 
   (define (engine-pid connection) (json-ref (connection-greeting connection) "pid"))
-  (define (engine-problem connection) (json-ref (connection-greeting connection) "problem")))
+  (define (engine-problem connection) (json-ref (connection-greeting connection) "problem"))
+  ;; (NAME . WHY) of each.
+  (define (failed-plugins connection)
+    (map (lambda (p) (cons (json-ref p "name") (json-ref p "problem")))
+         (items (json-ref (connection-greeting connection) "failed-plugins")))))

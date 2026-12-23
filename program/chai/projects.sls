@@ -205,7 +205,7 @@
     (guard (c [(condition? c) c] [#t (make-message-condition (condition-text c))])
       (registrations (init-in folder) folder
         (lambda ()
-          (parameterize ([source-directories (list (settings-in folder))]) (load-plugin (init-in folder) (check-code folder)))))))
+          (parameterize ([source-directories (list (settings-in folder))]) (load-code (init-in folder) (check-code folder)))))))
 
   ;; Gives what gives the trusted projects that a folder is in, the nearest
   ;; first.

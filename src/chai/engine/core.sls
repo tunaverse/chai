@@ -69,7 +69,7 @@
         (lambda ()
           (guard (c [(not (session-gone? c)) (refuse 'refused (condition-text c))])
             (apply append (map (lambda (source) (source (plain-path folder))) (reverse (registered-sources all))))))))
-    (if (null? found) all (make-registry #f #f (append found (list all)) engine)))
+    (if (null? found) all (make-registry #f #f (append found (list all)) #f engine)))
   (define (registry-of engine state) (registry-at engine (state-folder state)))
   ;; For what only shows a session, which must not fail with it.
   (define (registry-to-show engine folder)
@@ -296,16 +296,16 @@
 
   ;; What run-apart gives.
   (define (run-hook engine hook stop? . arguments)
-    (call-with-registry (hook-home hook)
+    (call-as-plugin (hook-home hook)
       (lambda ()
         (run-apart (hook-limit hook) stop? (lambda () (apply (hook-procedure hook) arguments))))))
 
   (define (hook-trouble hook result)
-    (define name (hook-name hook))
+    (define which (format "the hook ~s~@[ of the plugin ~s~]" (hook-name hook) (hook-owner hook)))
     (case (ending-how result)
-      [(raised) (format "the hook ~s raised: ~a" name (condition-text (ending-value result)))]
-      [(left) (format "the hook ~s took longer than ~a s" name (/ (hook-limit hook) 1000.0))]
-      [else (format "the hook ~s gave ~s" name (ending-value result))]))
+      [(raised) (format "~a raised: ~a" which (condition-text (ending-value result)))]
+      [(left) (format "~a took longer than ~a s" which (/ (hook-limit hook) 1000.0))]
+      [else (format "~a gave ~s" which (ending-value result))]))
 
   ;; Asks the hooks of POINT in turn, and gives what they make of VALUE.
   ;; ARGUMENTS gives what a hook gets, as a list, for the value so far. #f from

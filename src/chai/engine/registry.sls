@@ -1,16 +1,18 @@
 (library (chai engine registry)
   (export
-    make-registry call-with-registry registry-owner-set! engine-here find-registered registered find-tool registered-tools
+    make-registry call-with-registry call-as-plugin registry-owner-set! engine-here plugin-name-here find-registered registered
+    run-plugin! registered-plugins failed-plugins plugin-name plugin-from plugin-state plugin-problem undone-with-plugin!
+    find-tool registered-tools
     find-provider find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
-    registered-sources default-settings registry-layers registry-from registry-base registry-rules
-    registry-problem wrong-settings checked-settings without-keys
+    registered-sources default-settings registry-layers registry-from registry-base default-rules
+    check-defaults! wrong-settings wrong-message-settings session-settings-only checked-settings without-keys
 
     make-agent-tool agent-tool-name agent-tool-description agent-tool-parameters agent-tool-start
     agent-tool-settle agent-tool-cancel agent-tool-traits agent-tool-home touches-problem
     register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
-    register-listener! register-method! set-default-settings! load-plugin
-    make-hook hook-name hook-procedure hook-limit hook-home
+    register-listener! register-method! register-setting! set-default-settings! load-plugin load-code without-plugin
+    make-hook hook-name hook-procedure hook-limit hook-home hook-owner
 
     allow allowed-by deny ask verdict? denial? verdict-kind verdict-text verdict-details
 
@@ -23,27 +25,48 @@
     call-environment call-work-folder call-trait wrapped-command in-environments make-services services-to-end
     intend! call-lock! call-progress! ask-user! ask-parent! question-fields call-cancelled? call-background!
     call-in-background? call-tool! call-step!)
-  (import (chezscheme) (json) (ai) (chai engine json) (chai engine apart) (chai engine settings))
+  (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine apart) (chai engine settings))
 
-  (define-record-type entry (nongenerative) (sealed #t) (fields kind name value))
+  ;; Whether the user wrote WORD. As a literal of syntax-rules it would not be
+  ;; known in a file that is loaded, whose names are of its own environment.
+  (meta define (word? id word) (and (identifier? id) (eq? (syntax->datum id) word)))
+
+  (define-record-type entry (nongenerative) (sealed #t) (fields kind name value plugin))
+
+  ;; What a plugin registers is its own, and goes with it. Each registry also
+  ;; has one for the code that it was made for: init.ss, or what a source
+  ;; brings.
+  (define-record-type plugin (nongenerative) (sealed #t)
+    (fields registry name
+            from               ; the path or the address of its code; #f for one that comes with Chai
+            loader             ; the plugin whose code loaded it, or #f
+            (mutable check)    ; is shown its code before that is run
+            (mutable state)    ; on, off or failed
+            (mutable problem)))   ; why it failed, or #f
 
   ;; Its lists are never changed, only replaced, so whoever looks something
   ;; up needs no lock.
   (define-record-type registry (nongenerative) (sealed #t)
     (fields mutex
-            from                ; whose it is, for whoever meets a rule of it, or #f
+            from                ; whose it is, for whoever meets a rule of it, or #f for the user's
             base                ; the folder where relative paths in its rules begin, or #f
             over                ; the registries that this one counts before, the nearest first
+            outer               ; the one beside which it is to count, or #f
             (mutable entries)   ; latest first
-            (mutable defaults)
-            (mutable rules)     ; those of its default settings
+            (mutable plugins)   ; without its own, latest first
+            (mutable own)
             (mutable key-variables)    ; the environment's variables that hold a provider's key
             (mutable owner))           ; the engine that it is of, once that is open
     (protocol
       (lambda (new)
-        (case-lambda
-          [() (new (make-mutex) #f #f '() '() '() '#() '() #f)]
-          [(from base over owner) (new (make-mutex) from base over '() '() '#() '() owner)]))))
+        (define make
+          (case-lambda
+            [() (make #f #f '() #f #f)]
+            [(from base over outer owner)
+             (let ([registry (new (make-mutex) from base over outer '() '() #f '() owner)])
+               (registry-own-set! registry (make-plugin registry (or from "init.ss") #f #f (lambda (path bytes) (void)) 'on #f))
+               registry)]))
+        make)))
 
   ;; It and those it counts before, the nearest first.
   (define (registry-layers registry)
@@ -54,46 +77,145 @@
     (syntax-rules ()
       [(_ registry body ...) (undisturbed (with-mutex (registry-mutex registry) body ...))]))
 
-  ;; The registry that a plugin's code adds to. Threads take it from those
-  ;; that start them.
-  (define registry-here (make-thread-parameter #f))
+  ;; The plugin whose code runs. Threads take it from those that start them.
+  (define plugin-here (make-thread-parameter #f))
 
-  (define (call-with-registry registry thunk) (parameterize ([registry-here registry]) (thunk)))
+  (define (call-as-plugin plugin thunk) (parameterize ([plugin-here plugin]) (thunk)))
+  (define (call-with-registry registry thunk) (call-as-plugin (registry-own registry) thunk))
 
-  (define (open-registry who)
-    (or (registry-here) (assertion-violation who "this is only for what Chai calls, such as a plugin")))
+  (define (here who)
+    (or (plugin-here) (assertion-violation who "this is only for what Chai calls, such as a plugin")))
+  (define (plugin-name-here) (and (plugin-here) (plugin-name (plugin-here))))
 
   (define (engine-here who)
-    (or (registry-owner (open-registry who))
+    (or (registry-owner (plugin-registry (here who)))
         (assertion-violation who "this cannot be done before Chai has started")))
 
-  ;; Gives a procedure that takes it away again. Of two with one name the
-  ;; later counts, until it is withdrawn.
+  (define (own? plugin) (not (plugin-loader plugin)))
+  (define (described plugin)
+    (if (own? plugin) (plugin-name plugin) (format "the plugin ~s" (plugin-name plugin))))
+
+  ;; Of these, whoever looks one up by its name gets the nearest. All others
+  ;; count, whatever others are named.
+  (define looked-up '(tool provider agent mode section method setting))
+
+  ;; What another plugin has that ENTRY would take the place of, or #f. Only an
+  ;; agent can be meant to: one of a project counts there before the user's.
+  (define (taken registry entry)
+    (define kind (entry-kind entry))
+    (define (in registry)
+      (find
+        (lambda (e)
+          (and (eq? (entry-kind e) kind) (equal? (entry-name e) (entry-name entry))
+               (not (eq? (entry-plugin e) (entry-plugin entry)))))
+        (registry-entries registry)))
+    (define outer (registry-outer registry))
+    (or (in registry)
+        (and outer (memq kind looked-up) (not (eq? kind 'agent)) (exists in (registry-layers outer)))))
+  (define (check-free who registry entry)
+    (define other (taken registry entry))
+    (define name (entry-name entry))
+    (when other
+      (error who
+        (string-append
+          (if (pair? name)
+              (format "there is already a ~a of ~a named ~s" (entry-kind entry) (car name) (cdr name))
+              (format "there is already a ~a named ~s" (entry-kind entry) name))
+          (format ", of ~a" (described (entry-plugin other)))
+          (if (eq? (entry-kind entry) 'agent) ". change-agent changes it" "")))))
+
+  ;; Gives a procedure that takes it away again. Of two that one plugin gives
+  ;; one name the later counts, until it is withdrawn.
   (define (register! who kind name value)
-    (let ([registry (open-registry who)] [entry (make-entry kind name value)])
+    (let* ([plugin (here who)] [registry (plugin-registry plugin)] [entry (make-entry kind name value plugin)])
       (with-registry registry
+        ;; A thread of it can still run.
+        (unless (eq? (plugin-state plugin) 'on)
+          (error who (format "~a was taken back, and can register nothing" (described plugin))))
+        (check-free who registry entry)
         (registry-entries-set! registry (cons entry (registry-entries registry))))
       (lambda ()
         (with-registry registry
           (registry-entries-set! registry (remq entry (registry-entries registry)))))))
+
+  ;; UNDO is called should the plugin be taken back.
+  (define (undone-with-plugin! who undo) (register! who 'undo (gensym) undo))
+
+  ;; With what it loaded.
+  (define (take-back! plugin state problem)
+    (define registry (plugin-registry plugin))
+    (define (of-it? p) (and p (or (eq? p plugin) (of-it? (plugin-loader p)))))
+    (define gone
+      (with-registry registry
+        (let-values ([(gone left) (partition (lambda (e) (of-it? (entry-plugin e))) (registry-entries registry))])
+          (for-each
+            (lambda (p) (when (and (of-it? p) (eq? (plugin-state p) 'on)) (plugin-state-set! p 'off)))
+            (registry-plugins registry))
+          (plugin-problem-set! plugin problem)
+          (plugin-state-set! plugin state)
+          (registry-entries-set! registry left)
+          gone)))
+    (for-each (lambda (e) (when (eq? (entry-kind e) 'undo) ((entry-value e)))) gone))
+
+  ;; Runs THUNK as the plugin NAME, whose code is FROM. When it raises, all that
+  ;; it registered is taken back, and only a list says that it was there; but
+  ;; one that is REQUIRED? then has whoever loads it fail too, as has any of a
+  ;; project, where nobody would miss what it was to forbid.
+  (define (run-plugin! name from required? thunk)
+    (define loader (here 'load-plugin))
+    (define registry (plugin-registry loader))
+    (define plugin (make-plugin registry name from loader (plugin-check loader) 'on #f))
+    (define (check-name)
+      (when (exists
+              (lambda (p) (and (string=? (plugin-name p) name) (not (eq? p plugin)) (eq? (plugin-state p) 'on)))
+              (registry-plugins registry))
+        (error #f (format "there is already a plugin named ~s. In init.ss, (without-plugin ~s) before this turns it off" name name))))
+    (with-registry registry
+      (registry-plugins-set! registry
+        (cons plugin
+          (remp (lambda (p) (and (string=? (plugin-name p) name) (eq? (plugin-state p) 'off))) (registry-plugins registry)))))
+    (guard (c [#t
+               (take-back! plugin 'failed (condition-text c))
+               (when (or required? (registry-from registry))
+                 (error #f (format "~a, which is required, did not load: ~a" (described plugin) (condition-text c))))])
+      (check-name)
+      (call-as-plugin plugin thunk))
+    (void))
+
+  (define (registered-plugins registry) (reverse (registry-plugins registry)))
+  (define (failed-plugins registry)
+    (filter (lambda (p) (eq? (plugin-state p) 'failed)) (registered-plugins registry)))
+
+  ;; Turns off a plugin that was loaded before.
+  (define (without-plugin name)
+    (define who 'without-plugin)
+    (define plugin (here who))
+    (define registry (plugin-registry plugin))
+    (check-name who name)
+    (unless (and (own? plugin) (not (registry-from registry)))
+      (error who "only init.ss, and what it reads with load, can turn a plugin off"))
+    (let ([found
+           (find (lambda (p) (and (string=? (plugin-name p) name) (not (eq? (plugin-state p) 'off)))) (registry-plugins registry))])
+      (unless found (error who (format "there is no plugin named ~s before this" name)))
+      (take-back! found 'off #f)))
 
   (define (find-registered registry kind name)
     (let ([entry (find (lambda (e) (and (eq? (entry-kind e) kind) (equal? (entry-name e) name)))
                    (all-entries registry))])
       (and entry (entry-value entry))))
 
-  ;; (name . value) of each, in the order in which the names first came: what
-  ;; replaces a section of the prompt takes its place there.
+  ;; (name . value) of each that counts, in the order in which they first came:
+  ;; what replaces a section of the prompt takes its place there.
   (define (registered registry kind)
-    (let loop ([rest (reverse (all-entries registry))] [found '()])
+    (define (replaces? e old)
+      (and (equal? (entry-name e) (entry-name old))
+           (or (memq kind looked-up) (eq? (entry-plugin e) (entry-plugin old)))))
+    (let loop ([rest (filter (lambda (e) (eq? (entry-kind e) kind)) (reverse (all-entries registry)))] [found '()])
       (cond
-        [(null? rest) (reverse found)]
-        [(not (eq? (entry-kind (car rest)) kind)) (loop (cdr rest) found)]
-        [(assoc (entry-name (car rest)) found)
-         => (lambda (old)
-              (loop (cdr rest)
-                (map (lambda (f) (if (eq? f old) (cons (car old) (entry-value (car rest))) f)) found)))]
-        [else (loop (cdr rest) (cons (cons (entry-name (car rest)) (entry-value (car rest))) found))])))
+        [(null? rest) (map (lambda (e) (cons (entry-name e) (entry-value e))) (reverse found))]
+        [(find (lambda (old) (replaces? (car rest) old)) found)
+         => (lambda (old) (loop (cdr rest) (map (lambda (e) (if (eq? e old) (car rest) e)) found)))]
+        [else (loop (cdr rest) (cons (car rest) found))])))
 
   (define (check who what valid? value)
     (unless valid? (assertion-violationf who "~s is not ~a" value what)))
@@ -105,7 +227,7 @@
   ;; to an outcome, or not-started; asked after a crash, and after an error
   ;; that came later than intend!. cancel: the same, to ask it to end. Both
   ;; may be #f. traits: what the tool says of itself, as a JSON object. home:
-  ;; the registry that it is in, or #f.
+  ;; the plugin that registered it, or #f.
   (define-record-type (agent-tool new-agent-tool agent-tool?) (nongenerative) (sealed #t)
     (fields name description parameters start settle cancel traits home))
 
@@ -162,12 +284,12 @@
     (register! 'register-tool! 'tool (agent-tool-name tool)
       (new-agent-tool (agent-tool-name tool) (agent-tool-description tool) (agent-tool-parameters tool)
         (agent-tool-start tool) (agent-tool-settle tool) (agent-tool-cancel tool) (agent-tool-traits tool)
-        (open-registry 'register-tool!))))
+        (here 'register-tool!))))
   (define (find-tool registry name) (find-registered registry 'tool name))
   (define (registered-tools registry) (map cdr (registered registry 'tool)))
 
   (define (register-provider! name provider)
-    (let ([registry (open-registry 'register-provider!)])
+    (let ([registry (plugin-registry (here 'register-provider!))])
       (check-name 'register-provider! name)
       (check 'register-provider! "a provider" (provider? provider) provider)
       ;; Kept when another provider takes this one's place, as the variable
@@ -189,13 +311,33 @@
       (cond [(problem-of definition) => (lambda (problem) (assertion-violation who problem name))])
       definition))
 
+  (define (declared-settings registry)
+    (define outer (registry-outer registry))
+    (append (map cdr (registered registry 'setting)) (if outer (declared-settings outer) '())))
+  (define (some-failed? registry)
+    (define outer (registry-outer registry))
+    (or (exists (lambda (layer) (pair? (failed-plugins layer))) (registry-layers registry))
+        (and outer (some-failed? outer))))
+
+  ;; A field can be that of a plugin which failed. Then only this agent cannot
+  ;; be used.
+  (define (checked-agent who name fields)
+    (define registry (plugin-registry (here who)))
+    (define problem #f)
+    (let ([definition
+           (checked-fields who name fields
+             (lambda (definition)
+               (set! problem (agent-problem definition (declared-settings registry)))
+               (and (not (some-failed? registry)) problem)))])
+      (if problem (object (field "name" name) (field "problem" problem)) definition)))
+
   ;; FIELDS are as those of an agent's file, its text among them. One that
   ;; cannot be used has a problem, which says why.
   (define (register-agent! name fields)
-    (register! 'register-agent! 'agent name (checked-fields 'register-agent! name fields agent-problem)))
+    (register! 'register-agent! 'agent name (checked-agent 'register-agent! name fields)))
   ;; Whoever defined it, and whether that comes before or after.
   (define (change-agent! name fields)
-    (let ([changes (without-fields (checked-fields 'change-agent! name fields agent-problem) '("name"))])
+    (let ([changes (without-fields (checked-agent 'change-agent! name fields) '("name"))])
       (register! 'change-agent! 'agent-change (gensym) (cons name changes))))
   (define-syntax define-agent
     (syntax-rules () [(_ name [field value] ...) (register-agent! name (list (cons 'field value) ...))]))
@@ -226,8 +368,21 @@
   (define (register-rules! name rules)
     (check-name 'register-rules! name)
     (let ([json (settings->json (list (cons 'rules rules)))])
-      (check 'register-rules! "a list of rules" (not (settings-problem json values values values)) rules)
+      (check 'register-rules! "a list of rules" (not (rules-problem (json-ref json "rules"))) rules)
       (register! 'register-rules! 'rules name (json-ref json "rules"))))
+
+  ;; A setting of the plugin's own. OF: which of session, agent and message can
+  ;; have it. VALID? gets a value as it is saved, where a list is a vector, and
+  ;; says whether it is one of this setting.
+  (define (register-setting! given of valid?)
+    (define who 'register-setting!)
+    (define name (if (symbol? given) (symbol->string given) given))
+    (check-name who name)
+    (check who (format "a list of some of ~s" declared-scopes)
+      (and (list? of) (pair? of) (for-all (lambda (o) (memq o declared-scopes)) of)) of)
+    (check-procedure who valid?)
+    (when (own-setting? name) (error who (format "~s is a setting of Chai itself" name)))
+    (register! who 'setting name (make-declared name of valid?)))
 
   ;; PROCEDURE gets a call and the program with its arguments that the call is
   ;; about to run, a list of strings, and gives those to run in their place.
@@ -241,7 +396,7 @@
   ;; begin at FOLDER, or at a session's own when it is #f.
   (define (registrations from folder thunk)
     (check 'registrations "a string" (string? from) from)
-    (let ([new (make-registry from folder '() (registry-owner (open-registry 'registrations)))])
+    (let* ([outer (plugin-registry (here 'registrations))] [new (make-registry from folder '() outer (registry-owner outer))])
       (call-with-registry new thunk)
       new))
   ;; PROCEDURE gets a session's folder, and gives the registrations that count
@@ -259,11 +414,13 @@
     '(started closing session-created session-opened session-archived session-deleted settings-changed turn-begun
       turn-ended call-begun call-ended work-begun work-ended subagent-begun subagent-ended moved forked))
 
-  ;; limit is in milliseconds. home is the registry that it is in.
+  ;; limit is in milliseconds. home is the plugin that registered it.
   (define-record-type hook (nongenerative) (sealed #t)
     (fields name procedure limit home)
     (protocol
-      (lambda (new) (lambda (name procedure limit) (new name procedure limit (open-registry 'make-hook))))))
+      (lambda (new) (lambda (name procedure limit) (new name procedure limit (here 'make-hook))))))
+  ;; Whose it is, or #f when that is the user's own.
+  (define (hook-owner hook) (and (not (own? (hook-home hook))) (plugin-name (hook-home hook))))
 
   (define usual-seconds 10)
 
@@ -307,30 +464,67 @@
   ;; Rules are kept apart: they hold as they are now, also for a session that
   ;; has the other settings since it began, and beside those of others.
   (define (set-default-settings! settings)
-    (let ([registry (open-registry 'set-default-settings!)] [settings (settings->json settings)])
-      (check 'set-default-settings! "a list of settings with their values" settings settings)
-      (with-registry registry
-        (when (assoc "rules" settings) (registry-rules-set! registry (or (json-ref settings "rules") '#())))
-        (registry-defaults-set! registry
-          (replace-fields (registry-defaults registry) (without-fields settings '("rules")))))))
-  (define (default-settings registry)
-    (fold-left (lambda (settings layer) (replace-fields settings (registry-defaults layer))) '()
-      (reverse (registry-layers registry))))
+    (define who 'set-default-settings!)
+    (let* ([json (settings->json settings)] [rules (and json (assoc "rules" json))])
+      (check who "a list of settings with their values" json settings)
+      (cond [(and rules (rules-problem (cdr rules))) => (lambda (problem) (assertion-violation who problem))])
+      (register! who 'defaults (gensym) json)
+      (void)))
+  (define (defaults-in entries)
+    (fold-left (lambda (settings e) (if (eq? (entry-kind e) 'defaults) (replace-fields settings (entry-value e)) settings)) '()
+      (reverse entries)))
+  (define (default-settings registry) (without-fields (defaults-in (all-entries registry)) '("rules")))
+  (define (defaults-of plugin)
+    (defaults-in (filter (lambda (e) (eq? (entry-plugin e) plugin)) (registry-entries (plugin-registry plugin)))))
+  ;; Those of one registry, a list for each plugin: (WHOSE RULE ...). WHOSE is #f
+  ;; for the registry's own.
+  (define (default-rules registry)
+    (map (lambda (plugin) (cons (and (not (own? plugin)) (described plugin)) (items (json-ref (defaults-of plugin) "rules"))))
+         (cons (registry-own registry) (registered-plugins registry))))
 
   ;; What is wrong with the defaults can be told only once every provider and
-  ;; agent is there. #f when nothing is.
-  (define (registry-problem registry)
-    (wrong-settings registry (append (default-settings registry) (field "rules" (registry-rules registry)))))
+  ;; agent is there. A plugin whose own are wrong fails with them. Gives what is
+  ;; wrong with the rest, or #f. While a plugin has failed, a setting or a
+  ;; provider that is not there can be its, and is missed by those that use it;
+  ;; but a mode or an agent can be what was to forbid something.
+  (define (check-defaults! registry)
+    (define (problem-of settings)
+      (define known (known-settings 'session (declared-settings registry)))
+      (define failed? (some-failed? registry))
+      (settings-problem (if failed? (filter (lambda (s) (assoc (car s) known)) settings) settings) known
+        (if failed? values (lambda (name) (find-provider registry name))) (lambda (name) (find-agent registry name))
+        (lambda (name) (find-mode registry name))))
+    (define (wrong plugin)
+      (let ([problem (and (eq? (plugin-state plugin) 'on) (problem-of (defaults-of plugin)))]) (and problem (cons plugin problem))))
+    (cond
+      [(exists wrong (registered-plugins registry))
+       => (lambda (found)
+            (take-back! (car found) 'failed (string-append "in its default settings, " (cdr found)))
+            (check-defaults! registry))]
+      [else (problem-of (default-settings registry))]))
 
-  (define (wrong-settings registry settings)
-    (settings-problem settings (lambda (name) (find-provider registry name))
+  (define (problem-as scope registry settings)
+    (settings-problem settings (known-settings scope (declared-settings registry)) (lambda (name) (find-provider registry name))
       (lambda (name) (find-agent registry name)) (lambda (name) (find-mode registry name))))
+  (define (wrong-settings registry settings) (problem-as 'session registry settings))
+  ;; Of the turn that a message sent as MODE begins.
+  (define (wrong-message-settings registry mode settings)
+    (or (message-settings-problem mode settings (declared-settings registry)) (problem-as 'message registry settings)))
+  ;; What an agent has is among a session's settings, and not all of it can be
+  ;; one of another session.
+  (define (session-settings-only registry settings)
+    (define known (known-settings 'session (declared-settings registry)))
+    (filter (lambda (s) (assoc (car s) known)) settings))
 
-  ;; As they are saved.
-  (define (checked-settings who registry settings)
+  ;; As they are saved. MODE is that of the message that is to have them.
+  (define checked-settings
+    (case-lambda
+      [(who registry settings) (checked who settings (lambda (json) (wrong-settings registry json)))]
+      [(who registry settings mode) (checked who settings (lambda (json) (wrong-message-settings registry mode json)))]))
+  (define (checked who settings problem-of)
     (let ([json (settings->json settings)])
       (check who "a list of settings with their values" json settings)
-      (let ([problem (wrong-settings registry json)])
+      (let ([problem (problem-of json)])
         (when problem (assertion-violation who problem)))
       json))
 
@@ -352,17 +546,31 @@
         (let-values ([(form at) (get-datum/annotations in file at)])
           (if (eof-object? form) (reverse forms) (loop at (cons form forms)))))))
 
-  ;; CHECK gets the path and the bytes of this file, and of each that it loads
-  ;; or includes, whenever that is, before they are run, and raises when they
-  ;; may not be. Each file has definitions of its own, so that two can use one
-  ;; name.
-  (define load-plugin
+  ;; A plugin is one file, with what that loads. Its name is the file's, or that
+  ;; of its folder when the file is plugin.ss.
+  (define-syntax load-plugin
+    (lambda (x)
+      (syntax-case x ()
+        [(_ path) #'(load-plugin-at! path #f)]
+        [(_ path [word]) (word? #'word 'required) #'(load-plugin-at! path #t)])))
+  (define (load-plugin-at! path required?)
+    (check-path 'load-plugin path)
+    (let* ([file (path-root (path-last path))] [folder (path-last (path-parent path))])
+      (run-plugin! (if (and (string=? file "plugin") (not (string=? folder ""))) folder file) path required?
+        (lambda () (load-code path)))))
+
+  ;; Runs the file at PATH as part of the plugin that calls this. CHECK gets the
+  ;; path and the bytes of this file, and of each that it or a plugin that it
+  ;; loads runs or includes, whenever that is, before they are run, and raises
+  ;; when they may not be. Each file has definitions of its own, so that two can
+  ;; use one name.
+  (define load-code
     (case-lambda
-      [(path) (load-plugin path (lambda (path bytes) (void)))]
+      [(path) (load-file 'load-code path (plugin-check (here 'load-code)))]
       [(path check)
-       (open-registry 'load-plugin)
-       (check-procedure 'load-plugin check)
-       (load-file 'load-plugin path check)]))
+       (check-procedure 'load-code check)
+       (plugin-check-set! (here 'load-code) check)
+       (load-file 'load-code path check)]))
   (define (load-file who path check)
     (check-path who path)
     (let ([place (copy-environment (environment '(chezscheme) '(ai) '(chai plugin)) #t)])
@@ -377,11 +585,6 @@
         (with-source-path 'include name (lambda (path) (forms-in path (checked-bytes path check)))))
       (define-top-level-value 'load
         (case-lambda [(path) (check-path 'load path) (run! path)] [(path eval) (checked-bytes path check) (load path eval)])
-        place)
-      (define-top-level-value 'load-plugin
-        (case-lambda
-          [(path) (load-plugin path check)]
-          [(path more) (load-plugin path (lambda (path bytes) (check path bytes) (more path bytes)))])
         place)
       (eval
         `(define-syntax include

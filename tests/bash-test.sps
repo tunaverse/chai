@@ -19,7 +19,7 @@
     (dynamic-wind
       void
       (lambda ()
-        (call-with-engine folder (scripted-plugins script (lambda () (register-tool! bash-tool)))
+        (call-with-engine folder (scripted-plugins script (lambda () (add-bash!)))
           (lambda (engine) (procedure engine (create-session! engine (work-folder-of folder) '() "s") folder))))
       (lambda () (remove-folder folder)))))
 
@@ -83,7 +83,7 @@
     (dynamic-wind
       void
       (lambda ()
-        (call-with-engine folder (scripted-plugins script (lambda () (for-each register-tool! (list bash-tool subagent-tool))))
+        (call-with-engine folder (scripted-plugins script (lambda () (add-bash!) (register-tool! subagent-tool)))
           (lambda (engine) (procedure engine (create-session! engine (work-folder-of folder) settings "s")))))
       (lambda () (remove-folder folder)))))
 (define (end-of engine s)
@@ -165,7 +165,7 @@
         [script
          (make-script
            '(("go" ((call "bash" ("command" . "sleep 0.6; echo a")) (call "bash" ("command" . "sleep 0.6; echo b") ("timeout" . 5))) "end")))])
-    (call-with-engine folder (scripted-plugins script (lambda () (register-tool! bash-tool)))
+    (call-with-engine folder (scripted-plugins script (lambda () (add-bash!)))
       (lambda (engine)
         (create-session! engine folder '((command-time . 1/5)) "s")
         (say engine "s" "go")
@@ -178,7 +178,7 @@
         [script (make-script '(("go" ((call "bash" ("command" . "env; echo $OTHER"))) "end")))])
     (define (key-provider) (openai-compatible "x" "https://x.example/v1" (key-from-variable "CHAI_TEST_KEY")))
     (call-with-engine folder
-      (scripted-plugins script (lambda () (register-tool! bash-tool))
+      (scripted-plugins script (lambda () (add-bash!))
         (lambda () (register-provider! "x" (key-provider)))
         ;; What has its name now has its key from elsewhere.
         (lambda () (register-provider! "x" (openai-compatible "x" "https://x.example/v1" (fixed-key "k")))))
@@ -199,7 +199,7 @@
     (call-with-engine folder
       (scripted-plugins script
         (lambda ()
-          (register-tool! bash-tool)
+          (add-bash!)
           (register-environment! "greets" (lambda (call words) (cons* "env" "GREETING=hello" words)))))
       (lambda (engine)
         (create-session! engine folder '() "s")

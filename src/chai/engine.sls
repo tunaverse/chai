@@ -12,7 +12,7 @@
 
     register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
-    register-listener! register-method! set-default-settings! load-plugin use-plugin)
+    register-listener! register-method! register-setting! set-default-settings! load-plugin load-code use-plugin without-plugin)
   (import (chezscheme) (chai engine errors) (chai engine system) (chai engine files)
     (chai engine settings) (chai engine json) (chai engine state)
     (only (chai engine store) save! with-store wait-store! session-version touch!)
@@ -45,7 +45,7 @@
       (or (start-engine! folder registry
             (lambda ()
               (call-with-registry registry add-plugins)
-              (let ([problem (registry-problem registry)])
+              (let ([problem (check-defaults! registry)])
                 (when problem (error 'open-engine (string-append "in the default settings, " problem))))
               #f))
           (error 'open-engine "another Chai has this folder open" folder))))
@@ -167,9 +167,7 @@
        (check-both 'send! engine session)
        (check 'send! "steer or follow-up" (memq mode '(steer follow-up)) mode)
        (check-request 'send! request)
-       (let* ([settings (checked-settings 'send! (registry-of engine (state-of engine session)) settings)]
-              [problem (message-settings-problem (symbol->string mode) settings)])
-         (when problem (assertion-violation 'send! problem))
+       (let ([settings (checked-settings 'send! (registry-of engine (state-of engine session)) settings (symbol->string mode))])
          (cdr
            (post-message! save! engine session content user-origin
              (append (list (cons "mode" (symbol->string mode)))

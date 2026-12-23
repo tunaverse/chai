@@ -435,4 +435,5 @@
         (let ([without (apply append (map (lambda (s) (texts (json-ref (or (session-mode s) '()) "without-tools"))) (session-line session)))])
           (remp (lambda (name) (exists (lambda (pattern) (matches? pattern name)) without)) names))))
     (register-hook! 'call "rules" (lambda (call verdict) (judged call (path-parent path))))
-    (register-hook! 'answer "rules" (hear-answer path home))))
+    (register-hook! 'answer "rules" (hear-answer path home))
+    (set-default-settings! '((mode . "allow")))))

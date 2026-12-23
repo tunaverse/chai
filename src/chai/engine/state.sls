@@ -212,8 +212,8 @@
     (remp (lambda (entry) (memq (cdr entry) '(#f null)))
       (replace-fields under (map combined over))))
 
-  (define of-agents
-    '("provider" "model" "effort" "max-output" "tools" "without-tools" "mode" "steps" "minutes" "cost"))
+  ;; What an agent is, and not how its sessions are set.
+  (define of-agents-alone '("name" "description" "text" "prompt" "context" "hidden" "problem" "rules"))
   (define (agent-now s) (or (state-agent-chosen s) (state-agent-configured s)))
   (define (state-agent s) (and (agent-now s) (cdr (agent-now s))))
   (define (state-agent-mark s)
@@ -225,7 +225,7 @@
     (define chosen (state-chosen s))
     (define (only names settings) (filter (lambda (e) (member (car e) names)) settings))
     (merge-settings
-      (merge-settings (merge-settings (state-configured s) chosen) (only of-agents (or (state-agent s) '())))
+      (merge-settings (merge-settings (state-configured s) chosen) (without-fields (or (state-agent s) '()) of-agents-alone))
       (only (state-by-hand s) chosen)))
   (define (session-setting s name) (json-ref (state-settings s) name))
   ;; What was chosen for the session itself, whatever its agent has.

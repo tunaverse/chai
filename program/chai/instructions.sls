@@ -1,5 +1,5 @@
 (library (chai instructions)
-  (export identity surroundings context-files skills-list read-skill add-skills-method!)
+  (export identity surroundings add-context-files! add-skills! read-skill)
   (import (chezscheme) (chai plugin) (chai front-matter) (chai paths))
 
   ;; An agent's text can stand in the place of this, and of nothing else that
@@ -27,7 +27,7 @@
   ;; is told of all.
   (define (told? session field text)
     (let ([patterns (json-ref (session-agent session) field)])
-      (or (not patterns) (exists (lambda (pattern) (matches? pattern text)) (vector->list patterns)))))
+      (or (not patterns) (exists (lambda (pattern) (matches? pattern text)) (names-in patterns)))))
 
   (define (context-files settings-folder)
     (lambda (session)
@@ -36,6 +36,9 @@
              (filter (lambda (path) (and (file-exists? path) (told? session "context-files" path)))
                (map (lambda (folder) (in-folder folder "AGENTS.md"))
                     (cons settings-folder (folders-to (session-folder session)))))))))
+  (define (add-context-files! settings-folder)
+    (register-setting! 'context-files '(agent) names?)
+    (register-prompt-section! "context-files" (context-files settings-folder)))
 
   ;; (name . description), or #f for one that has no description, or that
   ;; only its user may begin.
@@ -83,9 +86,11 @@
                "Skills are instructions for particular work. When a task matches the description of one, read its file first. Paths in it start at its folder.\n\n"
                (joined (map (lambda (skill) (format "~a: ~a\n~a" (car skill) (cadr skill) (cddr skill))) skills)))))))
 
-  ;; For clients: those of a session, those that one in a folder would have,
-  ;; or the user's own.
-  (define (add-skills-method! folders projects)
+  (define (add-skills! folders projects)
+    (register-setting! 'skills '(agent) names?)
+    (register-prompt-section! "skills" (skills-list folders projects))
+    ;; For clients: those of a session, those that one in a folder would have,
+    ;; or the user's own.
     (register-method! "skills"
       (lambda (params)
         (define session (json-ref params "session"))

@@ -32,14 +32,16 @@
        (commit! repository "one")
        (dynamic-wind void (lambda () body ...) (lambda () (remove-folder folder))))]))
 
-;; What the plugin's tool says in an engine that loads it with USE!.
+;; What the plugin's tool says in an engine that loads it with USE!, or why it
+;; did not load.
 (define (said folder use!)
   (let ([script (make-script '(("go" ((call "says")) "end")))])
     (call-with-engine folder (scripted-plugins script use!)
       (lambda (engine)
         (let ([s (create-session! engine folder)])
           (say engine s "go")
-          (caddr (car (results engine s))))))))
+          (let ([failed (get (session-state engine s) "failed-plugins")])
+            (if failed (get (vector-ref failed 0) "problem") (caddr (car (results engine s))))))))))
 
 (test "a plugin is fetched once, and follows its main branch only when it is updated"
   (with-repository (folder repository url)
@@ -77,13 +79,11 @@
       (check-equal? "three" (said folder (lambda () (use-plugin url [commit third])))))
     (check-equal? "one" (said folder (lambda () (use-plugin url [commit (substring first 0 8)]))))))
 
-(define (trouble folder use!) (guard (c [#t (condition-text c)]) (said folder use!)))
-
 (test "what cannot be fetched or is no plugin says why"
   (with-repository (folder repository url)
     (sh repository "git rm -q plugin.ss" "git commit -q -m x")
     (for-each
-      (lambda (use! why) (check (contains? (trouble folder use!) why)))
+      (lambda (use! why) (check (contains? (said folder use!) why)))
       (list (lambda () (use-plugin url)) (lambda () (use-plugin url [commit "0123456789"])) (lambda () (use-plugin "file:///none/x"))
         (lambda () (use-plugin url [commit "--x"])))
       (list "has no file plugin.ss" "has no commit 0123456789" "file:///none/x: fatal" "is not a commit"))))

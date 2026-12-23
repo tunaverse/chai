@@ -730,7 +730,6 @@
 
 (define (ask! purpose takes news)
   (define reply? (string=? purpose "reply"))
-  (define point (compaction-point state))
   (when (and reply? (chance 4)) (add! "instruction" '(("text" . "told"))))
   (when (and reply? (chance 6)) (add! "effort-changed" '(("effort" . "high"))))
   (when (and reply? (chance 6))
@@ -763,7 +762,7 @@
          [(string=? purpose "summary")
           (add! "context-opened"
             `(("why" . "compaction") ("sections" . #()) ("tools" . ,tools) ("summary" . "s")
-              ("usage" . (("output" . 7))) ("kept" . ,(item-id point))))]
+              ("usage" . (("output" . 7))) ("kept" . ,(pick (places-to-keep-from state)))))]
          [else
           (let ([to (json-ref (state-moving state) "to")])
             (if (state-cancelled? state)
