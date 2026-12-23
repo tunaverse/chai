@@ -118,6 +118,43 @@
   (define (session-entry engine session)
     (let ([row (stored-session (from engine) session)]) (and row (row->entry engine row (list session)))))
 
+  ;; RECORDS without what they allow, which was said on another machine and
+  ;; perhaps by somebody else. The mode is the one that a new session with this
+  ;; agent has here.
+  (define (without-permissions engine records)
+    (define (settings-of r) (let ([settings (json-ref r "body" "settings")]) (if (pair? settings) settings '())))
+    (define folder
+      (let ([found
+             (fold-left
+               (lambda (found r) (let ([named (assoc "folder" (settings-of r))]) (if named (json-ref (cdr named)) found)))
+               #f records)])
+        (or found (json-ref (car records) "body" "folder"))))
+    (define registry (registry-at engine (if (and (string? folder) (absolute-path? folder)) folder "/")))
+    (define (stops? rule) (member (json-ref rule "effect") '("ask" "deny")))
+    ;; MODE takes the place of the one in SETTINGS, unless it is #f.
+    (define (changed settings mode)
+      (define (change s)
+        (define value (cdr s))
+        (cond
+          [(string=? (car s) "mode") (optional "mode" mode)]
+          [(string=? (car s) "rules")
+           (field "rules" (if (vector? value) (list->vector (filter stops? (vector->list value))) 'null))]
+          [(and (string=? (car s) "agent") (pair? value))
+           (let ([name (json-ref value "name")])
+             (field "agent" (changed value (and (string? name) (json-ref (find-agent registry name) "mode")))))]
+          [else (list s)]))
+      (append (apply append (map change settings))
+        (if (assoc "mode" settings) '() (optional "mode" mode))))
+    (define (change-record r)
+      (define settings (settings-of r))
+      (define mode
+        (and (equal? (json-ref r "body" "layer") "configured") (json-ref (default-settings registry) "mode")))
+      (define (with name value fields) (map (lambda (f) (if (equal? (car f) name) (cons name value) f)) fields))
+      (if (null? settings)
+          r
+          (with "body" (with "settings" (changed settings mode) (json-ref r "body")) r)))
+    (map change-record records))
+
   ;; As export gives them. A turn that they leave open waits for the user. A
   ;; parent must come first, as whoever follows them back would never end.
   (define (import! engine session records)
@@ -140,7 +177,7 @@
     (define (as-it-was? state)
       (and (idle? state) (null? (state-allowed state)) (null? (state-questions state)) (not (state-parent state))))
     (unless (and (pair? records) (for-all record? records) (in-order?)) (refuse 'refused "these are not the records of a session"))
-    (import-session! (engine-store engine) session records
+    (import-session! (engine-store engine) session (without-permissions engine records)
       (lambda (state) (if (as-it-was? state) '() (list (draft "resumed" (object (field "after" "import")))))))
     (go-on-with-works! engine session)
     (wake-session! engine session))
