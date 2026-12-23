@@ -137,7 +137,7 @@
        (lambda ()
          (register-prompt-section! "what" (lambda (session) what))
          (register-prompt-section! "none" (lambda (session) #f))
-         (register-prompt-section! "bad" (lambda (session) (car 1)))))
+         (register-prompt-section! "bad" (lambda (session) (error 'test "it broke")))))
       (say engine s "one")
       (check-equal? '("first") (sections-of (last-body engine s "context-opened")))
       (check (contains? (vector-ref (get (last-body engine s "context-opened") "problems") 0) "\"bad\""))

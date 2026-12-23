@@ -59,8 +59,8 @@
       (with-script (script engine s) '(("go" ((call "echo" ("text" . "a"))) "end")) (echo (hook 'result "sees" heard))
         (say engine s "go")
         (check-equal? expected (caddr (car (results engine s))))))
-    (list (lambda (call outcome) #f) (lambda (call outcome) 5) (lambda (call outcome) (car 1)))
-    '("a" "[The output is withheld: the hook \"sees\" gave 5]" "[The output is withheld: the hook \"sees\" raised: car: 1 is not a pair]")))
+    (list (lambda (call outcome) #f) (lambda (call outcome) 5) (lambda (call outcome) (error 'hear "it broke")))
+    '("a" "[The output is withheld: the hook \"sees\" gave 5]" "[The output is withheld: the hook \"sees\" raised: hear: it broke]")))
 
 (test "a hook that leaves a call no arguments does so"
   (with-script (script engine s) '(("go" ((call "says" ("text" . "a"))) "end"))
@@ -153,7 +153,7 @@
 
 (test "a hook that goes wrong where there is nothing to refuse is told of and passed over"
   (with-script (script engine s) '()
-    ((hook 'turn-end "bad" (lambda (session) (car 1))) (hook 'turn-end "slow" (lambda (session) (let loop () (loop))) 0.1))
+    ((hook 'turn-end "bad" (lambda (session) (error 'test "it broke"))) (hook 'turn-end "slow" (lambda (session) (let loop () (loop))) 0.1))
     (say engine s "a")
     (check-equal? "done" (last-reason engine s))
     (check-equal? 2 (length (notices engine s)))

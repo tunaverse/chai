@@ -152,7 +152,7 @@
       (check (member "The user has something to say, so the wait is over. The work goes on." said))
       (check (member "subagent-1 was told to end." said))
       (check (member "work must say which" said)))
-    (check-equal? '() (goes-on engine s))
+    (eventually "it ends" (lambda () (null? (goes-on engine s))))
     (check-equal? "cancelled" (get (last-body engine s "work-ended") "outcome"))))
 
 (define (copying) (register-agent! "second" '((description . "x") (text . "You are the second.") (context . parent) (without-tools "write" "work"))))

@@ -104,7 +104,7 @@
        (hook 'call "guard"
          (lambda (call judged)
            (case (call-argument call "how")
-             [("raise") (car 1)]
+             [("raise") (error 'test "it broke")]
              [("loop") (let loop () (loop))]
              [("leave") (exit 0)]
              [("nonsense") 'yes]
@@ -175,7 +175,7 @@
     (echo
      (hook 'result "after"
        (lambda (call outcome)
-         (if (string=? (outcome-text outcome) "secret") (car 1) (done (string-append "seen: " (outcome-text outcome)))))))
+         (if (string=? (outcome-text outcome) "secret") (error 'test "it broke") (done (string-append "seen: " (outcome-text outcome)))))))
     (say engine s "go")
     (check-equal? '("done" "done") (outcomes engine s))
     (check (exists (lambda (r) (string=? (caddr r) "seen: fine")) (results engine s)))
@@ -188,7 +188,7 @@
       ((hook 'request "day"
          (lambda (session)
            (cond
-             [(eq? say-what 'raise) (car 1)]
+             [(eq? say-what 'raise) (error 'test "it broke")]
              [(branch-data session "told") #f]
              [else (save-branch-data! session "told" #t) say-what]))))
       (say engine s "a" "b")
@@ -202,7 +202,7 @@
   (let ([ends '()] [log (open-output-string)])
     (parameterize ([console-error-port log])
       (with-script (script engine s) '()
-        ((listener 'turn-ended "bad" (lambda (session ended) (car 1)))
+        ((listener 'turn-ended "bad" (lambda (session ended) (error 'test "it broke")))
          (listener 'turn-ended "good"
            (lambda (session ended) (set! ends (cons (cons (session-id session) (get ended "reason")) ends)))))
         (say engine s "a")
@@ -253,7 +253,7 @@
 
 (test "an outcome that nobody knows stops the session until the user has seen it"
   (with-script (script engine s) '(("go" ((call "lost")) "end"))
-    ((tool "lost" (lambda (call) (intend! call '()) (car 1))))
+    ((tool "lost" (lambda (call) (intend! call '()) (error 'test "it broke"))))
     (send! engine s "go")
     (check-equal? 'waiting (wait engine s))
     (check-equal? '("unknown") (outcomes engine s))
@@ -267,7 +267,7 @@
 
 (test "a tool that raises after it began is asked what became of it"
   (with-script (script engine s) '(("go" ((call "settles")) "end"))
-    ((tool "settles" (lambda (call) (intend! call '(("n" . 1))) (car 1))
+    ((tool "settles" (lambda (call) (intend! call '(("n" . 1))) (error 'test "it broke"))
        (lambda (call data) (done (format "settled ~a" (get data "n"))))))
     (say engine s "go")
     (check-equal? '(("settles" "done" "settled 1")) (results engine s))))

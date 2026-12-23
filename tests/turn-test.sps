@@ -283,7 +283,7 @@
 
 (test "a provider that raises, or is not there, fails the turn"
   (with-script (script engine s) '()
-    (list (lambda () (register-provider! "broken" (make-provider "broken" (lambda (request) (car 1))))))
+    (list (lambda () (register-provider! "broken" (make-provider "broken" (lambda (request) (error 'test "it broke"))))))
     (change-settings! engine s '((provider . "broken")))
     (say engine s "a")
     (check-equal? "failed" (get (last-body engine s "turn-ended") "reason")))
@@ -356,7 +356,7 @@
   (let ([break? #t])
     (parameterize ([console-error-port (open-output-string)])
       (with-script (script engine s) '(("go" ((call "x") (stop length)) "end")) '()
-        (connect-client! (engine-presence engine) "c" "1" (lambda (method params) (when break? (car 1))))
+        (connect-client! (engine-presence engine) "c" "1" (lambda (method params) (when break? (error 'test "it broke"))))
         (send! engine s "go")
         (eventually "it is told"
           (lambda () (contains? (or (get (session-state engine s) "reason") "") "Chai failed on this session")))
