@@ -32,9 +32,13 @@
 (test "a command gives its output and its exit status"
   (check-equal?
     '(("done" "a\nb\n") ("failed" "no\n[exit status 3]") ("done" "(no output)") ("failed" "x\n[exit status 1]")
-      ("done" "2") ("failed" "Terminated\n[exit status 143]"))
-    (run "echo a; echo b >&2" "echo no; exit 3" "true" "printf x; false" "cat; echo $((1+1)) | tr -d '\\n'"
-      "kill $$")))
+      ("done" "2"))
+    (run "echo a; echo b >&2" "echo no; exit 3" "true" "printf x; false" "cat; echo $((1+1)) | tr -d '\\n'"))
+  ;; Each system's sh has words of its own around this one.
+  (let ([killed (car (run "kill $$"))])
+    (check-equal? "failed" (car killed))
+    (check (contains? (cadr killed) "Terminated"))
+    (check (contains? (cadr killed) "\n[exit status 143]"))))
 
 (test "a command runs in the session's folder, with the session's environment over the engine's"
   (with-commands '("pwd; echo $GREETING; test -n \"$PATH\" && echo path")
