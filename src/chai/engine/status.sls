@@ -65,10 +65,9 @@
     (define (status state)
       (define ended (state-ended state))
       ;; The defaults are not saved before the first request.
-      (define settings
-        (if (pair? (state-configured state))
-            (state-settings state)
-            (merge-settings (default-settings (registry-to-show engine (state-folder state))) (state-settings state))))
+      (define registry (registry-to-show engine (state-folder state)))
+      (define configured (if (pair? (state-configured state)) state (with-configuration registry state)))
+      (define settings (state-settings configured))
       (define-values (now why) (activity engine session state (store-trouble store)))
       (object (field "through" (state-n state)) (optional "end" (state-end state))
         (field "turn" (state-turn state)) (field "open" (state-open? state)) (field "activity" now)
@@ -81,7 +80,9 @@
         (field "work" (vector-of work->json (state-works state)))
         (field "children" (list->vector (children engine session state)))
         (field "settings" (without-fields settings '("environment" "agent")))
-        (optional "agent" (or (json-ref (or (state-agent state) '()) "name") (json-ref settings "agent")))
+        (optional "agent"
+          (or (json-ref (or (state-agent configured) '()) "name") (json-ref settings "agent")
+              (json-ref (default-settings registry) "agent")))
         (optional "usage" (state-usage state)) (optional "window" (state-window state)) (failed-plugins-field engine)
         (field "spent" (spent->json state))))
     (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'unreadable))

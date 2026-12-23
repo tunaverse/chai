@@ -310,6 +310,11 @@
        (let ([folder (param params "folder" "an absolute path" absolute-path?)])
          (create! engine (new-session "session") folder (settings (registry-at engine folder)) (given-environment params))
          (object))]
+      [("defaults")
+       (object
+         (field "settings"
+           (new-session-settings engine
+             (param params "folder" "an absolute path" (lambda (v) (or (not v) (absolute-path? v)))))))]
       [("delete") (delete! engine (text params "session")) (object)]
       [("state") (session-status engine (session))]
       [("tree") (tree-of engine (session) (json-ref params "all"))]

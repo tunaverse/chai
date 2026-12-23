@@ -1232,6 +1232,46 @@ def without_a_model(a):
 
 
 @case
+def what_a_new_session_would_start_with(a):
+    """defaults says it without making one, and it is what the session then has."""
+    a.init("(define-agent \"careful\" [model \"claude/claude-sonnet-5-6\"] [effort \"high\"] [mode \"ask\"])\n"
+           "(set-default-settings! '((agent . \"careful\") (steps . 7)))")
+    os.makedirs(a.work + "/.chai")
+    open(a.work + "/.chai/init.ss", "w").write("(set-default-settings! '((steps . 9) (agent . \"gone\")))")
+    plain = a.base + "/plain"
+    os.mkdir(plain)
+    a.serve()
+    c = a.client()
+
+    def has(session):
+        state = c.call("state", session=session)
+        return dict(state["settings"], agent=state["agent"])
+
+    def agrees(session, folder):
+        given = c.call("defaults", folder=folder)["settings"]
+        c.call("create", session=session, folder=folder)
+        assert has(session) == given, (has(session), given)
+        return given
+
+    given = c.call("defaults", folder=a.work)["settings"]
+    assert c.call("list")["sessions"] == []
+    # Before the folder is trusted, its project counts for nothing.
+    assert {k: given[k] for k in ("agent", "model", "effort", "mode", "steps", "provider")} == {
+        "agent": "careful", "model": "claude-sonnet-5-6", "effort": "high", "mode": "ask", "steps": 7, "provider": "claude"}, given
+    assert c.call("defaults")["settings"] == given
+    assert agrees("u", a.work) == given and agrees("s", plain) == given
+    v = View()
+    c.call("watch", session="s")
+    until(c, v, lambda v: v.state)
+    turn(c, v, "s", script("m1"))
+    assert has("s") == given, has("s")
+    c.call("trust", folder=a.work, trusted=True)
+    theirs = c.call("defaults", folder=a.work)["settings"]
+    assert theirs["agent"] == "gone" and theirs["steps"] == 9 and theirs["mode"] == "allow", theirs
+    agrees("t", a.work)
+
+
+@case
 def what_agents_files_say_reaches_the_model(a):
     open(a.settings + "/AGENTS.md", "w").write("Say it in French.")
     open(a.work + "/AGENTS.md", "w").write("Use tabs.")

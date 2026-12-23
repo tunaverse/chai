@@ -12,7 +12,7 @@
     lock-for! unlock-for! hold-lock!
 
     registry-at registry-of registry-to-show
-    settings-to-save session-environment command-environment view-of run-hook through-hooks hook-trouble
+    settings-to-save with-configuration new-session-settings session-environment command-environment view-of run-hook through-hooks hook-trouble
     announce! events-left? next-event event-heard! engine-tell-clients engine-tell-clients-set! hold-open! release!
     held-open?)
   (import (chezscheme) (only (process) environment-variables) (ai) (chai engine json)
@@ -284,6 +284,34 @@
                   (or (json-ref settings "provider") provider (json-ref (default-settings registry) "provider")))]
                [else value])))
          settings))
+
+  ;; STATE as it will be once its first request has taken the configuration. A
+  ;; default can name an agent that is not there: the session is made all the
+  ;; same, and the name is what there is to show.
+  (define (with-configuration registry state)
+    (let* ([configured (default-settings registry)] [agent (json-ref configured "agent")])
+      (define record
+        (object (field "layer" "configured")
+          (field "settings"
+            (settings-to-save registry
+              (if (and (string? agent) (not (find-agent registry agent))) (without-fields configured '("agent")) configured)
+              #f))))
+      (advance state (make-entry (+ (state-n state) 1) "" #f "settings" record 0) #f)))
+
+  ;; As clients are told them, with the agent by its name, as create takes it.
+  (define (effective-settings registry state)
+    (let* ([settings (without-fields (state-settings state) '("environment" "agent"))]
+           [agent (or (json-ref (or (state-agent state) '()) "name") (json-ref (default-settings registry) "agent"))])
+      (append settings (optional "agent" agent))))
+
+  ;; Those of a session made in FOLDER now with none given, or for all when it
+  ;; is #f.
+  (define (new-session-settings engine folder)
+    (let ([registry (if folder (registry-at engine folder) (engine-registry engine))])
+      (when (and folder (not (file-directory? folder))) (error 'create-session! "there is no such folder" folder))
+      (effective-settings registry
+        (with-configuration registry
+          (advance empty-state (make-entry 1 "" #f "created" (object (field "folder" (or folder "/"))) 0) #f)))))
 
   (define (session-environment state)
     (replace-fields (or (json-ref (state-created state) "environment") '())
