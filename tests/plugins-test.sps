@@ -58,9 +58,9 @@
     (lambda (heard expected)
       (with-script (script engine s) '(("go" ((call "echo" ("text" . "a"))) "end")) (echo (hook 'result "sees" heard))
         (say engine s "go")
-        (check (contains? (caddr (car (results engine s))) expected))))
+        (check-equal? expected (caddr (car (results engine s))))))
     (list (lambda (call outcome) #f) (lambda (call outcome) 5) (lambda (call outcome) (car 1)))
-    '("a" "withheld: the hook \"sees\" gave 5" "withheld: the hook \"sees\" raised")))
+    '("a" "[The output is withheld: the hook \"sees\" gave 5]" "[The output is withheld: the hook \"sees\" raised: car: 1 is not a pair]")))
 
 (test "a hook that leaves a call no arguments does so"
   (with-script (script engine s) '(("go" ((call "says" ("text" . "a"))) "end"))
