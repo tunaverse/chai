@@ -9,7 +9,7 @@
   (define (given-path call)
     (let ([path (call-argument call "path")])
       (unless (and (string? path) (not (string=? path ""))) (error 'path "path must be a string"))
-      (expanded-path path (call-folder call) (home-of (call-environment call)))))
+      (path-for call path)))
 
   ;; The file itself, behind any links, or where it would be made. Two names
   ;; of one file must give one lock.
@@ -21,12 +21,6 @@
               (string-append
                 (if (string=? folder "/") "" (target folder))
                 "/" (path-last path))))))
-
-  (define (strip-slashes path)
-    (let loop ([end (string-length path)])
-      (if (and (> end 1) (char=? (string-ref path (- end 1)) #\/))
-          (loop (- end 1))
-          (substring path 0 end))))
 
   ;; #f when there is none.
   (define (open-file path)
@@ -233,7 +227,7 @@
   ;; COMPUTE takes the path and the file's bytes, or #f when there is none,
   ;; and gives those it is to have, and details for clients.
   (define (change! call compute)
-    (define path (target (strip-slashes (given-path call))))
+    (define path (target (given-path call)))
     (call-lock! call path)
     (let*-values ([(before) (file-bytes path)] [(after details) (compute path before)])
       (cond

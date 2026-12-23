@@ -36,8 +36,8 @@
 
   (define (create! engine session folder settings environment)
     (unless (stored-session-exists? (from engine) session)
-      (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
-      (let ([registry (registry-at engine folder)])
+      (let* ([folder (plain-path folder)] [registry (registry-at engine folder)])
+        (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
         (save! (engine-store engine) session 0
           (append
             (list

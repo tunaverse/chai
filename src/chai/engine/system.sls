@@ -1,6 +1,6 @@
 (library (chai engine system)
   (export random-id seconds-now milliseconds-now monotonic-milliseconds pause! deadline-after
-    boot-id lock-file! absolute-path? path-join ensure-folder! remove-tree! sync-folder!)
+    boot-id lock-file! absolute-path? plain-path path-join ensure-folder! remove-tree! sync-folder!)
   (import (chezscheme) (host))
 
   (define c-getentropy
@@ -70,6 +70,26 @@
   ;; Chez's own is true of "~/x", which the system takes for a relative one.
   (define (absolute-path? path)
     (and (string? path) (> (string-length path) 0) (char=? (string-ref path 0) #\/)))
+
+  (define (components path)
+    (let loop ([i 0] [from 0] [found '()])
+      (define (with) (if (= from i) found (cons (substring path from i) found)))
+      (cond
+        [(= i (string-length path)) (reverse (with))]
+        [(char=? (string-ref path i) #\/) (loop (+ i 1) (+ i 1) (with))]
+        [else (loop (+ i 1) from found)])))
+
+  ;; Without . and .. and doubled or last slashes.
+  (define (plain-path path)
+    (let loop ([rest (components path)] [kept '()])
+      (cond
+        [(null? rest)
+         (if (null? kept)
+             "/"
+             (apply string-append (map (lambda (c) (string-append "/" c)) (reverse kept))))]
+        [(string=? (car rest) ".") (loop (cdr rest) kept)]
+        [(string=? (car rest) "..") (loop (cdr rest) (if (null? kept) '() (cdr kept)))]
+        [else (loop (cdr rest) (cons (car rest) kept))])))
 
   (define (path-join first . rest)
     (fold-left (lambda (whole part) (string-append whole "/" part)) first rest))

@@ -2,12 +2,12 @@
 ;;; is Git's own folder.
 (library (chai tools search)
   (export grep-tool find-tool ls-tool)
-  (import (except (chezscheme) process) (process) (host) (chai plugin) (chai paths))
+  (import (except (chezscheme) process) (process) (host) (chai plugin) (chai paths) (chai rules))
 
   (define (place call)
     (let ([path (or (call-argument call "path") "")])
       (unless (string? path) (error 'path "path must be a string"))
-      (let ([path (plain-path (expanded-path path (call-folder call) (home-of (call-environment call))))])
+      (let ([path (path-for call path)])
         (unless (file-exists? path) (error 'path "there is no such file or folder" path))
         path)))
 
@@ -93,19 +93,33 @@
     (define limit (count call "limit" 100))
     (define glob (call-argument call "glob"))
     (define folder (if folder? path (path-parent path)))
-    (define-values (status bytes)
-      (apply run-git call (environment-in call folder) folder
-        (append (list "grep" "--no-index" "--exclude-standard" "-I" "-n" "--no-column" "--full-name" (if (call-argument call "literal") "-F" "-E"))
+    (define environment (environment-in call folder))
+    (define forbidden? (kept-from call))
+    ;; HOW is what to print, and WITHOUT the names of files to leave out.
+    (define (search how without)
+      (apply run-git call environment folder
+        (append (list "grep" "--no-index" "--exclude-standard" "-I" "--full-name" (if (call-argument call "literal") "-F" "-E"))
           (if (call-argument call "ignore-case") '("-i") '())
-          (if (call-argument call "context") (list "-C" (number->string (count call "context" 1))) '())
+          how
           (list "-e" (text call "pattern") "--"
             (cond
               [(not folder?) (string-append ":(literal)" (path-last path))]
               [(not glob) "."]
-              [else (string-append ":(glob)" (if (about-names? (text call "glob")) "**/" "") glob)])))))
+              [else (string-append ":(glob)" (if (about-names? (text call "glob")) "**/" "") glob)]))
+          (map (lambda (name) (string-append ":(exclude,literal)" name)) without))))
+    (define (names-of-forbidden)
+      (let-values ([(status bytes) (search '("-l" "-z") '())])
+        (when (>= (bytevector-length bytes) most-output) (error 'grep "too many files match, so look in fewer"))
+        (if (= status 0) (filter (lambda (name) (forbidden? (in-folder folder name))) (split (decoded bytes) #\nul)) '())))
+    ;; Said whether one matches or not, or it would tell what is in them.
+    (define (told text) (if forbidden? (string-append text "\n[Files that a rule keeps from you are left out.]") text))
+    (define-values (status bytes)
+      (search
+        (append '("-n" "--no-column") (if (call-argument call "context") (list "-C" (number->string (count call "context" 1))) '()))
+        (if forbidden? (names-of-forbidden) '())))
     (cond
-      [(= status 0) (done (shown (map shortened (split (decoded bytes) #\newline)) limit "lines"))]
-      [(= status 1) (done "Nothing matches.")]
+      [(= status 0) (done (told (shown (map shortened (split (decoded bytes) #\newline)) limit "lines")))]
+      [(= status 1) (done (told "Nothing matches."))]
       [else (failed "The pattern is not a regular expression that grep -E knows. With literal it is taken as it stands.")]))
 
   ;;; ---------------------------------------------------------------- find

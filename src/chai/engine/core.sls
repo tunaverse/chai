@@ -67,7 +67,7 @@
       (call-with-registry all
         (lambda ()
           (guard (c [(not (session-gone? c)) (refuse 'refused (condition-text c))])
-            (apply append (map (lambda (source) (source folder)) (reverse (registered-sources all))))))))
+            (apply append (map (lambda (source) (source (plain-path folder))) (reverse (registered-sources all))))))))
     (if (null? found) all (make-registry #f #f (append found (list all)) engine)))
   (define (registry-of engine state) (registry-at engine (state-folder state)))
   ;; For what only shows a session, which must not fail with it.

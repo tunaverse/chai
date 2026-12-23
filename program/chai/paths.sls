@@ -1,6 +1,6 @@
 (library (chai paths)
-  (export home-of expanded-path plain-path real-path folders-to in-folder within? make-folder! file-stamp)
-  (import (chezscheme) (host) (chai plugin))
+  (export home-of path-for expanded-path plain-path real-path folders-to in-folder within? make-folder! file-stamp)
+  (import (chezscheme) (host) (chai plugin) (only (chai engine system) plain-path))
 
   ;; As the session's commands would find it.
   (define (home-of environment)
@@ -20,25 +20,10 @@
        (string-append home (substring path 1 n))]
       [else (in-folder folder path)]))
 
-  (define (components path)
-    (let loop ([i 0] [from 0] [found '()])
-      (define (with) (if (= from i) found (cons (substring path from i) found)))
-      (cond
-        [(= i (string-length path)) (reverse (with))]
-        [(char=? (string-ref path i) #\/) (loop (+ i 1) (+ i 1) (with))]
-        [else (loop (+ i 1) from found)])))
-
-  ;; Without . and .. and doubled or last slashes.
-  (define (plain-path path)
-    (let loop ([rest (components path)] [kept '()])
-      (cond
-        [(null? rest)
-         (if (null? kept)
-             "/"
-             (apply string-append (map (lambda (c) (string-append "/" c)) (reverse kept))))]
-        [(string=? (car rest) ".") (loop (cdr rest) kept)]
-        [(string=? (car rest) "..") (loop (cdr rest) (if (null? kept) '() (cdr kept)))]
-        [else (loop (cdr rest) (cons (car rest) kept))])))
+  ;; What CALL means by GIVEN, for whoever judges it and whoever opens it: the
+  ;; system would follow a link before the .. after it.
+  (define (path-for call given)
+    (plain-path (expanded-path given (call-folder call) (home-of (call-environment call)))))
 
   ;; The file behind any links, or where it would be made.
   (define (real-path path)

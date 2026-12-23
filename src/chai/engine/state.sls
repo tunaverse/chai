@@ -35,7 +35,7 @@
     work-name work-call work-tool work-child
     news-work news-about news-id state-news untold waking-news? work->json
     tool-named)
-  (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine records))
+  (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine records) (only (chai engine system) plain-path))
 
   ;; A record type whose instances are changed by copying them:
   ;; (NAME-with object [field value] ...). The fields of blank-NAME are #f.
@@ -237,7 +237,8 @@
         (let ([first (find starts? (state-pending s))]) (if first (own-settings first) '()))))
   (define (state-setting s name) (or (json-ref (turn-settings s) name) (session-setting s name)))
 
-  (define (state-folder s) (or (session-setting s "folder") (json-ref (state-created s) "folder")))
+  ;; Plain, or one that is trusted could be named on the way to another.
+  (define (state-folder s) (plain-path (or (session-setting s "folder") (json-ref (state-created s) "folder"))))
 
   (define (misfit what . irritants) (apply refuse 'out-of-date what irritants))
 

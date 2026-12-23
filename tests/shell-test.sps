@@ -21,6 +21,24 @@
       "diff <(a) <(b)" "case x in y) a;; esac" "[[ a && b ]]" "((x))" "echo 'open" "cat <<X\n$(git push)\nX" "cat <<X\nno end"
       "a=(1 2)" "f() { a; }" ". ./x" "echo $'a'" "find . | xargs sh")))
 
+(test "what a line does besides its commands is a part of it, for which no pattern stands"
+  (for-each
+    (lambda (line expected)
+      (check-equal? expected (map (lambda (p) (list (part-text p) (part-pattern p) (part-fixed? p))) (command-parts line))))
+    '("{ echo a; } > f" "echo a; > f" "(echo a) >> f" "for x in a; do echo a; done > f" "if a; then b; fi > f" "PATH=/x; git status" "export PATH=/x" "{ echo a; } 2>&1")
+    '((("echo a" "echo *" #f) ("} > f" #f #t)) (("echo a" "echo *" #f) ("> f" #f #t)) (("echo a" "echo *" #f) (">> f" #f #t))
+      (("echo a" "echo *" #f) ("done > f" #f #t)) (("a" "a *" #f) ("b" "b *" #f) ("fi > f" #f #t))
+      (("PATH=/x" #f #t) ("git status" "git status *" #f)) (("export PATH=/x" "export PATH=/x" #f)) (("echo a" "echo *" #f)))))
+
+(test "what bash makes of a line before it looks for the command is not split either"
+  (for-each
+    (lambda (line) (check-equal? #f (parts line)))
+    '("{git,push,origin}" "time -p git push" "a[0]=1 git push" "{fd}>/dev/null git push" "gi? push" "gi[t] push" "bash <<< 'git push'" "echo 'git push' | sh"
+      "bash -s x < f" "bash /dev/stdin < f" "trap 'git push' EXIT" "builtin trap 'git push' EXIT" "sudo /bin/sh -c 'git push'" "cat <<E\nE\\\n\nx\nE"
+      "cat <<EOF\nE\\\nOF\ngit push\nEOF" "echo \"$\\\n(git push)\""))
+  (check (read-as? "X+=1 git push" "git push"))
+  (check-equal? '(("[ -f x ]" "bash x.sh" "time a")) (list (append (parts "[ -f x ]") (parts "bash x.sh") (map (lambda (p) (string-append "time " p)) (parts "time a"))))))
+
 (test "a command is also read without what stands before it"
   (for-each
     (lambda (line) (check (read-as? line "git push")))

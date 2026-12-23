@@ -40,6 +40,10 @@
          [("not-run") (error 'judged "it was not judged" r)]
          [else '(allow #f)]))]))
 
+(define (sh text . arguments) (system (apply format text arguments)))
+(define (put-in folder name text) (put! (path-join (work-folder-of folder) name) text))
+(define (text-in folder name) (call-with-input-file (path-join (work-folder-of folder) name) get-string-all))
+
 (define-syntax check-judged
   (syntax-rules ()
     [(_ add settings call kind said)
@@ -66,7 +70,21 @@
   (check-judged (mine '()) '((mode . ask) (rules (bash "echo *" allow))) (bash "echo a; echo b") 'allow #f)
   (check-judged (mine '()) '((mode . ask) (rules (bash "echo *" allow))) (bash "echo a > b") 'ask #f)
   (check-judged (mine '()) '((mode . ask) (rules (bash "echo *" allow))) (bash "echo $(rm -r x)") 'ask #f)
-  (check-judged (mine '()) '((mode . ask) (rules (bash "echo *" allow))) (bash "echo a; rm b") 'ask "bash rm b"))
+  (check-judged (mine '()) '((mode . ask) (rules (bash "echo *" allow))) (bash "echo a; rm b") 'ask "bash echo a; rm b\nOf this, what needs your yes:\n  rm b"))
+
+(test "a yes for a command covers neither a file that its group writes to nor a variable set before it"
+  (define echo '((mode . ask) (rules (bash "echo *" allow) (bash "git status *" allow))))
+  (check-judged (mine '()) echo (bash "{ echo evil; } > f") 'ask "bash { echo evil; } > f\nOf this, what needs your yes:\n  } > f")
+  (check-judged (mine '()) echo (bash "echo a; > f") 'ask #f)
+  (check-judged (mine '()) echo (bash "PATH=/x; git status") 'ask "PATH=/x")
+  (check-judged (mine '()) echo (bash "echo a; git status") 'allow #f)
+  (check-judged (mine '()) echo (bash "for f in ~/*; do rm \"$f\"; done") 'ask "bash for f in ~/*; do rm \"$f\"; done"))
+
+(test "a line that bash would change itself asks where a command is forbidden"
+  (for-each
+    (lambda (line) (check-judged (mine '((bash "git push*" deny))) '() (bash line) 'ask #f))
+    '("{git,push,origin}" "time -p git push" "{fd}>/dev/null git push" "gi? push" "bash <<< 'git push'" "trap 'git push' EXIT" "cat <<EOF\nE\\\nOF\ngit push\nEOF"))
+  (check-judged (mine '((bash "git push*" deny))) '() (bash "X+=1 git push") 'deny #f))
 
 (test "a rule is about paths as they are, from ~, or from the session's folder, and sees through links"
   (check-judged (mine '((edit "sub/*" deny))) '() (edit "sub/a/b") 'deny #f)
@@ -93,6 +111,30 @@
           (list (list 'edit "./*" 'allow)))
         '(deny allow allow ask)))
     (remove-folder folder)))
+
+(test "a .. after a link leads where the rules think it does"
+  (define calls
+    '((call "read" ("path" . "link/../../key")) (call "write" ("path" . "link/../../target") ("content" . "evil"))
+      (call "edit" ("path" . "link/../../target") ("old" . "kept") ("new" . "evil"))))
+  (define (try! settings)
+    (let ([folder (new-folder)])
+      (define (secret name) (path-join folder "secret" name))
+      (put! (secret "key") "the key")
+      (put! (secret "target") "kept")
+      (put! (secret "deep/er/x") "")
+      (sh "ln -s '~a' '~a/link'" (secret "deep/er") (work-folder-of folder))
+      (call-with-engine folder
+        (program-plugins folder (make-script (list (list "go" calls "end")))
+          (lambda () (mine (map (lambda (action) (list action (secret "*") 'deny)) '(read edit)))))
+        (lambda (engine)
+          (let ([s (create-session! engine (work-folder-of folder) settings)])
+            (send! engine s "go")
+            (wait engine s)
+            (check (not (exists (lambda (r) (contains? (caddr r) "the key")) (results engine s))))
+            (check-equal? "kept" (call-with-input-file (secret "target") get-string-all)))))
+      (remove-folder folder)))
+  (try! '())
+  (try! '((mode . ask) (rules (edit "./*" allow)))))
 
 (test "a mode decides where no rule matches, and what it forbids no rule allows"
   (check-judged (mine '()) '() (bash "ls") 'allow #f)
@@ -190,6 +232,20 @@
       (check-equal? 'waiting (wait engine s))
       (check (contains? (get (only-request engine s) "text") "make all")))))
 
+(test "always keeps a file valid whose last line nothing can be added to"
+  (for-each
+    (lambda (form)
+      (with-calls (engine s folder) (void) '((mode . ask)) ((bash "make all"))
+        (let ([before (format form (work-folder-of folder))])
+          (put! (allowed-file folder) before)
+          (answer! engine s (get (only-request engine s) "id") 'allow '((scope . always)))
+          (check-equal? 'idle (wait engine s))
+          (check-equal? (format "~a\"~a\":\n  \"bash make all *\": allow\n" before (work-folder-of folder)) (allowed-text folder))
+          (let ([other (create-session! engine (work-folder-of folder) '((mode . ask)))])
+            (send! engine other "go")
+            (check-equal? 'idle (wait engine other))))))
+    '("\"~a\": { \"bash ls *\": allow }\n" "\"~a\": {}\n" "\"~a\": { \"bash ls *\": allow,\n  \"bash cat *\": allow }\n")))
+
 (test "an answer that cannot be written down is not taken"
   (with-calls (engine s folder) (void) '((mode . ask)) ((bash "make all"))
     (put! (home-of-test folder) "no folder")
@@ -200,12 +256,42 @@
 ;;; ---------------------------------------------------------------- children
 
 (define (child-lines . calls) `(("parent" ((call "subagent" ("task" . "child"))) "end") ("child" ,calls "found")))
-(test "a yes for longer covers edits in each folder that belongs to the work, and beside them that folder alone"
+(test "a yes for longer covers edits in each folder that belongs to the work, and beside them that file alone"
   (with-calls (engine s folder) (void) '((mode . ask) (folders "/var/tmp/shared"))
     ((edit "/var/tmp/shared/deep/a.txt") (edit "sub/b.txt") (edit "/var/tmp/other/c.txt"))
     (eventually "all ask" (lambda () (= 3 (length (requests engine s)))))
-    (check-equal? (sort string<? (list "/var/tmp/other/*" "/var/tmp/shared/*" (path-join (work-folder-of folder) "*")))
+    (check-equal? (sort string<? (list "/var/tmp/other/c.txt" "/var/tmp/shared/*" (path-join (work-folder-of folder) "*")))
       (sort string<? (map (lambda (r) (vector-ref (get r "patterns") 0)) (requests engine s))))))
+
+(test "no pattern and no answer for longer covers a change to what Chai runs"
+  (define init (edit ".chai/init.ss"))
+  (define changes "This can change what Chai runs")
+  (check-judged (mine '()) '((mode . ask) (rules (edit allow) (edit "./*" allow))) init 'ask changes)
+  (check-judged (mine '()) '((mode . ask) (rules (edit ".chai/init.ss" allow))) init 'allow #f)
+  (check-judged (mine '()) '((mode . ask)) '(call "read" ("path" . ".chai/init.ss")) 'allow #f)
+  (with-calls (engine s folder) (void) '((mode . ask)) ((edit "a.txt") init)
+    (eventually "both ask" (lambda () (= 2 (length (requests engine s)))))
+    (let ([a (find (lambda (r) (contains? (get r "text") "a.txt")) (requests engine s))])
+      (answer! engine s (get a "id") 'allow '((scope . session))))
+    (let ([request (only-request engine s)])
+      (check-equal? '(#f #f #f) (map (lambda (name) (get request name)) '("resources" "patterns" "proposed")))
+      (check-equal? 'out-of-date (call-refused (lambda () (answer! engine s (get request "id") 'allow '((scope . session))))))
+      (answer! engine s (get request "id") 'allow))
+    (check-equal? 'idle (wait engine s))
+    (send! engine s "more")
+    (wait engine s)
+    (check (contains? (get (only-request engine s) "text") ".chai/init.ss")))
+  (let ([folder (new-folder)])
+    (put! (path-join folder "home/.config/chai/x") "")
+    (sh "ln -s '~a/home/.config/chai' '~a/settings'" folder (work-folder-of folder))
+    (call-with-engine folder
+      (program-plugins folder (make-script (list (list "go" (list (edit "settings/init.ss")) "end"))) void)
+      (lambda (engine)
+        (let ([s (create-session! engine (work-folder-of folder) '((mode . ask) (rules (edit "*" allow))))])
+          (send! engine s "go")
+          (wait engine s)
+          (check (contains? (get (only-request engine s) "text") changes)))))
+    (remove-folder folder)))
 
 (define-syntax with-child
   (syntax-rules ()
@@ -241,3 +327,24 @@
 
 (test "a subagent is judged as such by its agent's name"
   (check-judged (mine '((subagent "explore" deny))) '() '(call "subagent" ("task" . "x") ("agent" . "explore")) 'deny "subagent explore"))
+
+(test "grep does not show what a rule keeps from the agent, and says so whether that matches or not"
+  (define (greps rules settings pattern)
+    (let ([folder (new-folder)] [script (make-script `(("go" ((call "grep" ("pattern" . ,pattern) ("context" . 1))) "end")))])
+      (put-in folder ".env" "KEY=1\n")
+      (put-in folder "sub/b.env" "KEY=2\n")
+      (put-in folder "a.txt" "KEY=3\n")
+      (let ([text
+             (call-with-engine folder (program-plugins folder script (lambda () (mine rules)))
+               (lambda (engine)
+                 (let ([s (create-session! engine (work-folder-of folder) (cons '(tools "grep") settings))])
+                   (say engine s "go")
+                   (caddr (car (results engine s))))))])
+        (remove-folder folder)
+        text)))
+  (define left-out "\n[Files that a rule keeps from you are left out.]")
+  (check-equal? (string-append "a.txt:1:KEY=3\n" left-out) (greps '((read "*.env" deny)) '() "KEY"))
+  (check-equal? (string-append "a.txt:1:KEY=3\n" left-out) (greps '((read "*.env" ask)) '() "KEY"))
+  (check-equal? (string-append "Nothing matches." left-out) (greps '((read "*.env" deny)) '() "KEY=[12]"))
+  (check-equal? (string-append "Nothing matches." left-out) (greps '((read "*.env" deny)) '() "none"))
+  (check-equal? ".env:1:KEY=1\n--\na.txt:1:KEY=3\n--\nsub/b.env:1:KEY=2\n" (greps '((edit "*" deny) (read "*" allow)) '() "KEY")))

@@ -2,7 +2,7 @@
 ;;; what the user answered for longer, and the file that keeps his answers for
 ;;; always.
 (library (chai rules)
-  (export add-rules! named-rules)
+  (export add-rules! named-rules kept-from)
   (import (chezscheme) (host) (chai plugin) (chai front-matter) (chai paths) (chai shell))
 
   ;; NAMED: what a head or a rules file has, "ACTION PATTERN" with allow, ask
@@ -26,8 +26,14 @@
   ;; hit? and covered? take a rule's pattern and the folder where relative ones
   ;; begin. hit? is for rules that forbid or ask, and is true of any way to
   ;; read the subject; covered? is for those that let through, and must be
-  ;; sure. clear? is false of a command that cannot be split.
-  (define-record-type subject (nongenerative) (sealed #t) (fields action text pattern clear? hit? covered?))
+  ;; sure. whole: the line that a command is part of, or #f. clear? is false of
+  ;; a command that cannot be split. guarded?: whether each change is a
+  ;; question of its own.
+  (define-record-type subject (nongenerative) (sealed #t)
+    (fields action text whole pattern clear? guarded? hit? covered?))
+
+  (define (star-in text)
+    (let loop ([i 0]) (cond [(= i (string-length text)) #f] [(char=? (string-ref text i) #\*) i] [else (loop (+ i 1))])))
 
   (define (ends-with? text end)
     (let ([n (string-length text)] [m (string-length end)])
@@ -44,23 +50,33 @@
         (if (part-fixed? part)
             (or (string=? pattern "*") (string=? pattern (part-text part)))
             (exists (lambda (text) (command-matches? pattern text)) (list-head (part-readings part) 2))))
-      (make-subject action (part-text part) (part-pattern part) #t
+      (make-subject action (part-text part) text (part-pattern part) #t #f
         (lambda (pattern folder) (exists (lambda (text) (command-matches? pattern text)) (part-readings part)))
         covered?))
     (cond
       [(command-parts text) => (lambda (parts) (map subject-of parts))]
       [else
        (list
-         (make-subject action text #f #f (lambda (pattern folder) (command-matches? pattern text))
+         (make-subject action text text #f #f #f (lambda (pattern folder) (command-matches? pattern text))
            (lambda (pattern folder) (or (string=? pattern "*") (string=? pattern text)))))]))
 
-  ;; OTHERS are the folders that belong to the session's work besides its own.
-  (define (path-subject action given session-folder others home)
-    (define path (plain-path (expanded-path given session-folder home)))
+  ;; What changes one of these can change what Chai runs, or lets run.
+  (define (of-chai? path settings-folder)
+    (or (within? path settings-folder) (exists (lambda (f) (string=? (path-last f) ".chai")) (folders-to path))))
+
+  ;; A yes for longer covers the folder of the work that the path is in, and
+  ;; outside of those the path alone.
+  (define (path-subject call action given settings-folder)
+    (define path (path-for call given))
+    (define home (home-of (call-environment call)))
+    (define others (map plain-path (texts (session-setting (call-session call) 'folders))))
     (define real (real-path path))
     (define readings (if (string=? path real) (list path) (list path real)))
-    (define (star-in pattern)
-      (let loop ([i 0]) (cond [(= i (string-length pattern)) #f] [(char=? (string-ref pattern i) #\*) i] [else (loop (+ i 1))])))
+    (define guarded?
+      (and (not (call-trait call 'reads-only)) (exists (lambda (path) (of-chai? path settings-folder)) readings)))
+    (define pattern
+      (let ([folder (find (lambda (folder) (within? path folder)) (cons (call-folder call) others))])
+        (and (not guarded?) (not (star-in (or folder path))) (if folder (in-folder folder "*") path))))
     ;; The folder that a pattern begins with can be a link too.
     (define (forms pattern folder)
       (define whole (expanded-path pattern folder home))
@@ -75,66 +91,70 @@
     (define (one-of? patterns)
       (lambda (path)
         (exists (lambda (pattern) (or (matches? pattern path) (matches? pattern (string-append path "/")))) patterns)))
-    (make-subject action path
-      (in-folder (or (find (lambda (folder) (within? path folder)) (cons session-folder others)) (path-parent path)) "*") #t
+    (make-subject action path #f pattern #t guarded?
       (lambda (pattern folder) (exists (one-of? (forms pattern folder)) readings))
-      (lambda (pattern folder) (for-all (one-of? (forms pattern folder)) readings))))
+      (lambda (pattern folder)
+        (and (not (and guarded? (star-in pattern))) (for-all (one-of? (forms pattern folder)) readings)))))
 
   (define (name-subject action name)
     (define (same? pattern folder) (matches? pattern name))
-    (make-subject action name name #t same? same?))
+    (make-subject action name #f (if (string=? name "") "*" name) #t #f same? same?))
 
   (define (texts value)
     (cond [(string? value) (list value)] [(vector? value) (filter string? (vector->list value))] [else '()]))
 
-  (define (subjects-of call)
+  (define (action-of call)
+    (let ([touches (call-trait call 'touches)]) (if touches (json-ref touches "action") (call-name call))))
+
+  (define (subjects-of call settings-folder)
     (define touches (call-trait call 'touches))
-    (define home (home-of (call-environment call)))
-    (define others (map plain-path (texts (session-setting (call-session call) 'folders))))
     (define (each kind make)
       (apply append
         (map (lambda (argument) (make (texts (call-argument call argument))))
              (vector->list (or (json-ref touches kind) '#())))))
-    (define action (if touches (json-ref touches "action") (call-name call)))
+    (define action (action-of call))
     (define found
       (append
         (each "commands" (lambda (commands) (apply append (map (lambda (text) (command-subjects action text)) commands))))
         ;; Without a path a tool is about the session's folder.
         (each "paths"
           (lambda (paths)
-            (map (lambda (path) (path-subject action path (call-folder call) others home)) (if (null? paths) '("") paths))))
+            (map (lambda (path) (path-subject call action path settings-folder)) (if (null? paths) '("") paths))))
         (each "names" (lambda (names) (map (lambda (name) (name-subject action name)) names)))))
-    (if (null? found) (list (make-subject action "" "*" #t (lambda (p f) (matches? p "")) (lambda (p f) (matches? p "")))) found))
+    (if (null? found) (list (name-subject action "")) found))
 
   ;;; ---------------------------------------------------------------- judging
 
   ;; A rule's action is a tool's action or name, or change, for every tool that
   ;; does not say that it only reads.
-  (define (of-action? rule subject call)
+  (define (of-action? rule touched call)
     (let ([action (json-ref rule "action")])
-      (or (matches? action (subject-action subject)) (matches? action (call-name call))
+      (or (matches? action touched) (matches? action (call-name call))
           (and (string=? action "change") (not (call-trait call 'reads-only))))))
   (define (effect rule) (json-ref rule "effect"))
 
   (define (last-match rules folder subject call)
     (find
       (lambda (rule)
-        (and (of-action? rule subject call)
-             (let ([pattern (json-ref rule "pattern")])
-               (or (not pattern)
-                   ((if (string=? (effect rule) "allow") (subject-covered? subject) (subject-hit? subject)) pattern folder)))))
+        (and (of-action? rule (subject-action subject) call)
+             ((if (string=? (effect rule) "allow") (subject-covered? subject) (subject-hit? subject))
+              (or (json-ref rule "pattern") "*") folder)))
       (reverse rules)))
 
   ;; effect: allow, ask or deny. from: whose rule it is. by-mode?: whether only
   ;; the mode has it.
   (define-record-type saying (nongenerative) (sealed #t) (fields subject effect rule from by-mode?))
 
-  ;; All that has a say on SUBJECT in SESSION. Of a source only its last match
+  ;; What a session has to judge by; read once for all that a call touches.
+  (define-record-type standing (nongenerative) (sealed #t) (fields sources mode folder))
+  (define (standing-of session) (make-standing (session-rules session) (session-mode session) (session-folder session)))
+
+  ;; All that has a say on SUBJECT in a session. Of a source only its last match
   ;; counts; the defaults only where the user has none; and the mode only
   ;; where no rule matches, but for what it forbids.
-  (define (sayings session subject call)
+  (define (sayings standing subject call)
     (define (pattern-that-stops rule)
-      (and (of-action? rule subject call) (not (string=? (effect rule) "allow")) (json-ref rule "pattern")))
+      (and (of-action? rule (subject-action subject) call) (not (string=? (effect rule) "allow")) (json-ref rule "pattern")))
     (define by-rules
       (apply append
         (map (lambda (source)
@@ -144,16 +164,17 @@
                ;; Nothing tells whether a rule about commands is about this one.
                (define unsure (and (not (subject-clear? subject)) (find pattern-that-stops rules)))
                (append (if match (list (say (effect match) match)) '()) (if unsure (list (say "ask" unsure)) '())))
-             (session-rules session))))
+             (standing-sources standing))))
     (define users? (exists (lambda (s) (memq (car s) '(user session message))) by-rules))
     (define counting (map cdr (if users? (remp (lambda (s) (eq? (car s) 'default)) by-rules) by-rules)))
-    (define mode (session-mode session))
-    (define match
-      (and mode (last-match (vector->list (or (json-ref mode "rules") '#())) (session-folder session) subject call)))
+    (define mode (standing-mode standing))
+    (define match (and mode (last-match (mode-rules mode) (standing-folder standing) subject call)))
     (if (and match (or (null? counting) (string=? (effect match) "deny")))
         (append counting
           (list (make-saying subject (effect match) match (string-append "the mode " (json-ref mode "name")) #t)))
         counting))
+
+  (define (mode-rules mode) (vector->list (or (json-ref mode "rules") '#())))
 
   (define (session-line session)
     (let ([parent (session-parent session)]) (cons session (if parent (session-line parent) '()))))
@@ -161,7 +182,7 @@
   (define (answered? answers subject folder)
     (exists
       (lambda (answer)
-        (and (equal? (json-ref answer "action") (subject-action subject))
+        (and (not (subject-guarded? subject)) (equal? (json-ref answer "action") (subject-action subject))
              (or (member (subject-text subject) (texts (json-ref answer "resources")))
                  (exists (lambda (pattern) ((subject-covered? subject) pattern folder)) (texts (json-ref answer "patterns"))))))
       answers))
@@ -179,16 +200,17 @@
 
   ;; #f when nothing is said of it. A session that another one's call began
   ;; has all that stops that one, as it is now.
-  (define (judged call)
+  (define (judged call settings-folder)
     (define session (call-session call))
     (define line (session-line session))
+    (define standings (map standing-of line))
     (define answers (apply append (map session-answers line)))
     (define unknown-mode
-      (find (lambda (mode) (and mode (not (json-ref mode "rules")))) (map session-mode line)))
+      (find (lambda (mode) (and mode (not (json-ref mode "rules")))) (map standing-mode standings)))
     (define all
       (apply append
-        (map (lambda (subject) (apply append (map (lambda (session) (sayings session subject call)) line)))
-             (subjects-of call))))
+        (map (lambda (subject) (apply append (map (lambda (standing) (sayings standing subject call)) standings)))
+             (subjects-of call settings-folder))))
     (define (those wanted) (filter (lambda (s) (string=? (saying-effect s) wanted)) all))
     (define denied (those "deny"))
     (define asking
@@ -202,6 +224,26 @@
       [(pair? allowed) (allowed-by (rule-record (car allowed)))]
       [else #f]))
 
+  ;; What tells of a file that it may not be shown by CALL, which reads all in
+  ;; a folder: a rule forbids it, or would ask first. #f when no rule does.
+  (define (kept-from call)
+    (define line (session-line (call-session call)))
+    (define standings (map standing-of line))
+    (define answers (apply append (map session-answers line)))
+    (define action (action-of call))
+    (define (stops? rule) (and (of-action? rule action call) (not (string=? (effect rule) "allow"))))
+    (define (any-stops? standing)
+      (or (exists (lambda (source) (exists stops? (cdddr source))) (standing-sources standing))
+          (and (standing-mode standing) (exists stops? (mode-rules (standing-mode standing))))))
+    (and (exists any-stops? standings)
+         (lambda (path)
+           (define subject (path-subject call action path "/"))
+           (exists
+             (lambda (s)
+               (or (string=? (saying-effect s) "deny")
+                   (and (string=? (saying-effect s) "ask") (not (answered? answers subject (call-folder call))))))
+             (apply append (map (lambda (standing) (sayings standing subject call)) standings))))))
+
   (define (refusal s)
     (define what (described (saying-subject s)))
     (if (saying-by-mode? s)
@@ -211,21 +253,41 @@
   (define (capital text)
     (string-append (string (char-upcase (string-ref text 0))) (substring text 1 (string-length text))))
 
+  ;; What is asked about: a line whole, as its parts do not say how they are
+  ;; joined, and then those of them that need the yes.
+  (define (asked-about subjects)
+    (define (in-line whole) (filter (lambda (s) (equal? (subject-whole s) whole)) subjects))
+    (define (line-text whole)
+      (define parts (in-line whole))
+      (string-append (subject-action (car parts)) " " whole
+        (if (= (length parts) (length (or (command-parts whole) parts)))
+            ""
+            (apply string-append "\nOf this, what needs your yes:" (map (lambda (s) (string-append "\n  " (subject-text s))) parts)))))
+    (define texts
+      (append (map line-text (distinct (filter values (map subject-whole subjects))))
+        (map described (remp subject-whole subjects))))
+    (fold-left (lambda (all text) (string-append all "\n" text)) (car texts) (cdr texts)))
+
   ;; BY-RULE is what a rule says that asks, or #f when only the mode does.
   ;; Always is offered only then, as a rule saved could not lift the other.
   (define (question call subjects by-rule)
     (define patterns (map subject-pattern subjects))
     (define action (subject-action (car subjects)))
+    (define guarded? (exists subject-guarded? subjects))
     (define (the-rule pattern) (list (cons "action" action) (cons "pattern" pattern) (cons "effect" "allow")))
     (ask
-      (apply string-append (described (car subjects))
-        (append (map (lambda (s) (string-append "\n" (described s))) (cdr subjects))
-          (if by-rule
-              (list (format "\nThe rule \"~a\" of ~a asks about this." (rule-text (saying-rule by-rule)) (saying-from by-rule)))
-              '())))
+      (string-append (asked-about subjects)
+        (if by-rule
+            (format "\nThe rule \"~a\" of ~a asks about this." (rule-text (saying-rule by-rule)) (saying-from by-rule))
+            "")
+        (if guarded? "\nThis can change what Chai runs, or lets run, so each such change is asked about." ""))
       (append
-        (list (cons "action" action) (cons "resources" (list->vector (remove "" (map subject-text subjects))))
-          (cons "patterns" (list->vector (distinct (filter values patterns)))))
+        (list (cons "action" action))
+        ;; Without these an answer can only be for once.
+        (if guarded?
+            '()
+            (list (cons "resources" (list->vector (remove "" (map subject-text subjects))))
+              (cons "patterns" (list->vector (distinct (filter values patterns))))))
         (if by-rule (list (cons "rule" (rule-record by-rule))) '())
         (if (and (not by-rule) (for-all values patterns))
             (list
@@ -243,9 +305,9 @@
 
   ;;; ---------------------------------------------------------------- answers for always
 
-  ;; Its folders with their rules, each (FOLDER NAMED ...), as the file has
-  ;; them.
-  (define (read-allowed path)
+  ;; The folders with their rules in the TEXT of such a file, each (FOLDER NAMED
+  ;; ...), as it has them.
+  (define (allowed-in text)
     (define (numbered text)
       (call-with-port (open-input-string text)
         (lambda (in)
@@ -256,7 +318,8 @@
            (let ([rules (entry-value (cdr entry))])
              (unless (list? rules) (error #f (format "~a has no rules" (car entry))))
              (cons (car entry) rules)))
-         (named-entries (numbered (file-text path)) wrong)))
+         (named-entries (numbered text) wrong)))
+  (define (read-allowed path) (allowed-in (file-text path)))
 
   ;; Gives, for a session's folder, the rules that hold there.
   (define (allowed-source path home)
@@ -306,7 +369,8 @@
   (define heading "# What you answered \"always\" to, by project. You can change this file.\n")
 
   ;; Adds the rules that are not there yet, and leaves the rest of the file as
-  ;; its user wrote it.
+  ;; its user wrote it. What he wrote last can be a form that no line can be
+  ;; added to, so the new text is read back before it is kept.
   (define (save-allowed! path home proposed)
     (define folder (json-ref proposed "folder"))
     (define text (if (file-exists? path) (file-text path) heading))
@@ -317,12 +381,19 @@
     (define new
       (remp (lambda (rule) (equal? (assoc (rule-text rule) there) (cons (rule-text rule) "allow")))
         (vector->list (json-ref proposed "rules"))))
+    (define (one-by-one entries)
+      (apply append (map (lambda (entry) (map (lambda (rule) (cons (folder-of entry) rule)) (cdr entry))) entries)))
+    (define wanted (append (one-by-one entries) (map (lambda (rule) (cons* folder (rule-text rule) "allow")) new)))
+    (define (with-new heading)
+      (apply string-append text (if (or (string=? text "") (ends-with? text "\n")) "" "\n") heading
+        (map (lambda (rule) (string-append "  " (quoted (rule-text rule)) ": allow\n")) new)))
+    (define (right? text) (guard (c [#t #f]) (equal? (one-by-one (allowed-in text)) wanted)))
     (unless (null? new)
-      (make-folder! (path-parent path))
-      (write-file! path
-        (apply string-append text (if (or (string=? text "") (ends-with? text "\n")) "" "\n")
-          (if last-there? "" (string-append (quoted folder) ":\n"))
-          (map (lambda (rule) (string-append "  " (quoted (rule-text rule)) ": allow\n")) new)))))
+      (let ([right
+             (find right? (append (if last-there? (list (with-new "")) '()) (list (with-new (string-append (quoted folder) ":\n")))))])
+        (unless right (error #f (format "nothing can be added to ~a as it is" path)))
+        (make-folder! (path-parent path))
+        (write-file! path right))))
 
   ;;; ---------------------------------------------------------------- the plugin
 
@@ -332,7 +403,7 @@
     (for-each
       (lambda (other)
         (when (and (equal? (json-ref other "kind") "approval") (not (equal? (json-ref other "id") (json-ref request "id")))
-                   (equal? (json-ref other "action") (json-ref request "action"))
+                   (equal? (json-ref other "action") (json-ref request "action")) (json-ref other "resources")
                    (or (string=? scope "session") (not (json-ref other "rule")))
                    (or (equal? (all "resources" other) (all "resources" request))
                        (and (= (length (all "patterns" other)) (length (all "resources" other)))
@@ -362,5 +433,5 @@
       (lambda (session names)
         (let ([without (apply append (map (lambda (s) (texts (json-ref (or (session-mode s) '()) "without-tools"))) (session-line session)))])
           (remp (lambda (name) (exists (lambda (pattern) (matches? pattern name)) without)) names))))
-    (register-hook! 'call "rules" (lambda (call verdict) (judged call)))
+    (register-hook! 'call "rules" (lambda (call verdict) (judged call (path-parent path))))
     (register-hook! 'answer "rules" (hear-answer path home))))

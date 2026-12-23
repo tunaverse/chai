@@ -5,9 +5,9 @@
 
   ;; readings: the ways to read the command for a rule that forbids it or asks
   ;; about it, the text first. fixed?: whether it does more than its words
-  ;; say, as writing to a file does, so that a pattern which lets other words
-  ;; through does not stand for it. pattern: what stands for commands like
-  ;; it, or #f.
+  ;; say, as writing to a file does, or setting a variable such as PATH for
+  ;; what follows, so that a pattern which lets other words through does not
+  ;; stand for it. pattern: what stands for commands like it, or #f.
   (define-record-type part (nongenerative) (sealed #t) (fields text readings fixed? pattern))
 
   ;; Tokens: (word RAW PLAIN START END), (end-of-command START END),
@@ -44,13 +44,17 @@
            (let quoted ([i (+ i 1)] [plain plain])
              (define c (at i))
              (cond
-               [(or (not c) (char=? c #\`) (and (char=? c #\$) (eqv? (at (+ i 1)) #\())) (give-up)]
+               ;; Bash takes a \ and the newline after it out first, so what
+               ;; follows can belong to the $.
+               [(or (not c) (char=? c #\`) (and (char=? c #\$) (memv (at (+ i 1)) '(#\( #\\)))) (give-up)]
                [(char=? c #\") (loop (+ i 1) plain #t)]
                [(and (char=? c #\\) (memv (at (+ i 1)) '(#\$ #\` #\" #\\ #\newline)))
                 (quoted (+ i 2) (if (char=? (at (+ i 1)) #\newline) plain (cons (at (+ i 1)) plain)))]
                [else (quoted (+ i 1) (cons c plain))]))]
           [else (loop (+ i 1) (cons c plain) quoted?)])))
     (define (line-end i) (let loop ([i i]) (if (or (not (at i)) (char=? (at i) #\newline)) i (loop (+ i 1)))))
+    (define (continued? line)
+      (let ([n (string-length line)]) (and (> n 0) (char=? (string-ref line (- n 1)) #\\))))
     (define (without-tabs line)
       (if (and (> (string-length line) 0) (char=? (string-ref line 0) #\tab))
           (without-tabs (substring line 1 (string-length line)))
@@ -65,6 +69,8 @@
                [line (if tabs? (without-tabs line) line)])
           (cond
             [(string=? line end) (min n (+ to 1))]
+            ;; Bash joins it with the next, which can make the end or hide it.
+            [(and (not quoted?) (continued? line)) (give-up)]
             [(and (not quoted?)
                   (let loop ([j i]) (and (< j to) (or (char=? (at j) #\`) (looking-at? j "$(") (loop (+ j 1))))))
              (give-up)]
@@ -104,8 +110,10 @@
   ;; What bash reads as its own where a command could stand.
   (define before-a-command '("if" "then" "elif" "else" "while" "until" "do" "!" "{" "time"))
   (define no-command '("done" "fi" "}" "for" "select"))
-  (define not-read '("case" "esac" "function" "coproc" "[[" "eval" "source" "."))
+  (define not-read '("case" "esac" "function" "coproc" "[[" "eval" "source" "." "trap" "alias"))
   (define shells '("sh" "bash" "zsh" "dash" "ksh" "fish"))
+  ;; What changes how later commands run.
+  (define declarers '("export" "declare" "typeset" "readonly"))
   ;; What runs the command that its arguments hold.
   (define runners
     '("command" "builtin" "exec" "nohup" "nice" "ionice" "timeout" "stdbuf" "setsid" "sudo" "doas" "env" "xargs" "find"
@@ -128,6 +136,7 @@
              (let ([c (string-ref word i)])
                (cond
                  [(char=? c #\=) (> i 0)]
+                 [(char=? c #\+) (and (> i 0) (< (+ i 1) n) (char=? (string-ref word (+ i 1)) #\=))]
                  [(or (char-alphabetic? c) (char=? c #\_) (and (> i 0) (char-numeric? c))) (loop (+ i 1))]
                  [else #f]))))))
 
@@ -146,7 +155,7 @@
           (string-append (joined (list-head words n)) " *")
           exact))
     (cond
-      [(or (assignment? (car words)) (has? (car words) #\/) (member (car words) (append shells runners interpreters))) exact]
+      [(or (assignment? (car words)) (has? (car words) #\/) (member (car words) (append shells runners interpreters declarers))) exact]
       [(or (member (car words) with-two-words)
            (and (pair? (cdr words)) (member (joined (list-head words 2)) with-two-words)))
        (prefix 3)]
@@ -154,29 +163,45 @@
       [else (prefix 1)]))
 
   (define (runner? words) (member (path-last (car words)) runners))
-  ;; As sh -c does.
+  (define (starts-with? word start)
+    (let ([n (string-length start)]) (and (>= (string-length word) n) (string=? (substring word 0 n) start))))
+  (define (option? word) (starts-with? word "-"))
+  ;; A shell that runs text, as sh -c does, or whatever it is sent, as it does
+  ;; without the name of a file.
   (define (runs-text? words)
-    (define (option? word) (and (> (string-length word) 1) (char=? (string-ref word 0) #\-) (has? word #\c)))
-    (and (member (path-last (car words)) shells) (exists option? (cdr words))))
+    (define (names-a-file? word) (not (or (option? word) (starts-with? word "/dev/"))))
+    (and (member (path-last (car words)) shells)
+         (or (exists (lambda (word) (and (option? word) (or (has? word #\c) (and (has? word #\s) (not (starts-with? word "--")))))) (cdr words))
+             (not (exists names-a-file? (cdr words))))))
+  ;; Whether bash makes other words of it before it looks for the command.
+  (define (expanded? word) (and (not (string=? word "[")) (has? word #\$ #\* #\? #\[ #\{)))
+  (define (runs-what-it-is-told? word) (member (path-last word) (append '("eval" "source" "trap") shells)))
 
   ;; TOKENS are those of one command, and WRITES? whether it writes to a file
-  ;; by a redirection. #f when it runs nothing.
-  (define (command->part text tokens writes? give-up)
+  ;; by a redirection. #f when it does nothing.
+  (define (command->part text all writes? give-up)
     (define (reserved? t words) (and (string=? (raw t) (plain t)) (member (raw t) words)))
-    (let loop ([tokens tokens])
+    (define (text-of tokens) (substring text (start-of (car tokens)) (end-of (car (last-pair tokens)))))
+    (define (only-itself said) (make-part said (list said) #t #f))
+    ;; The redirection of a group, or one with no command.
+    (define (none) (and writes? (only-itself (text-of all))))
+    (let loop ([tokens all])
       (cond
-        [(null? tokens) #f]
+        [(null? tokens) (none)]
         [(not (word? (car tokens))) (loop (cdr tokens))]
+        [(reserved? (car tokens) '("time"))
+         (when (and (pair? (cdr tokens)) (word? (cadr tokens)) (option? (plain (cadr tokens)))) (give-up))
+         (loop (cdr tokens))]
         [(reserved? (car tokens) before-a-command) (loop (cdr tokens))]
-        [(reserved? (car tokens) no-command) #f]
+        [(reserved? (car tokens) no-command) (none)]
         [else
          (let* ([words (map plain (filter word? tokens))]
                 [run (memp (lambda (w) (not (assignment? w))) words)]
-                [said (substring text (start-of (car tokens)) (end-of (car (last-pair tokens))))])
+                [said (text-of tokens)])
            (cond
-             [(not run) (and writes? (make-part said (list said) #t #f))]
-             [(or (member (car run) not-read) (has? (car run) #\$ #\*) (runs-text? run)
-                  (and (runner? run) (exists (lambda (w) (member w '("eval" "sh" "bash" "zsh" "dash"))) (cdr run))))
+             [(not run) (only-itself said)]
+             [(or (member (car run) not-read) (expanded? (car run)) (runs-text? run)
+                  (and (runner? run) (exists runs-what-it-is-told? (cdr run))))
               (give-up)]
              [else
               (make-part said
