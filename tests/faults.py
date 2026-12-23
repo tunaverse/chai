@@ -179,6 +179,8 @@ FAULTS = [
      "[(loaded? (vector-ref have 2))", "[#f", ["manager"]),
     ("the libraries of a plugin that is turned off stay", "../manager.sls",
      "(undone-with-plugin! 'load-plugin (lambda () (remove-source! source))))", "(void))", ["manager"]),
+    ("a copy stops at a call that an import had asked about again", "state.sls",
+     "'(new asked allowed)", "'(new)", ["sessions"]),
     ("a message to work is sent again after a crash", PROGRAM + "subagents/src/chai/tools/work.sls",
      "(message-work! session name text (call-id call))", "(message-work! session name text)", ["recovery"]),
     ("a fork has the work of the original", "state.sls",

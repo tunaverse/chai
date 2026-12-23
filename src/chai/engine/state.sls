@@ -761,13 +761,21 @@
       [("request")
        (if (get "call")
            (let* ([s (with-call s)] [approval? (equal? (get "kind") "approval")])
-             (when (and approval? (not (eq? (call-state-status (find-call s (get "call"))) 'new)))
+             ;; A second question takes the first one's place: an import has a
+             ;; call asked about again, and the record that says so is not on
+             ;; the branch that a path alone is read from.
+             (when (and approval? (not (memq (call-state-status (find-call s (get "call"))) '(new asked allowed))))
                (misfit "asked already" (get "call")))
              (with-requests
                (if approval?
                    (change-call s (get "call") (lambda (c) (call-state-with c [status 'asked])))
                    s)
-               (append (state-requests s) (list (make-asked (entry-id e) (get "call") (get "kind") body)))
+               (append
+                 (if approval?
+                     (remp (lambda (r) (and (equal? (asked-call r) (get "call")) (equal? (asked-kind r) "approval")))
+                       (state-requests s))
+                     (state-requests s))
+                 (list (make-asked (entry-id e) (get "call") (get "kind") body)))
                (entry-time e)))
            s)]
       [("answer")

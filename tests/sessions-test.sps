@@ -334,6 +334,13 @@
           (vector-for-each (lambda (r) (answer! engine "i" (get r "id") 'allow)) (get (session-state engine "i") "requests"))
           (check-equal? 'idle (wait engine "i"))
           (check-equal? '("done" "done" "done") (outcomes engine "i"))
+          ;; Calls that were asked about twice do not stand in the way of a
+          ;; copy, or of going back to a place after them.
+          (let-values ([(id messages) (fork-session! engine "i")])
+            (check-equal? "ok more" (begin (say engine id "more") (last-reply engine id))))
+          (say engine "i" "more")
+          (move! engine "i" (said-id engine "i" "more"))
+          (check-equal? 'idle (wait engine "i"))
           ;; One at rest forgets them too, and need not be told to go on.
           (let ([rested (records engine "i")])
             (import-session! engine "j" (append rested (list (imported (+ 1 (length rested)) "late" (get (session-state engine "i") "end") "request" '(("kind" . "trust") ("text" . "Fine?") ("holds" . #t))))))
