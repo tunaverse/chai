@@ -285,9 +285,13 @@
         (answer-request! engine child (asked-id question)
           (object (field "answers" (object (field "answer" text))) (field "origin" origin)) request)
         (post-message!
-          ;; Once the work has ended, nobody hears what its session says.
+          ;; Nobody hears what its session says once the work has ended; and
+          ;; what is told to end takes back only what had come before.
           (lambda (store child expected drafts)
-            (or (save-while! store child expected drafts (lambda (state-of) (find-work (state-of session) name))) (no-such-work name)))
+            (define under-way (find-under-way engine session (work-call w)))
+            (define (goes-on? state-of)
+              (and (find-work (state-of session) name) (not (and under-way ((under-way-stopped? under-way))))))
+            (or (save-while! store child expected drafts goes-on?) (no-such-work name)))
           engine child text origin (object (field "mode" "steer")) request)))
   (define (no-such-work name) (refuse 'out-of-date "no such work goes on" name))
 

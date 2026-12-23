@@ -238,6 +238,19 @@
       (check (contains? (get (vector-ref (get (last-body engine s "work-ended") "parts") 0) "text") "found more"))
       (check-equal? 'out-of-date (call-refused (lambda () (send-to-work! engine s "subagent-1" "too late")))))))
 
+(test "an agent that is told to end gets no more messages, as nobody would hear its answer"
+  (let ([end? #f])
+    (with-agents (script engine s) '(("go" ((call "subagent" ("task" . "look") ("background" . #t))) "started") ("look" ((call "deaf")) "found it"))
+      ((tool "deaf" (lambda (call) (intend! call '()) (let loop () (unless end? (pause! 3) (loop))) (done "x"))))
+      (say engine s "go")
+      (eventually "it runs" (lambda () (and (pair? (children-made engine)) (= 1 (count-of "tool-started" engine (child-id-of engine))))))
+      (end-work! engine s "subagent-1")
+      (check-equal? '("subagent-1") (map (lambda (w) (get w "work")) (goes-on engine s)))
+      (check-equal? 'out-of-date (call-refused (lambda () (send-to-work! engine s "subagent-1" "and more"))))
+      (set! end? #t)
+      (eventually "it ends" (lambda () (null? (goes-on engine s))))
+      (check-equal? 1 (count-of "user-message" engine (child-id-of engine))))))
+
 (define-syntax with-message-settings
   (syntax-rules ()
     [(_ (engine s child) lines settings add body ...)

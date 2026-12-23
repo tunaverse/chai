@@ -422,7 +422,8 @@
         (attempt-stopped?-set! a #t)
         (tell-tool-to-end a)
         (when (work-of (attempt-state a) a) (start-thread (lambda () (give-up-work! a)) (lambda (c) (tell-trouble a c)))))
-      (lambda (why more) (to-background! a why more))))
+      (lambda (why more) (to-background! a why more))
+      (lambda () (attempt-stopped? a))))
   (define (tell-trouble a c) (when (trouble? c) (report (attempt-id a) c)))
 
   (define not-ended "This was stopped. It did not end when it was told to, and may still be running.")

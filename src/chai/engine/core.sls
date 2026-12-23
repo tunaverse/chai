@@ -4,7 +4,7 @@
     engine-stage-set! engine-presence engine-problem engine-problem-set!
 
     run-session run-failure run-timed run-timed-set! run-canceller-set! fail-run! make-under-way under-way-stop!
-    under-way-to-background! begin-call! begin-work! put-in-background! end-call! find-under-way
+    under-way-to-background! under-way-stopped? begin-call! begin-work! put-in-background! end-call! find-under-way
     begin-cancel! forget-cancel! calls-at-work? leave!
 
     state-of version-of engine-save! wake-session! busy-sessions session-busy? session-trouble
@@ -53,8 +53,9 @@
 
   ;; stop!: has the tool end, as work that is stopped does. to-background!:
   ;; gets why, or #f, and what gives the drafts to save with it for the name of
-  ;; the work, and gives that name, or #f when it cannot.
-  (define-record-type under-way (nongenerative) (sealed #t) (fields stop! to-background!))
+  ;; the work, and gives that name, or #f when it cannot. stopped?: whether stop!
+  ;; was called.
+  (define-record-type under-way (nongenerative) (sealed #t) (fields stop! to-background! stopped?))
 
   (define-syntax with-engine
     (syntax-rules () [(_ engine body ...) (undisturbed (with-mutex (engine-mutex engine) body ...))]))
