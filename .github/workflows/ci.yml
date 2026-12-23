@@ -23,8 +23,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev libncurses-dev
+      # The runners have a CMake. Naming it here would upgrade it, which on Intel
+      # compiles it for half an hour.
       - if: runner.os == 'macOS'
-        run: brew install cmake pkgconf openssl@3 brotli zstd
+        run: brew install pkgconf openssl@3 brotli zstd
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
         working-directory: chai
