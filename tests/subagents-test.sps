@@ -143,7 +143,7 @@
       ("stop" ((call "work" ("action" . "stop") ("work" . "subagent-1")) (call "work" ("action" . "stop") ("work" . "x-1")) (call "work" ("action" . "read"))) "stopped"))
     ((tool "gate" (lambda (call) (let loop () (unless (call-cancelled? call) (pause! 5) (loop))) (done "x"))))
     (send! engine s "go")
-    (eventually "it waits" (lambda () (= 4 (count-of "tool-result" engine s))))
+    (eventually "it waits" (lambda () (= 3 (count-of "message" engine s))))
     (send! engine s "stop" 'steer)
     (wait engine s)
     (let ([said (texts engine s)])

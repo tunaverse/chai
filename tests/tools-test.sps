@@ -1,6 +1,6 @@
 (import (chezscheme) (test) (support) (scripted) (ai) (chai engine) (chai plugin)
   (only (ai format) request-messages) (only (chai engine system) pause! path-join monotonic-milliseconds)
-  (only (chai engine core) state-of engine-store) (only (chai engine store) with-store) (only (chai engine apart) run-apart)
+  (only (chai engine core) state-of engine-store) (only (chai engine store) with-store) (only (chai engine apart) run-apart ending-how)
   (only (chai engine state) state-calls call-state-status) (chai engine calls))
 
 (define echo (tool "echo" (lambda (call) (done (or (call-argument call "text") "nothing")))))
@@ -338,12 +338,13 @@
 (test "what takes too long is not ended in the middle of a change to what Chai keeps"
   (with-script (script engine s) '() ()
     (let ([changed #f] [went-on #f])
-      (check-equal? '(left)
-        (run-apart 20 (lambda () #f)
-          (lambda ()
-            (with-store (engine-store engine) (spin 300) (set! changed #t))
-            (spin 1000)
-            (set! went-on #t))))
+      (check-equal? 'left
+        (ending-how
+          (run-apart 20 (lambda () #f)
+            (lambda ()
+              (with-store (engine-store engine) (spin 300) (set! changed #t))
+              (spin 1000)
+              (set! went-on #t)))))
       (check (not changed))
       (eventually "the change is whole" (lambda () changed))
       (pause! 1200)

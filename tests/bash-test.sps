@@ -149,7 +149,7 @@
       (make-call "c" "bash" (list (cons "command" (format "sleep 2; echo x > '~a'" marker)) (cons "timeout" 10))
         (make-session #f "s" (work-folder-of folder)) '(("PATH" . "/usr/bin:/bin")) '()
         (make-services (lambda (data child) ((agent-tool-cancel bash-tool) call data)) void (lambda (text) (void)) void
-          (lambda () #f) (lambda () folder) (lambda (call words) words) (lambda () #f) (lambda () #f) void)))
+          (lambda () #f) (lambda () folder) (lambda (call words) words) (lambda () #f) (lambda () #f) void void)))
     (let ([ms (took (lambda () (check (not (eq? 'done (outcome-kind ((agent-tool-start bash-tool) call)))))))])
       (check (< ms 1500)))
     (pause! 2200)

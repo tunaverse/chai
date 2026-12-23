@@ -36,7 +36,8 @@
         [(null? left) (reverse found)]
         [(or (assoc (car left) found) (not (file-regular? (car left)))) (loop (cdr left) found)]
         [else
-         (let ([bytes (file-bytes (car left))])
+         ;; One that cannot be read cannot be run either.
+         (let ([bytes (guard (c [(i/o-error? c) (bytevector)]) (file-bytes (car left)))])
            (loop (append (cdr left) (files-named-in bytes)) (cons (cons (car left) (hash-of bytes)) found)))])))
 
   (define (scheme-files folder)
