@@ -103,6 +103,9 @@ def a_service_that_comes_back(a):
         return "there is no systemd here"
     for name in ("systemd", "bus"):
         os.symlink(os.path.join(real, name), os.path.join(a.run, name))
+    a.environment.pop("LANG", None)
+    known = subprocess.run(["systemctl", "--user", "show-environment"], env=a.environment, capture_output=True, text=True, check=True).stdout
+    not_ours = {line.split("=")[0] for line in known.splitlines()} - set(a.environment)
     r = a.command("start", GREETING="hello there")
     assert r.returncode == 0, r
     c = a.client()
@@ -111,7 +114,7 @@ def a_service_that_comes_back(a):
     try:
         assert unit.startswith("chai-"), unit
         v = open_session(a, c)
-        c.call("send", session="s", text=script("m1", [tool("bash", command="sleep 1; echo $GREETING; echo x >> ran; umask")]))
+        c.call("send", session="s", text=script("m1", [tool("bash", command="env > env; sleep 1; echo $GREETING; echo x >> ran; umask")]))
         until(c, v, lambda v: "tool-started" in kinds(v.records))
         os.kill(pid, signal.SIGKILL)
         wait_for(lambda: not os.path.exists("/proc/%d" % pid))
@@ -119,6 +122,8 @@ def a_service_that_comes_back(a):
         c = again(a, v)
         assert c.hello["pid"] != pid
         until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
+        theirs = not_ours & {line.split("=")[0] for line in open(a.work + "/env")} - {"PWD", "SHLVL", "_"}  # sh sets these itself
+        assert not theirs, theirs
         mask = os.umask(0)
         os.umask(mask)
         assert results(v.records) == [("bash", "done", "hello there\n%04o\n" % mask)] and open(a.work + "/ran").read() == "x\n"

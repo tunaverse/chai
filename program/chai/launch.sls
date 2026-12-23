@@ -21,16 +21,34 @@
     '("INVOCATION_ID" "JOURNAL_STREAM" "NOTIFY_SOCKET" "SYSTEMD_EXEC_PID" "MANAGERPID" "MAINPID"
       "LISTEN_FDS" "LISTEN_PID" "LISTEN_FDNAMES" "WATCHDOG_USEC" "WATCHDOG_PID" "_"))
 
-  ;; Only the names, as other users can read a command's arguments, and a
-  ;; variable may hold a key.
-  (define (environment-arguments)
-    (map (lambda (name) (string-append "--setenv=" name))
-      (filter (lambda (name) (and (variable-name? name) (not (member name of-the-service))))
-        (map car (environment-variables)))))
-
   (define (run program . arguments)
     (guard (c [(system-error? c) #f]) (run-process program arguments #f (process-options [stdin 'null]))))
   (define (succeeded? result) (and result (exit-status-success? (process-result-status result))))
+
+  (define (names-in text)
+    (define (name-in line)
+      (let loop ([i 0])
+        (if (or (= i (string-length line)) (char=? (string-ref line i) #\=)) (substring line 0 i) (loop (+ i 1)))))
+    (call-with-port (open-input-string text)
+      (lambda (in)
+        (let loop ([names '()])
+          (let ([line (get-line in)]) (if (eof-object? line) names (loop (cons (name-in line) names))))))))
+
+  ;; Only the names, as other users can read a command's arguments, and a
+  ;; variable may hold a key. A service also gets those that systemd itself
+  ;; has, such as another XDG_CONFIG_HOME, unless it is told not to. LANG has
+  ;; to come before LANGUAGE there: systemd has a name take the place of an
+  ;; earlier one that begins with it.
+  (define (environment-arguments)
+    (define own
+      (filter (lambda (name) (and (variable-name? name) (not (member name of-the-service)))) (map car (environment-variables))))
+    (define of-systemd
+      (let ([result (run "systemctl" "--user" "show-environment")])
+        (if (succeeded? result) (filter variable-name? (names-in (utf8->string (process-result-stdout result)))) '())))
+    (append
+      (map (lambda (name) (string-append "--setenv=" name)) own)
+      (map (lambda (name) (string-append "--property=UnsetEnvironment=" name))
+        (sort string<? (remp (lambda (name) (or (string=? name "") (member name own))) of-systemd)))))
 
   ;; A service of the user's, so that it is not in the unit of whoever starts
   ;; it, whose end would be its own, and is started again after a crash.
