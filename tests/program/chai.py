@@ -126,7 +126,8 @@ class Vendor:
         self.port = int(self.process.stdout.readline())
 
     def entries(self):
-        return [json.loads(l) for l in open(self.log)] if os.path.exists(self.log) else []
+        """As they arrived."""
+        return sorted(map(json.loads, open(self.log)), key=lambda e: e["arrived"]) if os.path.exists(self.log) else []
 
     def stop(self):
         self.process.stdin.close()

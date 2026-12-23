@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A mock vendor of three formats on 127.0.0.1. It follows the script in the user's messages, checks each request by
 the vendors' rules, and ties each reply's reasoning to everything sent before it, as Claude does. Prints its port."""
-import re, hashlib, json, os, random, socket, struct, sys, threading, time
+import re, hashlib, itertools, json, os, random, socket, struct, sys, threading, time
 
 LOG = open(sys.argv[1], "a", buffering=1)
 FAULTS = float(os.environ.get("MOCK_FAULTS", "0"))
@@ -322,12 +322,16 @@ def serve(c):
             pass
 
 
-def log(**k):
-    with lock:
-        LOG.write(json.dumps(k) + "\n")
+arrivals = itertools.count(1)
 
 
 def handle(c, path, headers, body):
+    # A request is logged when its answer has ended, which can be after a later one's has.
+    arrived = next(arrivals)
+
+    def log(**k):
+        with lock:
+            LOG.write(json.dumps(dict(k, arrived=arrived)) + "\n")
     account = path.split("/")[1]
     if account == "token":  # a login server: each token lasts a moment
         with lock:

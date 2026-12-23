@@ -22,7 +22,7 @@ serial = 0
 
 def problem(text):
     problems.append(text)
-    print("PROBLEM", text[:300], flush=True)
+    print("PROBLEM", text, flush=True)
 
 
 def die_at():
