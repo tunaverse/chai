@@ -3,7 +3,7 @@
 ;;; session can be read without it, and stop.
 (library (chai engine records)
   (export in-tree? type-version record-mark known?)
-  (import (chezscheme) (chai engine json))
+  (import (chezscheme))
 
   (define-record-type kind (nongenerative) (sealed #t) (fields place version mark))
 
@@ -23,11 +23,11 @@
     [tree stop
      "created" "context-opened" "instruction" "tools-changed" "effort-changed" "model-started"
      "message" "message-abandoned" "vendor-data-cut" "tool-started" "tool-result" "request" "answer"
-     "work-told" "user-command" "hidden" "turn-ended" "moved" "forked"]
+     "work-told" "hidden" "turn-ended" "moved" "forked"]
     [tree ignore "plugin-data"]
     [session stop
      "settings" "user-message" "taken-back" "tools-offered" "cancel" "continue" "resumed"
-     "context-asked" "summary-asked" "work-ended" "work-asked"]
+     "context-asked" "summary-asked" "work-begun" "work-started" "work-ended" "work-asked"]
     [session ignore "label" "notice" "usage"])
 
   (define (kind-of type) (hashtable-ref kinds type #f))
@@ -37,9 +37,4 @@
   (define (known? type version)
     (let ([kind (kind-of type)]) (and kind (<= version (kind-version kind)))))
 
-  ;; A command that the model is not shown changes nothing for whoever cannot
-  ;; read it.
-  (define (record-mark type body)
-    (if (and (string=? type "user-command") (not (json-ref body "shown")))
-        "ignore"
-        (kind-mark (kind-of type)))))
+  (define (record-mark type) (kind-mark (kind-of type))))

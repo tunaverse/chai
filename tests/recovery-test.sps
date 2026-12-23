@@ -106,6 +106,20 @@
   (check-equal? '(("act" "running")) (map (lambda (r) (list (car r) (cadr r))) (results engine "s")))
   (check-equal? '(1 1) (list (count-of "work-ended" engine "s") (count-of "work-told" engine "s"))))
 
+;; Work that no call began is begun once, whenever Chai dies.
+(define-syntax after-dying-at-work
+  (syntax-rules ()
+    [(_ name started said)
+     (after-dying (engine folder name)
+       (eventually "the work ends" (lambda () (pair? (bodies engine "s" "work-told"))))
+       (check-equal? 'idle (wait engine "s"))
+       (check-equal? '("a") (without-ends folder))
+       (check-equal? (list 1 started 1 1) (map (lambda (type) (count-of type engine "s")) '("work-begun" "work-started" "work-ended" "work-told")))
+       (check-equal? said (get (vector-ref (get (last-body engine "s" "work-ended") "parts") 0) "text")))]))
+(after-dying-at-work "begun-before" 1 "a")
+(after-dying-at-work "begun-intended" 2 "a")
+(after-dying-at-work "begun-ran" 1 "settled")
+
 ;; The message had been sent when the engine died, but not that it was.
 (after-dying (engine folder "messages")
   (check-equal? 'idle (wait engine "s"))

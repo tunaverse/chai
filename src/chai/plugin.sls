@@ -21,7 +21,7 @@
     session-rules session-answers session-parent session-status session-records session-last-reply
     session-named session-children start-session! child-session create-child-session! send-message! cancel-session!
     wait-for-session change-session-settings!
-    session-works work-output message-work! stop-work! wait-for-work
+    start-work! session-works work-output message-work! stop-work! wait-for-work
     save-branch-data! branch-data save-session-data! session-data save-shared-data! shared-data
     ask! answer-to answer-approval! ask-model show-notice! tell-clients! keep-running!
     json-ref matches? condition-text)

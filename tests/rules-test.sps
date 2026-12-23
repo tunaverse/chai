@@ -1,6 +1,6 @@
 ;;; What a call may do.
 (import (chezscheme) (test) (support) (scripted) (program) (chai engine) (chai plugin)
-  (only (chai engine system) path-join ensure-folder!))
+  (only (chai engine system) path-join ensure-folder!) (only (chai engine errors) condition-text))
 
 ;; Runs the calls in a new session with SETTINGS, and gives the engine, the
 ;; session and the folder that it is in to the body.
@@ -418,3 +418,20 @@
   (check-equal? (string-append "Nothing matches." left-out) (greps '((read "*.env" deny)) '() "KEY=[12]"))
   (check-equal? (string-append "Nothing matches." left-out) (greps '((read "*.env" deny)) '() "none"))
   (check-equal? ".env:1:KEY=1\n--\na.txt:1:KEY=3\n--\nsub/b.env:1:KEY=2\n" (greps '((edit "*" deny) (read "*" allow)) '() "KEY")))
+
+(test "work that a plugin begins is judged by the rules, and one that would be asked about is not begun, and says by which rule"
+  (with-calls (engine s folder) (mine '((bash "ls" allow) (bash "git push*" ask) (bash "rm *" deny))) '() ((bash "ls"))
+    (define (begin! command . options)
+      (guard (c [#t (condition-text c)]) (start-work! (view engine s) "bash" (list (cons "command" command)) options)))
+    (forget-ran!)
+    (check-equal? "bash-1" (begin! "ls"))
+    (check (contains? (begin! "rm x") "The rule \"bash rm *\" of your settings does not allow this"))
+    (check (contains? (begin! "git push") "The rule \"bash git push*\" of your settings asks about this."))
+    (check-equal? "bash-2" (begin! "rm x" '(origin . user)))
+    (change-settings! engine s '((mode . "ask")))
+    (check (contains? (begin! "make") "The session's mode is ask."))
+    (eventually "they end" (lambda () (= 2 (count-of "work-ended" engine s))))
+    (check-equal? '("ls" "rm x") (sort string<? (ran)))
+    (check-equal? '(#t #t)
+      (map (lambda (b text) (contains? (get b "text") text)) (bodies engine s "notice")
+        '("The rule \"bash git push*\" of your settings asks about this." "bash make\nThe session's mode is ask.")))))

@@ -2,10 +2,11 @@
 ;;; it and stopping it.
 (library (chai engine works)
   (export go-on-with-works! end-works! works-left? read-work send-call-to-background!
-    wait-for-work stop-work! session-works work-output)
+    start-work! wait-for-work stop-work! session-works work-output)
   (import (chezscheme) (chai engine json) (chai engine errors) (chai engine system) (chai engine live)
     (chai engine state) (chai engine store) (chai engine tree) (chai engine registry) (chai engine core)
-    (chai engine sessions) (chai engine calls))
+    (chai engine sessions) (chai engine calls)
+    (only (chai engine settings) json-value))
 
   (define (works-left? engine session) (pair? (state-works (state-of engine session))))
 
@@ -52,7 +53,7 @@
             (cond
               [(find (lambda (p) (string=? (piece-key p) (work-call w))) (live-pieces live session))
                => (lambda (p) (let-values ([(text from) (piece-from live p at)]) (values text from #t)))]
-              [(work-child w) => (lambda (child) (values (or (last-words (state-of engine child)) "") 0 #t))]
+              [(work-session engine session w) => (lambda (child) (values (or (last-words (state-of engine child)) "") 0 #t))]
               [else (values "" 0 #t)]))]
       [(find (lambda (n) (and (string=? (news-work n) name) (eq? (news-about n) 'ended))) (state-news state))
        => (lambda (n)
@@ -64,8 +65,36 @@
   (define (check-name who name)
     (unless (or (not name) (string? name)) (assertion-violationf who "~s is not the name of any work" name)))
 
+  (define start-options '(origin end request))
+  (define ends '(starts-turn joins-next shown))
+
+  ;; Has a TOOL work for SESSION though no model called it, and gives the name
+  ;; of the work. ARGUMENTS is an alist. OPTIONS: origin, which can also be user,
+  ;; for what he asked for himself, and is judged by no rule; end, whether the
+  ;; end of it starts a turn, is told with the next request, or is only shown to
+  ;; the user, as when it is left out; and request, with which it is begun only
+  ;; once.
+  (define start-work!
+    (case-lambda
+      [(session tool arguments) (start-work! session tool arguments '())]
+      [(session tool arguments options)
+       (define who 'start-work!)
+       (define (option name) (cond [(assq name options) => cdr] [else #f]))
+       (define given (json-value arguments))
+       (define end (or (option 'end) 'shown))
+       (check-session who session)
+       (unless (string? tool) (assertion-violationf who "~s is not the name of a tool" tool))
+       (unless (or (null? given) (pair? given)) (assertion-violationf who "~s is not a list of arguments with their values" arguments))
+       (unless (and (list? options) (for-all (lambda (o) (and (pair? o) (memq (car o) start-options))) options))
+         (assertion-violationf who "~s is not a list of some of ~s with their values" options start-options))
+       (unless (memq end ends) (assertion-violationf who "~s is not one of ~s" end ends))
+       (unless (or (not (option 'request)) (string? (option 'request)))
+         (assertion-violationf who "~s is not a request's id" (option 'request)))
+       (begin-new-work! (session-engine session) (session-id session) tool given
+         (origin-from who (option 'origin) '(user session schedule)) (symbol->string end) (option 'request))]))
+
   ;; What goes on in it, oldest first, each with work, its name; tool; call;
-  ;; and session, when that does it.
+  ;; session, when that does it; and origin and end when no call began it.
   (define (session-works session)
     (check-session 'session-works session)
     (map work->json (state-works (state-of (session-engine session) (session-id session)))))
@@ -86,7 +115,8 @@
        (check-name 'stop-work! name)
        (when (session-present? session) (end-works! (session-engine session) (session-id session) name))]))
 
-  ;; Has CALL wait for the work NAME, or for the first to end when it is #f,
+  ;; Has CALL wait for the work NAME, or for the first that calls began to end
+  ;; when it is #f,
   ;; for MS milliseconds at most, or as long as it takes when they are #f.
   ;; Gives why it need not wait any more, and the work: ended; asks, when work
   ;; waits for an answer of this agent; message, when the user has said
@@ -100,7 +130,8 @@
               [store (engine-store engine)] [until (and ms (+ (monotonic-milliseconds) ms))])
          (define (now) (state-of engine id))
          (define awaited
-           (filter (lambda (w) (or (not name) (string=? w name))) (map work-name (state-works (now)))))
+           (map work-name
+             (filter (lambda (w) (if name (string=? (work-name w) name) (not (work-begun w)))) (state-works (now)))))
          (let loop ()
            (let* ([version (version-of engine id)] [s (now)] [left (and until (- until (monotonic-milliseconds)))])
              (cond

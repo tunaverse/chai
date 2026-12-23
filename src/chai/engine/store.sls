@@ -283,7 +283,7 @@
                  [parent (parent-of type state)]
                  [next (advance state (make-entry n id parent type (draft-body d) time) (lambda (id) there))])
             (write-files! (store-folder store) (draft-files d))
-            (insert-record! changes session n id parent type (record-mark type (draft-body d)) time
+            (insert-record! changes session n id parent type (record-mark type) time
               (draft-request d) (draft-text d) (map car (draft-files d)))
             (note-saved! batch session type (draft-body d) state next)
             (loop (cdr rest) next (cons (cons n id) saved))))))
@@ -335,7 +335,7 @@
             (let ([body (object (field "from" from) (field "at" at) (field "waiting" '#())
                           (field "running" '#()) more)])
               (insert-record! changes to (+ 1 (stored-last-number changes to)) (random-id) at "forked"
-                (record-mark "forked" body) time #f (json->string body) '())
+                (record-mark "forked") time #f (json->string body) '())
               (let ([state (read-state changes to empty-state)])
                 (note-saved! batch to "forked" body #f state)
                 (save-drafts! store batch to state drafts #f time))))))))

@@ -3,7 +3,7 @@
     cancel-session!
     wait-for-session session-last-reply
     save-branch-data! branch-data save-session-data! session-data
-    post-message! origin-from child-id children-of-call spent->json last-words turn-ending finished?)
+    post-message! origin-from child-id children-of-call spent->json last-words turn-ending finished? work-session)
   (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine files)
     (chai engine settings) (chai engine state) (chai engine next-step) (chai engine storage)
     (chai engine store) (chai engine tree) (chai engine registry) (chai engine core))
@@ -62,6 +62,13 @@
     (define one (or child (child-id session id)))
     (append (if (stored-session-exists? from one) (list one) '())
       (filter (lambda (s) (and (> (string-length s) n) (string=? (substring s 0 n) named))) (stored-children from session))))
+
+  ;; The session that does all of the work W, or #f.
+  (define (work-session engine session w)
+    (or (work-child w)
+        (and (work-begun w)
+             (let ([id (child-id session (work-call w))])
+               (and (stored-session-exists? (storage (engine-store engine)) id) id)))))
 
   (define (session-present? session)
     (check-session 'session-present? session)

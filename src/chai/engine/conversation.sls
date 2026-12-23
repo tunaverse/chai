@@ -1,6 +1,6 @@
 (library (chai engine conversation)
   (export conversation json->tool to-summarise news-parts)
-  (import (chezscheme) (ai) (chai engine json) (chai engine files) (chai engine state))
+  (import (chezscheme) (json) (ai) (chai engine json) (chai engine files) (chai engine state))
 
   (define (json->tool value)
     (make-tool (json-ref value "name") (json-ref value "description") (json-ref value "parameters")))
@@ -68,6 +68,16 @@
       (map (lambda (p) (list (cons 'id (piece-id p)) (cons 'kind (piece-kind p)) (cons 'message (piece-message p))))
            (pieces folder s from))))
 
+  ;; The model was shown the start only of what a call of its own began.
+  (define (what-ended news)
+    (define w (news-begun news))
+    (if w
+        (let ([origin (begun-origin (work-begun w))])
+          (format "The ~a~@[ ~a~] ran ~a with ~a. It was called ~a and" (json-ref origin "kind")
+            (and (not (equal? (json-ref origin "kind") "user")) (json-ref origin "name")) (work-tool w)
+            (json->string (call-state-arguments (begun-call (work-begun w)))) (work-name w)))
+        (news-work news)))
+
   ;; As the model is told of work: RECORD is the work-ended, or the
   ;; work-asked. ANSWERED? is whether a question has its answer by now.
   (define (news-parts news record answered?)
@@ -75,7 +85,7 @@
     (if (eq? (news-about news) 'ended)
         (let* ([parts (items (json-ref record "parts"))]
                [first (and (pair? parts) (equal? (json-ref (car parts) "type") "text") (car parts))]
-               [heading (format "[~a has ended: ~a]\n" (news-work news) (json-ref record "outcome"))])
+               [heading (format "[~a has ended: ~a]\n" (what-ended news) (json-ref record "outcome"))])
           (list->vector
             (if first
                 (cons (replace-fields first (field "text" (string-append heading (json-ref first "text")))) (cdr parts))

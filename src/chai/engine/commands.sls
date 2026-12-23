@@ -7,7 +7,7 @@
   (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine files) (chai engine state) (chai engine next-step) (chai engine storage)
     (chai engine store) (chai engine tree) (chai engine registry) (chai engine core)
-    (only (chai engine sessions) turn-ending post-message! finished?) (chai engine works) (chai engine status))
+    (only (chai engine sessions) turn-ending post-message! finished? work-session) (chai engine works) (chai engine status))
 
   ;; REQUEST is a client's id for what it asks, or #f. What is asked again
   ;; with the same one is not done again, and is answered as it was.
@@ -315,7 +315,7 @@
     (once engine sent-to request (lambda () (message-now! engine session name text origin request))))
   (define (message-now! engine session name text origin request)
     (define w (or (find-work (state-of engine session) name) (no-such-work name)))
-    (define child (or (work-child w) (refuse 'out-of-date "this work takes no messages" name)))
+    (define child (or (work-session engine session w) (refuse 'out-of-date "this work takes no messages" name)))
     (define question
       (find (lambda (r) (equal? (json-ref (asked-body r) "to") "parent")) (state-requests (state-of engine child))))
     (if question
@@ -371,7 +371,7 @@
       (let ([since (left-since store session (state-end s) (place-id place))])
         (exists
           (lambda (i)
-            (and (> (item-n i) since) (memq (item-kind i) '(user command news reply result left))))
+            (and (> (item-n i) since) (memq (item-kind i) '(user news reply result left))))
           (state-items s))))
     (define (moved s)
       (draft "moved"

@@ -102,7 +102,7 @@
       (and (pair? path) (stored-parent (car path)))))
 
   ;; What a client draws, oldest first, each naming the one it hangs from:
-  ;; what the user said and the commands he ran, replies, results, news of
+  ;; what the user said, replies, results, news of
   ;; work, compactions, moves with a summary, and whatever has a label. With
   ;; ALL? also the rest of the tree, and the settings where they were chosen.
   ;; The second value is the one the conversation stands at, or #f.
@@ -158,7 +158,7 @@
                    [else (pass! up nodes)]))]
               [("message") (show! (field "text" (or text "")) (field "calls" (string->json more)))]
               [("tool-result") (show! (field "name" text) (field "outcome" more))]
-              [("work-told" "user-command") (show! (field "text" text))]
+              [("work-told") (show! (field "text" text))]
               [("message-abandoned") (show-if! text (optional "text" text))]
               [("context-opened") (show-if! (equal? text "compaction") (field "text" text))]
               [("moved") (show-if! text (optional "text" text))]
