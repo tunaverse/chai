@@ -137,7 +137,7 @@
     (close-engine (open-engine folder void))
     (remove-folder folder)))
 
-(test "plugins in files have names of their own, and replace what came before"
+(test "what plugins in files define is their own"
   (let ([folder (new-folder)] [script (make-script '(("go" ((call "one") (call "two")) "end")))])
     (define (write-plugin name text)
       (let ([path (path-join folder (string-append name ".ss"))])
@@ -148,7 +148,7 @@
         path))
     (let ([one (write-plugin "one" "1")] [two (write-plugin "two" "2")])
       (call-with-engine folder
-        (scripted-plugins script (tool "one" (lambda (call) (done "0"))) (lambda () (load-plugin one) (load-plugin two)))
+        (scripted-plugins script (lambda () (load-plugin one) (load-plugin two)))
         (lambda (engine)
           (let ([s (create-session! engine folder)])
             (say engine s "go")

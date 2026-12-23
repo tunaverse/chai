@@ -138,8 +138,10 @@
         (with-registry registry
           (registry-entries-set! registry (remq entry (registry-entries registry)))))))
 
-  ;; UNDO is called should the plugin be taken back.
-  (define (undone-with-plugin! who undo) (register! who 'undo (gensym) undo))
+  ;; UNDO is called when the plugin is taken back, or by what this gives, if that
+  ;; comes first.
+  (define (undone-with-plugin! who undo)
+    (let ([withdraw! (register! who 'undo (gensym) undo)]) (lambda () (withdraw!) (undo))))
 
   ;; With what it loaded.
   (define (take-back! plugin state problem)

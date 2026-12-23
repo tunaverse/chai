@@ -94,6 +94,7 @@ class Trial:
         self.outbox, self.busy, self.answered, self.disturbing = [], True, set(), True
         self.always, self.saved = {}, []
         self.wants, self.moves, self.forks, self.told, self.cut_off = {}, [], [], {}, set()
+        self.begun = {}  # what was begun without a model: its token, and the session
         for i in range(3):
             s = "s%d-%d" % (number, i)
             self.views[s] = View()
@@ -163,7 +164,7 @@ class Trial:
     def disturb(self):
         s = random.choice(list(self.views))
         v = self.views[s]
-        what = random.choice(["say"] * 6 + ["take-back", "delete", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name", "agent", "agent", "mode", "mode", "hide", "hide", "stop-work", "background", "background"] + ["move"] * 7 + ["label"])
+        what = random.choice(["say"] * 6 + ["take-back", "delete", "cancel", "cancel", "compact", "reload", "switch", "switch", "offer", "offer", "fork", "tools", "name", "agent", "agent", "mode", "mode", "hide", "hide", "stop-work", "background", "background"] + ["begin"] * 4 + ["move"] * 7 + ["label"])
         counts[what] += 1
         if what == "say":
             self.say(s)
@@ -173,6 +174,11 @@ class Trial:
             self.outbox.append(("delete", dict(session=s)))
         elif what == "cancel" and v.state and v.state["open"]:
             self.outbox.append(("cancel", dict(session=s, turn=v.state["turn"])))
+        elif what == "begin":
+            t = token()
+            command = "echo start %s >> %s; echo working; sleep %.2f; echo end %s >> %s; echo result-of-%s" % (t, self.effects, random.choice([0, 0.05, 0.3, 1.2]), t, self.effects, t)
+            self.outbox.append(("test/begin", dict(session=s, tool="bash", arguments={"command": command, "token": t}, request=t,
+                                                   end=random.choice(["starts-turn", "joins-next", "shown"]), **random.choice([{"user": True}, {"user": True}, {}]))))
         elif what in ("compact", "reload"):
             self.outbox.append((what, dict(session=s, request=token())))
         elif what == "switch":
@@ -289,6 +295,7 @@ class Trial:
         for copy in copies:
             self.forget(copy)
         self.accepted = {k: n for k, n in self.accepted.items() if k[0] != s}
+        self.begun = {t: of for t, of in self.begun.items() if of != s}
         self.forks = [f for f in self.forks if s not in (f[0], f[2])]
         for d in (self.views, self.wants, self.offers, self.told):
             d.pop(s, None)
@@ -321,7 +328,7 @@ class Trial:
         if ids:
             for v in self.views.values():
                 for r in v.records:
-                    if r["type"] == "tool-started":
+                    if r["type"] in ("tool-started", "work-started"):
                         r["body"] = json.loads(json.dumps(r["body"]).replace(*ids))
             counts["reboots"] += 1
 
@@ -348,10 +355,14 @@ class Trial:
                         self.saved.append(self.always[params["session"], params["id"]])
                 if method == "delete":
                     self.forget(params["session"])
+                if method == "test/begin":
+                    self.begun[params["request"]] = params["session"]
             except Refused as e:
                 self.note("refused", e.args)
                 if method == "move" and e.args[0] in (3, 6):
                     self.wants[params["session"]] = dict(summary="summary" in params)
+                elif method == "test/begin" and "user" not in params and re.search("needs the user's approval|does not allow this", e.args[1]):
+                    pass
                 elif e.args[0] not in ((3, 6) if method in ("delete", "hide") else (3,)):
                     problem("%s %s refused: %s" % (method, params, e.args))
                 counts["refused " + method] += 1
@@ -471,6 +482,9 @@ class Trial:
                     self.check_moves(s)
         for f in self.forks:
             self.check_fork(*f)
+        for t, s in self.begun.items():
+            if sum(r["type"] == "work-begun" and r["body"]["arguments"]["token"] == t for r in self.a.records(s)) != 1:
+                problem("%s: what was begun as %s is not there once" % (s, t))
         for (s, id), n in self.accepted.items():
             r = self.a.records(s)[n - 1]
             if r["type"] != "user-message" or said_in(r)["id"] != id:
@@ -519,7 +533,7 @@ class Trial:
         for r in rows:
             if r["type"] in ("moved", "forked") and r["n"] > own:
                 after = [x for x in rows if tree.by[r["parent"]]["n"] < x["n"] < r["n"]]
-                changed = any(x["type"] == "tool-started" or (x["n"] <= own and x["type"] in ("moved", "forked") and x["body"].get("told")) for x in after)
+                changed = any(x["type"] in ("tool-started", "work-begun") or (x["n"] <= own and x["type"] in ("moved", "forked") and x["body"].get("told")) for x in after)
                 if changed != ("not changed back" in r["body"].get("told", "")):
                     bad("moved %d told the model %s of files" % (r["n"], "nothing" if changed else "needlessly"))
         counts["branches"] += len({r["id"] for r in rows if r["type"] in IN_TREE} - {r.get("parent") for r in rows})
@@ -584,6 +598,36 @@ class Trial:
                     if e and e["n"] < path[-2]["n"] and path[-2]["type"] != "work-told" and not told[e["id"]]:
                         bad("request %d was not told that %s had ended" % (r["n"], e["body"]["work"]))
         counts["news"] += sum(r["type"] == "work-told" for r in rows)
+
+    def check_begun(self, rows, tree, fork, lines, bad):
+        """What no call began ran once at most, has one end, and the model was told of that once, before anything else it was asked."""
+        ended, told = collections.defaultdict(list), collections.defaultdict(list)
+        for r in rows:
+            if r["type"] == "work-ended":
+                ended[r["body"]["work"]].append(r)
+            if r["type"] == "work-told" and r["n"] > fork:
+                told[r["body"]["work"]].append(r)
+        for r in rows:
+            if r["type"] != "work-begun":
+                continue
+            work, token, ends = r["body"]["work"], r["body"]["arguments"]["token"], ended[r["body"]["work"]]
+            if len(ends) != 1:
+                bad("%s, which no call began, ended %d times" % (work, len(ends)))
+                continue
+            ran, outcome = (lines["start " + token], lines["end " + token]), ends[0]["body"]["outcome"]
+            counts["begun by no call: " + outcome] += 1
+            if outcome == "done" and (ran != (1, 1) or "result-of-" + token not in text_of(ends[0]["body"]["parts"])):
+                bad("%s, which no call began, is done and ran %d/%d" % (work, *ran))
+            if not any(x["type"] == "work-started" and x["body"]["work"] == work for x in rows) and ran != (0, 0):
+                bad("%s, which no call began, ran without a record of it" % work)
+            if len(told[work]) > (r["body"]["end"] != "shown"):
+                bad("%s, which no call began, was told %d times" % (work, len(told[work])))
+            for x in rows:
+                if r["body"]["end"] != "shown" and x["type"] == "model-started" and x["body"]["purpose"] == "reply" and x["n"] > ends[0]["n"]:
+                    before = tree.path(x["id"])[-2]
+                    if ends[0]["n"] < before["n"] and before["type"] != "work-told" and not any(y["n"] < x["n"] for y in told[work]):
+                        bad("request %d was not told that %s, which no call began, had ended" % (x["n"], work))
+                    break
 
     def check_session(self, s, lines, ledger, shared, log, whole):
         rows = self.a.records(s)
@@ -708,6 +752,7 @@ class Trial:
                 if after is None or after["type"] == "model-started":
                     bad("the unknown outcome of %s was passed over" % t)
         self.check_told(rows, tree, fork, bad)
+        self.check_begun(rows, tree, fork, lines, bad)
         counts["requests"] += len(log)
         for r in rows:
             counts["records: " + r["type"]] += 1

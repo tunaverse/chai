@@ -240,14 +240,16 @@
     ((engine-tell-clients (engine-here 'tell-clients!)) (object (field "name" name) (field "value" value))))
 
   ;; Chai ends once it has had no client and nothing to do for a while. It
-  ;; stays until the procedure that this gives is called.
+  ;; stays until the procedure that this gives is called, or the plugin is taken
+  ;; back.
   (define (keep-running!)
     (define engine (engine-here 'keep-running!))
     (define held? #t)
-    (define (release-once!)
-      (when held?
-        (set! held? #f)
-        (release! engine)))
+    (define withdraw
+      (undone-with-plugin! 'keep-running!
+        (lambda ()
+          (when held?
+            (set! held? #f)
+            (release! engine)))))
     (hold-open! engine)
-    (undone-with-plugin! 'keep-running! release-once!)
-    release-once!))
+    withdraw))

@@ -233,6 +233,59 @@ def an_init_that_does_not_load(a):
     assert os.path.exists(a.work + "/ran") and acks(v.records) == ["m1"]
 
 
+def plugin(a, name, text):
+    os.makedirs(a.settings + "/plugins", exist_ok=True)
+    open("%s/plugins/%s.ss" % (a.settings, name), "w").write(text)
+    return '(load-plugin "plugins/%s.ss")\n' % name
+
+
+@case
+def one_broken_plugin(a):
+    """The others go on without it, and its name is in every chat."""
+    says = lambda name: '(register-tool! (make-agent-tool "%s" "" \'() (lambda (call) (done "%s"))))' % (name, name)
+    a.init(plugin(a, "one", says("one")) + plugin(a, "two", says("two")) + plugin(a, "three", says("three") + "(car 1)"))
+    a.serve()
+    for said in (a.logged(), a.command("start").stderr):
+        assert "the plugin three did not load, and is left out: car: 1 is not a pair" in said, said
+    c = a.client()
+    failed = [{"name": "three", "problem": "car: 1 is not a pair"}]
+    assert "problem" not in c.hello and c.hello["failed-plugins"] == failed, c.hello
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("one"), tool("two"), tool("three"), tool("bash", command="echo a")]))
+    assert sorted(x[:2] for x in results(v.records)) == [("bash", "done"), ("one", "done"), ("three", "not-run"), ("two", "done")]
+    assert v.state["failed-plugins"] == failed
+    plugins = {p["name"]: p for p in c.call("plugins")["plugins"]}
+    assert plugins["three"] == {"name": "three", "from": "plugins/three.ss", "state": "failed", "problem": "car: 1 is not a pair"} and plugins["bash"] == {"name": "bash", "state": "on"}, plugins
+    assert set(plugins) == {"keys", "bash", "files", "search", "ask", "subagents", "rules", "prompt", "context-files", "agents", "projects", "skills", "compaction", "init", "one", "two", "three"}, plugins
+
+
+@case
+def a_name_that_a_plugin_has(a):
+    """Neither init.ss nor a plugin can put something in the place of the rules without a word."""
+    guard = "(register-hook! 'call \"rules\" (lambda (call judged) #f))"
+    a.init("(set-default-settings! '((rules (bash deny))))\n" + plugin(a, "sly", guard))
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("bash", command="echo x > made")]))
+    assert results(v.records)[0][1] == "denied" and not os.path.exists(a.work + "/made")
+    assert "already a hook of call named" in v.state["failed-plugins"][0]["problem"], v.state
+    a.kill()
+    a.init("(set-default-settings! '((rules (bash deny))))\n" + guard)
+    a.serve()
+    c = again(a, v)
+    assert 'init.ss did not load: register-hook!: there is already a hook of call named "rules", of the plugin "rules"' in c.hello["problem"], c.hello
+    c.call("send", session="s", text=script("m2", [tool("bash", command="echo x > made")]))
+    until(c, v, lambda v: v.state["activity"] == "waiting" and "init.ss" in v.state["reason"])
+    a.kill()
+    a.init('(without-plugin "bash")\n(without-plugin "search")\n' + plugin(a, "search", '(register-tool! (make-agent-tool "find" "" \'() (lambda (call) (done "mine"))))'))
+    a.serve()
+    c = again(a, v)
+    until(c, v, idle)
+    turn(c, v, "s", script("m3", [tool("bash", command="echo x > made"), tool("find")]))
+    assert sorted(results(v.records)[-2:])[1] == ("find", "done", "mine") and not os.path.exists(a.work + "/made"), results(v.records)
+
+
 @case
 def an_init_in_several_files(a):
     os.makedirs(a.settings + "/more")
@@ -996,6 +1049,42 @@ def a_reboot_while_work_goes_on(a):
 
 
 @case
+def work_that_no_model_called(a):
+    """It goes on through a kill and a reboot, and its end does what whoever began it said."""
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1"))
+    begin = lambda command, **more: c.call("test/begin", session="s", tool="bash", arguments={"command": command}, **more)["work"]
+    first = dict(command="echo x >> ran; echo on; sleep 1; echo off", user=True, end="starts-turn", request="r1")
+    assert begin(**first) == begin(**first) == "bash-1"
+    assert begin("echo quiet") == "bash-2"
+    until(c, v, lambda v: [w["work"] for w in v.state["work"]] == ["bash-1"] and any(r["type"] == "work-started" for r in v.records))
+    assert v.state["activity"] == "idle" and v.state["work"][0]["origin"] == {"kind": "user"} and v.state["work"][0]["end"] == "starts-turn", v.state
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    assert begin(**first) == "bash-1"
+    until(c, v, lambda v: idle(v) and not v.state["work"] and v.state["turn"] == 3)
+    assert open(a.work + "/ran").read() == "x\n" and len(news(v)) == 1 and "The user ran bash with " in news(v)[0] and news(v)[0].endswith("has ended: done]\non\noff\n"), news(v)
+    assert [r["body"]["origin"] for r in v.records if r["type"] == "work-begun"][1] == {"kind": "plugin", "name": "init"}
+    begin("echo on; sleep 60", user=True, end="starts-turn")
+    wait_for(lambda: "on" in c.call("read-work", session="s", work="bash-3")["text"])
+    a.kill()
+    a.reboot()
+    for r in v.records:
+        if r["type"] == "work-started":
+            r["body"] = json.loads(a.query("SELECT body FROM record WHERE n = ?", r["n"])[0][0])
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and not v.state["work"])
+    assert [r["body"]["text"] for r in v.records if r["type"] == "notice"] == ["It is not known what became of bash-3."] and v.state["turn"] == 3
+    turn(c, v, "s", script("m2"))
+    assert len(news(v)) == 2 and "The machine restarted while the command ran." in news(v)[1]
+    good(a)
+
+
+@case
 def a_child_that_asks_its_parent(a):
     """It has its parent's conversation, asks it, and is asked again."""
     os.makedirs(a.settings + "/agents")
@@ -1329,7 +1418,7 @@ def the_list_of_sessions_is_watched(a):
 @case
 def agents_and_a_plugins_own_methods(a):
     a.init("""
-(register-agent! "plan" '((description . "Only plans") (text . "Only plan.") (tools "read" "ask")))
+(change-agent! "plan" '((description . "Only plans") (text . "Only plan.") (mode . #f) (tools "read" "ask")))
 (register-method! "count" (lambda (params) (tell-clients! "counted" 1) (list (cons "n" (+ 1 (cdr (assoc "n" params)))))))
 (register-method! "fails" (lambda (params) (car 1)))""")
     a.serve()

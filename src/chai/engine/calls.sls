@@ -505,12 +505,13 @@
       (let ([tool (find-tool (registry-of engine state) (work-tool w))])
         (new-attempt engine session state (begun-call begun) (and tool (tool->json tool)))))
     (define a (cond [(work-begun w) => of-none] [else (of-a-call)]))
-    (for-each (lambda (key) (hold-lock! engine session (work-call w) key)) (attempt-locks a))
     (when (begin-work! engine session (work-call w) (handle a))
-      ;; It can have come to its end since W was read.
-      (if (work-of (attempt-state a) a)
-          (run-attempt! a (if (and (work-begun w) (not-started? w)) 'start 'settle))
-          (end-call! engine session (work-call w)))))
+      (cond
+        [(work-of (attempt-state a) a)
+         (for-each (lambda (key) (hold-lock! engine session (work-call w) key)) (attempt-locks a))
+         (run-attempt! a (if (and (work-begun w) (not-started? w)) 'start 'settle))]
+        ;; It came to its end since W was read.
+        [else (end-call! engine session (work-call w))])))
 
   ;; Work that no call began: the TOOL is run with ARGUMENTS, and nobody waits
   ;; for it. ORIGIN is as a record says it, and END is what the end does. What
@@ -526,12 +527,12 @@
     (define (judged)
       (define a (new-attempt engine session state (new-begun-call id tool arguments) (tool->json found)))
       (define given (call-for a state (services-for a)))
-      (define (goes-on?) #f)
-      (define changed (changed-by-hooks engine registry given goes-on?))
+      (define (stopped?) #f)
+      (define changed (changed-by-hooks engine registry given stopped?))
       (define verdict
         (if (verdict? changed)
             changed
-            (verdict-of engine registry (if changed (call-with-arguments given changed) given) goes-on?)))
+            (verdict-of engine registry (if changed (call-with-arguments given changed) given) stopped?)))
       (case (verdict-kind verdict)
         [(allow) (or changed arguments)]
         [(deny) (refuse 'refused (verdict-text verdict))]
