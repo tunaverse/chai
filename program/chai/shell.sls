@@ -120,14 +120,36 @@
       "time" "watch" "strace"))
   ;; What runs whatever it is given, so nothing less than the whole says what
   ;; it does.
-  (define interpreters '("python" "python3" "node" "ruby" "perl" "php" "lua" "deno" "bun" "awk" "ssh" "npx" "bunx"))
+  (define interpreters
+    '("python" "pythonw" "pypy" "py" "pyw" "node" "nodejs" "ruby" "perl" "php" "lua" "julia" "rscript" "tclsh" "expect" "osascript"
+      "pwsh" "powershell" "cmd" "csh" "tcsh" "java" "scheme" "racket" "guile" "sbcl" "deno" "bun" "awk" "gawk" "mawk" "nawk" "sed" "gsed"
+      "ed" "ex" "vi" "vim" "nvim" "emacs" "gdb" "psql" "mysql" "sqlite" "mongosh" "redis-cli" "npx" "bunx" "uvx" "pipx" "mise" "direnv"
+      "devbox" "parallel" "flock" "chroot" "unshare" "nsenter" "systemd-run" "su" "runuser" "pkexec" "screen" "script" "tmux" "at"
+      "batch" "crontab" "fd" "fdfind" "ssh" "nc" "socat" "nix-shell" "open" "xdg-open"))
+  ;; What a user would want to see each time, as it takes away or writes over
+  ;; what it is pointed at, or brings and sends what it is told to.
+  (define destroyers
+    '("rm" "rmdir" "unlink" "shred" "mv" "cp" "ln" "install" "dd" "truncate" "tee" "tar" "rsync" "scp" "sftp" "curl" "wget" "patch"
+      "chmod" "chown" "chgrp" "chattr" "setfacl" "mkfs" "fdisk" "parted" "wipefs" "mount" "umount" "kill" "pkill" "killall" "reboot"
+      "shutdown" "halt" "poweroff" "nix-env" "nix-collect-garbage" "az" "gcloud"))
   ;; Whose first argument, or first two, say what is done.
   (define with-one-word
-    '("apt" "apt-get" "brew" "bundle" "cargo" "cmake" "composer" "docker" "gem" "git" "go" "gradle" "helm" "jj" "kubectl" "make" "mvn"
-      "nix" "npm" "pip" "pnpm" "podman" "poetry" "rustup" "swift" "systemctl" "terraform" "tmux" "uv" "yarn"))
+    '("apt" "apt-get" "brew" "bundle" "cargo" "cmake" "composer" "docker" "docker-compose" "gem" "git" "go" "gradle" "helm" "jj" "kubectl"
+      "make" "mvn" "nix" "npm" "pip" "pnpm" "podman" "poetry" "rustup" "swift" "systemctl" "terraform" "uv" "yarn"))
   (define with-two-words
-    '("aws" "az" "gcloud" "gh" "npm run" "pnpm run" "yarn run" "docker compose" "git config" "git remote" "git stash" "git worktree"
-      "npm exec" "pnpm exec" "uv run" "nix develop" "nix run"))
+    '("aws" "gh" "npm run" "pnpm run" "yarn run" "npm cache" "docker builder" "docker buildx" "docker compose" "docker container"
+      "docker image" "docker network" "docker system" "docker volume" "podman container" "podman image" "podman network" "podman system"
+      "podman volume" "git remote" "git stash" "git worktree" "jj bookmark" "jj git" "jj op" "brew services" "helm repo" "kubectl config"
+      "kubectl rollout" "nix profile" "nix store" "terraform state" "uv pip"))
+  ;; The words of those that do as the programs above do.
+  (define destroying
+    '("push" "publish" "deploy" "reset" "clean" "clear" "prune" "purge" "rm" "rmi" "remove" "delete" "destroy" "drop" "erase" "terminate"
+      "uninstall" "autoremove" "abandon" "restore" "checkout" "switch" "rebase" "merge" "rollback" "replace" "apply" "kill" "stop"
+      "restart" "down" "disable" "mask" "mv" "cp" "gc" "pop" "install" "exec" "run" "eval" "shell" "dlx" "x" "foreach"))
+  (define destroying-together
+    '("git am" "git bisect" "git branch" "git config" "git difftool" "git filter-branch" "git filter-repo" "git mergetool"
+      "git reflog" "git submodule" "git tag" "git update-ref" "aws s3 sync" "gh api" "nix develop" "uv add" "npm add" "npm i" "npm init"
+      "npm create" "pnpm add" "pnpm i" "pnpm create" "yarn add" "yarn create" "go get"))
 
   (define (assignment? word)
     (let ([n (string-length word)])
@@ -147,19 +169,42 @@
   ;; The name of a program without the folder it is in.
   (define (named words) (cons (path-last (car words)) (cdr words)))
 
+  ;; python3.12, pip3 and mkfs.ext4 do as python, pip and mkfs, and so does RM
+  ;; where the system finds rm by it.
+  (define (known-name word)
+    (let* ([before-dot (let loop ([i 0]) (if (or (= i (string-length word)) (char=? (string-ref word i) #\.)) i (loop (+ i 1))))]
+           [end (let loop ([i before-dot]) (if (and (> i 0) (char-numeric? (string-ref word (- i 1)))) (loop (- i 1)) i))])
+      (string-downcase (substring word 0 end))))
+
+  (define (split-at-hyphens word)
+    (let loop ([i 0] [from 0] [found '()])
+      (cond
+        [(= i (string-length word)) (cons (substring word from i) found)]
+        [(char=? (string-ref word i) #\-) (loop (+ i 1) (+ i 1) (cons (substring word from i) found))]
+        [else (loop (+ i 1) from found)])))
+
+  ;; A program, and its subcommand where it has them, with any words after. But
+  ;; for one that destroys, or runs others, only the command itself.
   (define (pattern-for text words)
     (define exact (and (not (has? text #\*)) text))
+    (define known (cons (known-name (car words)) (cdr words)))
     (define (plain? word) (not (or (string=? word "") (char=? (string-ref word 0) #\-) (has? word #\* #\$ #\space #\~ #\{))))
+    (define (first n) (if (< (length known) n) "" (joined (list-head known n))))
+    (define (destroys? n)
+      (define word (list-ref known (- n 1)))
+      (or (member (first 2) destroying-together) (member (first 3) destroying-together)
+          (member (known-name word) (append shells runners interpreters))
+          (exists (lambda (word) (member word destroying)) (split-at-hyphens word))))
     (define (prefix n)
-      (if (and (>= (length words) n) (for-all plain? (list-head words n)))
+      (if (and (>= (length words) n) (for-all plain? (list-head words n)) (not (and (> n 1) (destroys? n))))
           (string-append (joined (list-head words n)) " *")
           exact))
     (cond
-      [(or (assignment? (car words)) (has? (car words) #\/) (member (car words) (append shells runners interpreters declarers))) exact]
-      [(or (member (car words) with-two-words)
-           (and (pair? (cdr words)) (member (joined (list-head words 2)) with-two-words)))
-       (prefix 3)]
-      [(member (car words) with-one-word) (prefix 2)]
+      [(or (assignment? (car words)) (has? (car words) #\/)
+           (member (car known) (append shells runners interpreters destroyers declarers)))
+       exact]
+      [(or (member (car known) with-two-words) (member (first 2) with-two-words)) (prefix 3)]
+      [(member (car known) with-one-word) (prefix 2)]
       [else (prefix 1)]))
 
   (define (runner? words) (member (path-last (car words)) runners))

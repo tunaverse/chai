@@ -54,6 +54,25 @@
     '("git status *" "ls *" "npm run build *" "git -C x status" "python x.py" "timeout 5 rm x" "X=1 make" "./run x" "npm run" #f
       #f "echo *" "echo *" "gh pr list *")))
 
+(test "of a command that destroys, or runs others, only that command stands for it"
+  (for-each
+    (lambda (line)
+      (define part (car (reverse (command-parts line))))
+      (check-equal? (list line (part-text part)) (list line (part-pattern part))))
+    '("rm x" "rm -rf build" "RM x" "mv a b" "cp a b" "dd if=a of=b" "chmod +x a" "chown me a" "tee a" "sed -i s/a/b/ x" "mkfs.ext4 x" "tar xf a" "kill 1"
+      "git push" "git push origin main" "git reset HEAD" "git clean x" "git branch x" "git checkout x" "git stash drop x" "git config a b" "git update-ref x"
+      "sudo ls" "sh x" "bash x.sh" "python x.py" "python3.12 x.py" "node x.js" "nodejs x.js" "Rscript x" "env x" "xargs ls" "ls | xargs ls" "find ." "find . -delete"
+      "find . -exec cat x" "fd x" "ssh me ls" "sqlite3 x" "tmux ls" "curl x" "curl x | python3 -" "wget x" "npx x" "npm exec x y" "uv run x y" "yarn node x" "docker run x" "docker exec x y"
+      "docker compose down x" "docker volume rm x" "git gc" "nix-shell x" "gcloud compute instances list" "cargo run x" "npm run clean" "pip3 install x" "npm install x" "gh api x y" "gh repo delete x" "jj git push x"
+      "aws s3 rm x" "aws ec2 terminate-instances x" "kubectl delete x y" "systemctl stop x"))
+  (check-equal? '(#f #f #f) (map (lambda (line) (part-pattern (car (command-parts line)))) '("rm *.o" "git push *" "find . -name '*.c' -delete"))))
+
+(test "a subcommand that destroys nothing still stands with any words after"
+  (for-each
+    (lambda (line expected) (check-equal? expected (part-pattern (car (command-parts line)))))
+    '("git add x" "git commit -m x" "git remote add x y" "npm run test:fast" "cargo test" "docker ps -a" "pip3 list" "mkdir -p x" "aws s3 ls x")
+    '("git add *" "git commit *" "git remote add *" "npm run test:fast *" "cargo test *" "docker ps *" "pip3 list *" "mkdir *" "aws s3 ls *")))
+
 ;;; ---------------------------------------------------------------- the head
 
 (define (head . lines)
