@@ -57,6 +57,15 @@
     (check-equal? "two" (said folder use!))
     (check (contains? (condition-text (caddr (car (update-plugins! (path-join folder "data"))))) url))))
 
+(test "a plugin follows its main branch when that gets another name"
+  (with-repository (folder repository url)
+    (define (use!) (use-plugin url))
+    (check-equal? "one" (said folder use!))
+    (sh repository "git branch -m main trunk")
+    (commit! repository "two")
+    (check-equal? (head repository) (caddr (car (update-plugins! (path-join folder "data")))))
+    (check-equal? "two" (said folder use!))))
+
 (test "a plugin at a commit stays there, and is fetched when that is new"
   (with-repository (folder repository url)
     (define first (head repository))

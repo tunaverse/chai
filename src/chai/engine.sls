@@ -33,13 +33,6 @@
     (check-engine who engine)
     (check-text who session))
 
-  (define (checked-settings who registry settings)
-    (let ([json (settings->json settings)])
-      (check who "a list of settings with their values" json settings)
-      (let ([problem (wrong-settings registry json)])
-        (when problem (assertion-violation who problem)))
-      json))
-
   (define (check-session-id who id)
     (check who "an id for a session: letters, digits, dots, - and _" (session-id? id) id))
 

@@ -53,6 +53,33 @@
     (wait engine s)
     (check-equal? '(("echo" "done" "a!")) (results engine s))))
 
+(test "a hook that gives nothing for a result leaves it, and one that goes wrong withholds it"
+  (for-each
+    (lambda (heard expected)
+      (with-script (script engine s) '(("go" ((call "echo" ("text" . "a"))) "end")) (echo (hook 'result "sees" heard))
+        (say engine s "go")
+        (check (contains? (caddr (car (results engine s))) expected))))
+    (list (lambda (call outcome) #f) (lambda (call outcome) 5) (lambda (call outcome) (car 1)))
+    '("a" "withheld: the hook \"sees\" gave 5" "withheld: the hook \"sees\" raised")))
+
+(test "a hook that leaves a call no arguments does so"
+  (with-script (script engine s) '(("go" ((call "says" ("text" . "a"))) "end"))
+    ((tool "says" (lambda (call) (done (if (call-argument call "text") "some" "none")))) (hook 'call-arguments "empties" (lambda (call) '())))
+    (say engine s "go")
+    (check-equal? "none" (caddr (car (results engine s))))))
+
+(test "what was typed is kept, with an image too, when a hook changes the message"
+  (with-script (script engine s) '()
+    ((hook 'message "expands" (lambda (session content origin) (if (pair? content) (cons (make-text "All of it. ") (cdr content)) #f))))
+    (send! engine s (list (make-text "/look ") (make-image "image/png" (tiny-png 7)) (make-text "here")))
+    (wait engine s)
+    (let ([message (last-body engine s "user-message")])
+      (check-equal? "/look here" (get message "typed"))
+      (check-equal? "All of it. " (get (vector-ref (get message "parts") 0) "text")))
+    (send! engine s (list (make-image "image/png" (tiny-png 7)) (make-text "")))
+    (wait engine s)
+    (check-equal? #f (get (last-body engine s "user-message") "typed"))))
+
 (test "no, and stop: the call is not made, and what waits comes back"
   (with-script (script engine s) '(("go" ((call "echo")) "end"))
     (echo (hook 'call "asks" (lambda (call judged) (ask "?"))))

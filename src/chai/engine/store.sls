@@ -4,7 +4,7 @@
 (library (chai engine store)
   (export
     open-store close-store! keep-folder-while! tell-of-saves! store-trouble disk-trouble? storage
-    draft save! save-patiently! save-when! save-when-patiently! copy-session! copy-session-patiently!
+    draft save! save-patiently! save-while! save-while-patiently! save-when! save-when-patiently! copy-session! copy-session-patiently!
     import-session! delete-session!
     set-meta! set-meta-patiently!
     session-state branch-at forget-states!
@@ -251,13 +251,19 @@
   (define save!
     (case-lambda
       [(store session expected drafts) (save! store session expected drafts #f)]
-      [(store session expected drafts there) (save-as #f store session expected drafts there)]))
+      [(store session expected drafts there) (save-as #f store session expected drafts there (lambda (state-of) #t))]))
 
   ;; The same, but on a full disk it waits.
   (define save-patiently!
     (case-lambda
       [(store session expected drafts) (save-patiently! store session expected drafts #f)]
-      [(store session expected drafts there) (save-as #t store session expected drafts there)]))
+      [(store session expected drafts there) (save-as #t store session expected drafts there (lambda (state-of) #t))]))
+
+  ;; The same, but #f also when HOLDS? says so. It is asked by the thread that
+  ;; saves, so that nothing comes between, and gets what gives the state of any
+  ;; session.
+  (define (save-while! store session expected drafts holds?) (save-as #f store session expected drafts #f holds?))
+  (define (save-while-patiently! store session expected drafts holds?) (save-as #t store session expected drafts #f holds?))
 
   ;; In a batch, after the records that STATE is of. Gives what save! gives.
   (define (save-drafts! store batch session state drafts there time)
@@ -282,7 +288,7 @@
             (note-saved! batch session type (draft-body d) state next)
             (loop (cdr rest) next (cons (cons n id) saved))))))
 
-  (define (save-as patient? store session expected drafts there)
+  (define (save-as patient? store session expected drafts there holds?)
     (order! store patient?
       (lambda (batch)
         (define changes (batch-changes batch))
@@ -294,6 +300,7 @@
         (cond
           [(exists saved-before drafts) => list]
           [(and expected (not (= expected (state-n state)))) #f]
+          [(not (holds? (lambda (session) (batch-state store batch session)))) #f]
           [(> (state-n state) 0) (save-drafts! store batch session state drafts there time)]
           [(string=? (draft-type (car drafts)) "created")
            (insert-session! changes session time)

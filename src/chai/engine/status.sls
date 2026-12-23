@@ -81,22 +81,18 @@
       (status (state-of engine session))))
 
   (define (children engine session state)
-    (define (child id call work)
-      (if (and id (stored-session-exists? (storage (engine-store engine)) id))
-          (list
-            (object (field "session" id) (field "call" call) (optional "work" work)
-              (filter
-                (lambda (entry) (member (car entry) '("activity" "reason" "turn" "requests" "children")))
-                (session-status engine id))))
-          '()))
+    (define (of-call call child work)
+      (map (lambda (id)
+             (object (field "session" id) (field "call" call) (optional "work" work)
+               (filter
+                 (lambda (entry) (member (car entry) '("activity" "reason" "turn" "requests" "children")))
+                 (session-status engine id))))
+           (children-of-call engine session call child)))
     (append
       (apply append
-        (map (lambda (c)
-               (if (eq? (call-state-status c) 'started)
-                   (child (or (call-state-child c) (child-id session (call-state-id c))) (call-state-id c) #f)
-                   '()))
+        (map (lambda (c) (if (eq? (call-state-status c) 'started) (of-call (call-state-id c) (call-state-child c) #f) '()))
              (state-calls state)))
-      (apply append (map (lambda (w) (child (work-child w) (work-call w) (work-name w))) (state-works state)))))
+      (apply append (map (lambda (w) (of-call (work-call w) (work-child w) (work-name w))) (state-works state)))))
 
   ;; What a client has not been told yet is only a place in the records and
   ;; in the live text, so a slow one costs nothing.

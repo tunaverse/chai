@@ -61,8 +61,8 @@
               (when (file-exists? init)
                 (parameterize ([source-directories (list (settings-folder))]) (load-plugin init))))))))
     (cond
-      [(eq? (car result) 'raised)
-       (string-append "init.ss did not load: " (condition-text (cadr result)))]
+      [(eq? (ending-how result) 'raised)
+       (string-append "init.ss did not load: " (condition-text (ending-value result)))]
       [(registry-problem registry)
        => (lambda (problem) (string-append "in the settings of init.ss, " problem))]
       [else #f]))

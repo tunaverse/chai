@@ -1,6 +1,7 @@
 ;;; Agents that others start: in the background, with their parent's
 ;;; conversation, asked again, asking their parent, and with little time.
 (import (chezscheme) (test) (support) (scripted) (program) (ai) (chai engine) (chai plugin) (chai tools work)
+  (only (ai provider) provider-answer) (only (ai conversation) reply-with-cost)
   (only (ai format) request-system request-tools request-messages request-session)
   (only (chai engine system) path-join ensure-folder! remove-tree! random-id pause! monotonic-milliseconds))
 
@@ -215,3 +216,149 @@
     (answer! engine s (get (vector-ref (get (session-state engine s) "requests") 0) "id") '(("1" . "x")))
     (wait engine s)
     (check-equal? "done" (get (last-body engine s "turn-ended") "reason"))))
+
+(define (answer-it! engine child . more)
+  (apply answer! engine child (get (vector-ref (get (session-state engine child) "requests") 0) "id") more))
+
+(test "a message to an agent whose result is being looked at is answered, and its parent told of that"
+  (let ([looking? #f] [go-on? #f])
+    (with-agents (script engine s) '(("go" ((call "subagent" ("task" . "look") ("background" . #t))) "started") ("look" "found it") ("and more" "found more"))
+      ((hook 'result "looks"
+         (lambda (call outcome)
+           (when (equal? (call-name call) "subagent") (set! looking? #t) (let loop () (unless go-on? (pause! 3) (loop))))
+           outcome)))
+      (say engine s "go")
+      (eventually "the hook looks" (lambda () looking?))
+      (send-to-work! engine s "subagent-1" "and more")
+      (eventually "it is answered" (lambda () (= 2 (count-of "turn-ended" engine (child-id-of engine)))))
+      (set! go-on? #t)
+      (eventually "it ends" (lambda () (null? (goes-on engine s))))
+      (wait engine s)
+      (check-equal? 1 (count-of "work-ended" engine s))
+      (check (contains? (get (vector-ref (get (last-body engine s "work-ended") "parts") 0) "text") "found more"))
+      (check-equal? 'out-of-date (call-refused (lambda () (send-to-work! engine s "subagent-1" "too late")))))))
+
+(define-syntax with-message-settings
+  (syntax-rules ()
+    [(_ (engine s child) lines settings add body ...)
+     (with-agents (script engine s) lines (gate-that-opens (lambda () add))
+       (shut!)
+       (send! engine s "go" 'follow-up #f settings)
+       (wait engine s)
+       (check-equal? 1 (count-of "turn-ended" engine s))
+       (open-it!)
+       (let ([child (child-id-of engine)]) body ...))]))
+(define open? #f)
+(define (shut!) (set! open? #f))
+(define (open-it!) (set! open? #t))
+(define gate-that-opens (tool "gate" (lambda (call) (let loop () (unless (or open? (call-cancelled? call)) (pause! 3) (loop))) (done "open")) #f #f '(reads-only)))
+
+(test "the rules and the mode of a message hold for the agents that it began, also once its turn has ended"
+  (define (lines . more)
+    `(("go" ((call "subagent" ("task" . "look") ("background" . #t) ,@more)) "started") ("look" ((call "gate")) ((call "bash" ("command" . "rm x"))) "tried")))
+  (with-message-settings (engine s child) (lines) '((rules (bash deny))) (void)
+    (eventually "it ends" (lambda () (null? (goes-on engine s))))
+    (check-equal? '("done" "denied") (outcomes engine child))
+    (check (contains? (cadr (texts engine child)) "the message that began this")))
+  (with-message-settings (engine s child) (lines '("agent" . "free")) '((mode . ask)) (register-agent! "free" '((description . "x") (mode . allow)))
+    (eventually "it asks" (lambda () (pair? (vector->list (get (session-state engine child) "requests")))))
+    (answer-it! engine child 'deny)
+    (eventually "it ends" (lambda () (null? (goes-on engine s))))
+    (check-equal? '() (ran))))
+
+(test "of an agent that is asked again it is the message for which that is done"
+  (with-agents (script engine s)
+    '(("go" ((call "subagent" ("task" . "look"))) "well") ("look" "found it")
+      ("once more" ((call "subagent" ("task" . "try") ("background" . #t) ("again" . "?"))) "good")
+      ("try" ((call "gate")) ((call "bash" ("command" . "rm x"))) "tried"))
+    (gate-that-opens
+     (hook 'call-arguments "names"
+       (lambda (call)
+         (define (name-of child) (let ([id (session-id child)]) (substring id (+ 1 (string-length (session-id (call-session call)))) (string-length id))))
+         (and (equal? (call-argument call "again") "?")
+              (list (cons "task" "try") (cons "background" #t) (cons "again" (name-of (car (session-children (call-session call))))))))))
+    (shut!)
+    (say engine s "go")
+    (send! engine s "once more" 'follow-up #f '((rules (bash deny))))
+    (wait engine s)
+    (check-equal? 2 (count-of "turn-ended" engine s))
+    (open-it!)
+    (eventually "it ends" (lambda () (null? (goes-on engine s))))
+    (check-equal? '("done" "denied") (outcomes engine (child-id-of engine)))))
+
+(define (paid script cost)
+  (lambda ()
+    (register-provider! "scripted"
+      (make-provider "scripted" (lambda (request) (reply-with-cost ((provider-answer (script-provider script)) request) cost))))))
+
+(test "what subagents spend counts for the limit of the turn, and each may spend no more than is left of it"
+  (with-agents (script engine s)
+    '(("go" ((call "subagent" ("task" . "look"))) "well") ("look" ((call "ls")) ((call "ls")) ((call "ls")) "found it")
+      ("both" ((call "subagent" ("task" . "look")) (call "subagent" ("task" . "look") ("agent" . "poor"))) "well"))
+    ((lambda () ((paid script 1))) (lambda () (register-agent! "poor" '((description . "x") (cost . 1.5)))))
+    (change-settings! engine s '((cost . 3)))
+    (say engine s "go")
+    (check-equal? '("limit" "the turn reached its limit of $3") (map (lambda (f) (get (last-body engine s "turn-ended") f)) '("reason" "message")))
+    (check-equal? 1 (count-of "message" engine s))
+    (let ([child (child-id-of engine)])
+      (check-equal? 2 (count-of "message" engine child))
+      (check-equal? "the turn reached its limit of $2" (get (last-body engine child "turn-ended") "message")))
+    (say engine s "both")
+    (check-equal? '(1.5 2 2) (sort < (map (lambda (e) (get (session-state engine (get e "session")) "settings" "cost")) (children-made engine))))))
+
+;;; ---------------------------------------------------------------- several of one call
+
+(define (flow . names)
+  (define (run call)
+    (define (ask name)
+      (let ([child (create-child-session! call '() name)])
+        (send-message! child (string-append "task " name) '((request . "task")))
+        child))
+    (define (end child)
+      (let-values ([(reason why) (wait-for-session child)]) (format "~a: ~a" reason (session-last-reply child))))
+    (let ([first (map ask (list-head names 2))])
+      (let ([ends (map end first)]) (done (format "~{~a~^, ~}" (append ends (map (lambda (name) (end (ask name))) (list-tail names 2))))))))
+  (tool "flow" (lambda (call) (intend! call '()) (call-background! call) (run call)) (lambda (call data) (run call))
+    (lambda (call data) (for-each (lambda (name) (cancel-session! (child-session call name))) names))))
+
+(define (output-of spent) (apply + (map (lambda (e) (get e "output")) (vector->list spent))))
+(test "a script in the background starts agents by the names of its steps, and finds them when it runs again"
+  (let ([folder (path-join "/var/tmp" (string-append "chai-test-" (random-id)))] [script (make-script '(("go" ((call "flow")) "started") ("task b" ((call "gate")) "b is done") ("task c" ((fail quota "no money" #f)))))])
+    (define plugins (program-plugins folder script (lambda () (gate-that-opens) ((flow "a" "b" "c")))))
+    (ensure-folder! (work-folder-of folder))
+    (shut!)
+    (call-with-engine folder plugins
+      (lambda (engine)
+        (create-session! engine (work-folder-of folder) '() "s")
+        (say engine "s" "go")
+        (eventually "one is done, and one waits"
+          (lambda () (equal? '("idle" "working") (sort string<? (map (lambda (c) (get c "activity")) (children engine "s"))))))
+        (check-equal? '("flow-1" "flow-1") (map (lambda (c) (get c "work")) (children engine "s")))))
+    (open-it!)
+    ;; The first engine gives the folder up once the script has seen that it is
+    ;; closed.
+    (let ([engine #f])
+      (eventually "the folder is free"
+        (lambda ()
+          (guard (c [(contains? (condition-text c) "another Chai") #f]) (set! engine (open-engine (path-join folder "data") plugins)) #t)))
+      (eventually "it ends" (lambda () (null? (goes-on engine "s"))))
+      (wait engine "s")
+      (check (contains? (get (vector-ref (get (last-body engine "s" "work-ended") "parts") 0) "text") "done: ok task a, done: b is done, failed: #f"))
+      (let ([made (map (lambda (e) (get e "session")) (children-made engine))])
+        (check-equal? 3 (length made))
+        (check-equal? (apply + (map (lambda (child) (output-of (get (session-state engine child) "spent"))) made))
+          (output-of (get (last-body engine "s" "work-ended") "spent")))
+        (for-each (lambda (child) (check-equal? 1 (count-of "user-message" engine child))) made))
+      (delete-session! engine "s")
+      (check-equal? '() (list-sessions engine))
+      (close-engine engine 0))
+    (remove-tree! folder)))
+
+(test "two steps of one call with one name are the script's error, and so is a name that is none"
+  (for-each
+    (lambda (names why)
+      (with-agents (script engine s) '(("go" ((call "flow")) "started")) ((apply flow names))
+        (say engine s "go")
+        (eventually "it ends" (lambda () (null? (goes-on engine s))))
+        (check-equal? why (get (vector-ref (get (last-body engine s "work-ended") "parts") 0) "text"))))
+    '(("a" "b" "a") ("a" "b.c")) '("flow: there are two steps named \"a\", and each must have a name of its own" "child-session: \"b.c\" is not a name of letters, digits, - and _")))

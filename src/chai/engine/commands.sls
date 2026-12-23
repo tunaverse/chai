@@ -26,6 +26,10 @@
   (define (earlier engine session request)
     (let ([row (and request (stored-request (from engine) session request))])
       (and row (record->json row))))
+  ;; What DO gives, the place of what it saved, unless that was done before.
+  (define (once engine session request do)
+    (let ([before (earlier engine session request)])
+      (if before (cons (json-ref before "n") (json-ref before "id")) (do))))
 
   ;; It names a folder too.
   (define (session-id? id)
@@ -114,7 +118,8 @@
   (define (session-entry engine session)
     (let ([row (stored-session (from engine) session)]) (and row (row->entry engine row (list session)))))
 
-  ;; As export gives them. A turn that they leave open waits for the user.
+  ;; As export gives them. A turn that they leave open waits for the user. A
+  ;; parent must come first, as whoever follows them back would never end.
   (define (import! engine session records)
     (define (text? x) (and (string? x) (not (string=? x ""))))
     (define (part-is-safe? part) (let ([name (json-ref part "file")]) (or (not name) (content-name? name))))
@@ -124,9 +129,19 @@
            (member (json-ref r "unknown") '("ignore" "stop")) (fixnum? (json-ref r "version")) (fixnum? (json-ref r "time"))
            (let ([body (json-ref r "body")])
              (and (or (null? body) (pair? body)) (for-all part-is-safe? (items (json-ref body "parts")))))))
-    (unless (and (pair? records) (for-all record? records)) (refuse 'refused "these are not the records of a session"))
+    (define (in-order?)
+      (define ids (make-hashtable string-hash string=?))
+      (for-all
+        (lambda (r)
+          (define id (json-ref r "id"))
+          (and (not (hashtable-contains? ids id)) (or (not (json-ref r "parent")) (hashtable-contains? ids (json-ref r "parent")))
+               (begin (hashtable-set! ids id #t) #t)))
+        records))
+    (define (as-it-was? state)
+      (and (idle? state) (null? (state-allowed state)) (null? (state-questions state)) (not (state-parent state))))
+    (unless (and (pair? records) (for-all record? records) (in-order?)) (refuse 'refused "these are not the records of a session"))
     (import-session! (engine-store engine) session records
-      (lambda (state) (if (idle? state) '() (list (draft "resumed" (object (field "after" "import")))))))
+      (lambda (state) (if (as-it-was? state) '() (list (draft "resumed" (object (field "after" "import")))))))
     (go-on-with-works! engine session)
     (wake-session! engine session))
 
@@ -139,8 +154,6 @@
     (define told (if (and files works) (string-append files "\n\n" works) (or files works)))
     (copy-session! store session (place-id place) to (optional "told" told) '())
     (place-messages place))
-
-  (define (ids-of pending) (list->vector (map pending-id pending)))
 
   (define (messages-of engine session ids)
     (map (lambda (id)
@@ -205,6 +218,8 @@
   ;; GIVEN is what the user said: value, allow, deny or stop, with scope and
   ;; words, to an approval; or answers, by the names of the fields.
   (define (answer-request! engine session id given request)
+    (once engine session request (lambda () (answer-now! engine session id given request))))
+  (define (answer-now! engine session id given request)
     (define state (state-of engine session))
     (define (get name) (json-ref given name))
     (define (wrong what . irritants) (apply refuse 'out-of-date what irritants))
@@ -221,16 +236,12 @@
         [else (wrong "the scope of an answer is once, session or always, not" (get "scope"))]))
     ;; Before it is saved, as one that cannot be acted on was not given.
     (define (hear-hooks)
-      (for-each
-        (lambda (hook)
-          (let* ([result
-                  (run-hook engine hook (lambda () #f) (view-of engine session state)
-                    (object (field "id" id) body) given)]
-                 [said (and (eq? (car result) 'returned) (cadr result))])
-            (cond
-              [(and (verdict? said) (eq? (verdict-kind said) 'deny)) (refuse 'refused (verdict-text said))]
-              [(not (eq? (car result) 'returned)) (refuse 'refused (hook-trouble hook result))])))
-        (registered-hooks (registry-of engine state) 'answer)))
+      (define question (object (field "id" id) body))
+      (through-hooks engine (registry-of engine state) 'answer (lambda () #f) #f
+        (lambda (value) (list (view-of engine session state) question given)) verdict?
+        (lambda (said hook value next)
+          (if (eq? (verdict-kind said) 'deny) (refuse 'refused (verdict-text said)) (next value)))
+        (lambda (trouble hook value next) (refuse 'refused trouble))))
     (define (check-answers)
       (for-each
         (lambda (question)
@@ -240,15 +251,14 @@
                         (string? answer))
               (wrong "there is no answer to" (json-ref question "name")))))
         (items (json-ref body "questions"))))
-    (unless (earlier engine session request)
-      (cond
-        [(json-ref body "questions") (check-answers)]
-        [else
-         (unless (member (get "value") '("allow" "deny" "stop"))
-           (wrong "an approval is answered with allow, deny or stop, not" (get "value")))
-         (when (and stop? (not (asked-call asked))) (wrong "there is no turn to stop"))
-         (check-scope)])
-      (hear-hooks))
+    (cond
+      [(json-ref body "questions") (check-answers)]
+      [else
+       (unless (member (get "value") '("allow" "deny" "stop"))
+         (wrong "an approval is answered with allow, deny or stop, not" (get "value")))
+       (when (and stop? (not (asked-call asked))) (wrong "there is no turn to stop"))
+       (check-scope)])
+    (hear-hooks)
     (save-one! engine session "answer"
       (object (field "request" id) (optional "value" (get "value")) (optional "scope" (get "scope"))
         (optional "words" (get "words")) (optional "answers" (get "answers"))
@@ -263,14 +273,23 @@
   ;; Of a user, or of the agent whose work it is: ORIGIN says. A question that
   ;; the work has for that agent is answered with it.
   (define (message-work! engine session name text origin request)
-    (define w (or (find-work (state-of engine session) name) (refuse 'out-of-date "no such work goes on" name)))
+    (define sent-to
+      (and request (find (lambda (child) (stored-request (from engine) child request)) (stored-children (from engine) session))))
+    (once engine sent-to request (lambda () (message-now! engine session name text origin request))))
+  (define (message-now! engine session name text origin request)
+    (define w (or (find-work (state-of engine session) name) (no-such-work name)))
     (define child (or (work-child w) (refuse 'out-of-date "this work takes no messages" name)))
     (define question
       (find (lambda (r) (equal? (json-ref (asked-body r) "to") "parent")) (state-requests (state-of engine child))))
     (if question
         (answer-request! engine child (asked-id question)
           (object (field "answers" (object (field "answer" text))) (field "origin" origin)) request)
-        (post-message! save! engine child text origin (object (field "mode" "steer")) request)))
+        (post-message!
+          ;; Once the work has ended, nobody hears what its session says.
+          (lambda (store child expected drafts)
+            (or (save-while! store child expected drafts (lambda (state-of) (find-work (state-of session) name))) (no-such-work name)))
+          engine child text origin (object (field "mode" "steer")) request)))
+  (define (no-such-work name) (refuse 'out-of-date "no such work goes on" name))
 
   (define (change! engine session settings request)
     (define state (state-of engine session))
@@ -284,8 +303,10 @@
 
   ;; From here on, on this branch, the model is not shown these records.
   (define (hide! engine session ids request)
-    (when (state-open? (state-of engine session)) (refuse-working session))
-    (save-one! engine session "hidden" (object (field "records" (list->vector ids))) request))
+    (once engine session request
+      (lambda ()
+        (when (state-open? (state-of engine session)) (refuse-working session))
+        (save-one! engine session "hidden" (object (field "records" (list->vector ids))) request))))
 
   (define (label-record! engine session id text request)
     (unless (stored-record (from engine) session id)

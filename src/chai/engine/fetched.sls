@@ -52,17 +52,25 @@
     (let ([lock (let loop () (or (lock-file! (path-join place "lock")) (begin (pause! 50) (loop))))])
       (dynamic-wind void thunk (lambda () (close-port lock)))))
 
+  ;; Where the address has its main branch, whatever that is called by now. The
+  ;; copy's own HEAD names the one that there was when it was made.
+  (define newest "refs/remotes/origin/HEAD")
+
   (define (fetch! url repository)
-    (must-git url "-C" repository "fetch" "--quiet" "--prune" "origin" "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"))
+    (must-git url "-C" repository "fetch" "--quiet" "--prune" "origin" "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
+      (string-append "+HEAD:" newest)))
 
   ;; The folder with the files of COMMIT, or of the main branch when it is #f.
   (define (files-of url place commit)
     (define repository (repository-in place))
-    (made! repository (lambda (new) (must-git url "clone" "--quiet" "--bare" "--" url new)))
-    (let* ([name (or commit "HEAD")]
+    (made! repository
+      (lambda (new)
+        (must-git url "clone" "--quiet" "--bare" "--" url new)
+        (fetch! url new)))
+    (let* ([name (or commit newest)]
            [id (or (commit-of repository name)
                    (begin (fetch! url repository) (commit-of repository name))
-                   (error 'use-plugin (format "~a has no commit ~a" url name)))]
+                   (error 'use-plugin (format "~a has no commit ~a" url (or commit "on its main branch"))))]
            [files (path-join place id)])
       (made! files
         (lambda (new)
@@ -99,11 +107,11 @@
     (define (update place)
       (define repository (repository-in place))
       (define url (must-git place "-C" repository "config" "remote.origin.url"))
-      (define before (commit-of repository "HEAD"))
+      (define before (commit-of repository newest))
       (list url before
         (guard (c [(error? c) c])
           (call-with-place place (lambda () (fetch! url repository)))
-          (commit-of repository "HEAD"))))
+          (commit-of repository newest))))
     (if (file-directory? all)
         (map update
           (filter (lambda (place) (file-exists? (repository-in place)))

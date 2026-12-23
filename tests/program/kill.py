@@ -58,6 +58,22 @@ def token():
     return "t%d" % serial
 
 
+def mode_at(rows, n):
+    """What was chosen since the agent was, then what the agent has, what was chosen before, and what the session began with."""
+    configured, chosen, by_hand, agents = "allow", None, False, None
+    for r in rows:
+        if r["n"] < n and r["type"] == "settings":
+            settings = r["body"]["settings"]
+            if r["body"]["layer"] == "configured":
+                configured = settings.get("mode") or configured
+                continue
+            if "agent" in settings:
+                agents, by_hand = (settings["agent"] or {}).get("mode"), False
+            if "mode" in settings:
+                chosen, by_hand = settings["mode"], True
+    return (by_hand and chosen) or agents or chosen or configured
+
+
 def agent_at(rows, n):
     chosen = [r["body"]["settings"]["agent"] for r in rows if r["n"] < n and r["type"] == "settings" and r["body"]["layer"] == "chosen" and "agent" in r["body"]["settings"]]
     return (chosen or [None])[-1] and chosen[-1].get("name")
@@ -654,6 +670,17 @@ class Trial:
                 if all(agent_at(rows, n) == "careful" for n in began):
                     bad("%s ran, which its agent may not run" % t)
                 counts["commands that some agents may not run"] += 1
+            if name == "bash" and ran:
+                # As each writes to a file, no yes for longer covers another, so each has one of its own. It may have been judged
+                # at any moment between the reply and its start.
+                command, asked = calls[b["call"]]["arguments"], {x["id"]: x["n"] for x in rows if x["type"] == "request" and x["body"].get("call") == b["call"]}
+                yes = [x["n"] for x in rows if x["type"] == "answer" and x["body"]["request"] in asked and x["body"].get("value") == "allow"]
+                began = [x["n"] for x in rows if x["type"] == "tool-started" and x["body"]["call"] == b["call"]]
+                since = [x["n"] for x in rows if b["call"] in calls_of(x)]
+                always = all(mode_at(rows, n) == "ask" for n in range(since[0], began[0] + 1))
+                if ("#approve" in command or always) and not (yes and yes[0] < began[0]):
+                    bad("%s ran without the yes that it needed" % t)
+                counts["commands that needed a yes"] += "#approve" in command or always
             if name == "ledger" and ledger.get(t, 0) != (outcome == "done") and outcome != "cancelled":
                 bad("ledger %s is %s, and there %d times" % (t, outcome, ledger.get(t, 0)))
             if name == "edit":

@@ -36,15 +36,11 @@
     ;; The names that the hooks leave. One that goes wrong is passed over: it
     ;; chooses what is offered, and not what may run.
     (define left
-      (fold-left
-        (lambda (names hook)
-          (let* ([result (run-hook engine hook (lambda () #f) (view-of engine session state) names)]
-                 [said (and (eq? (car result) 'returned) (cadr result))])
-            (cond
-              [(and (not said) (eq? (car result) 'returned)) names]
-              [(and (list? said) (for-all string? said)) said]
-              [else (report session (hook-trouble hook result)) names])))
-        (map name-of chosen) (registered-hooks registry 'tools)))
+      (through-hooks engine registry 'tools (lambda () #f) (map name-of chosen)
+        (lambda (names) (list (view-of engine session state) names))
+        (lambda (said) (and (list? said) (for-all string? said)))
+        (lambda (said hook names next) (next said))
+        (lambda (trouble hook names next) (report session trouble) (next names))))
     (filter (lambda (t) (member (name-of t) left)) chosen))
 
   ;; The call as S has it while it has no result, or one that another call
@@ -85,7 +81,10 @@
             (mutable child)       ; #f, or the session that tool named for its work, and
                                   ; what that had spent before
             (mutable stopped?)    ; whether its work was told to end
-            (mutable nested)))    ; how many calls it has made
+            (mutable nested)      ; how many calls it has made
+            (mutable steps)       ; the names of the sessions that it has asked for
+            (mutable heard)))     ; the turn that its child had come to when the tool ended,
+                                  ; or #f while that was at work
   (define (attempt-id a) (call-state-id (attempt-call a)))
   (define (attempt-store a) (engine-store (attempt-engine a)))
   (define (attempt-state a) (state-of (attempt-engine a) (attempt-session a)))
@@ -98,7 +97,7 @@
         [(json-ref told "client") (client-tool engine told)]
         [else (find-tool (registry-of engine state) (call-state-name c))])
       (call-state-locks c) (and (eq? (call-state-status c) 'started) (list (call-state-data c))) #f #f
-      (and (call-state-child c) (cons (call-state-child c) (call-state-child-spent c))) #f 0))
+      (and (call-state-child c) (cons (call-state-child c) (call-state-child-spent c))) #f 0 '() #f))
   (define (attempt-in engine session state c)
     (new-attempt engine session state c (tool-named (call-state-name c) (state-tools state))))
 
@@ -258,7 +257,7 @@
     (when saved (put-in-background! (attempt-engine a) (attempt-session a) (attempt-id a)))
     name)
 
-  ;; The session that does the work of the call, or #f.
+  ;; The session that does all the work of the call, or #f.
   (define (child-of a)
     (or (and (attempt-child a) (car (attempt-child a)))
         (let ([child (child-id (attempt-session a) (attempt-id a))])
@@ -276,7 +275,11 @@
       (lambda (call words)
         (in-environments (registry-of engine (attempt-state a)) call words))
       (lambda () (to-background! a #f (lambda (name) '()))) (lambda () (and (work-of (attempt-state a) a) #t))
-      (lambda (name arguments) (run-nested! a name arguments))))
+      (lambda (name arguments) (run-nested! a name arguments)) (lambda (name) (begin-step! a name))))
+  (define (begin-step! a name)
+    (when (member name (attempt-steps a))
+      (errorf (attempt-tool-name a) "there are two steps named ~s, and each must have a name of its own" name))
+    (attempt-steps-set! a (cons name (attempt-steps a))))
   (define (own-folder a)
     (let ([path (work-folder (engine-folder (attempt-engine a)) (attempt-session a) (attempt-id a))])
       (ensure-folder! path)
@@ -293,6 +296,8 @@
 
   (define (settle a call)
     (define tool (attempt-tool a))
+    ;; It begins again from the top.
+    (attempt-steps-set! a '())
     (if (and tool (agent-tool-settle tool))
         (guard (x [(over? x) (raise x)] [#t (unknown (condition-text x))])
           (checked a (at-home tool (lambda () ((agent-tool-settle tool) call (car (attempt-intent a)))))))
@@ -317,17 +322,14 @@
         [(attempt-cancelled? a) (failed "This did not run.")]
         [else (start a call)])))
 
-  ;; What the hooks make of the arguments, or a verdict when one goes wrong.
+  ;; What the hooks make of the arguments, or #f when they leave them, or a
+  ;; verdict when one goes wrong.
   (define (changed-by-hooks engine registry call stop?)
-    (let loop ([hooks (registered-hooks registry 'call-arguments)] [call call] [changed #f])
-      (if (null? hooks)
-          changed
-          (let* ([result (run-hook engine (car hooks) stop? call)]
-                 [new (and (eq? (car result) 'returned) (cadr result))])
-            (cond
-              [(and (not new) (eq? (car result) 'returned)) (loop (cdr hooks) call changed)]
-              [(arguments? new) (loop (cdr hooks) (call-with-arguments call new) new)]
-              [else (deny (hook-trouble (car hooks) result))])))))
+    (through-hooks engine registry 'call-arguments stop? #f
+      (lambda (changed) (list (if changed (call-with-arguments call changed) call)))
+      arguments?
+      (lambda (said hook changed next) (next said))
+      (lambda (trouble hook changed next) (deny trouble))))
   (define (arguments? x)
     (and (list? x) (for-all (lambda (e) (and (pair? e) (string? (car e)))) x)
          (guard (c [(json-error? c) #f]) (json->string x) #t)))
@@ -336,10 +338,10 @@
   ;; arguments are changed before.
   (define (check-then-start a registry given unattended?)
     (let* ([engine (attempt-engine a)] [stop? (lambda () (attempt-cancelled? a))]
-           [changed (changed-by-hooks engine registry given stop?)]
-           [call (if (pair? changed) (call-with-arguments given changed) given)]
-           [verdict (if (verdict? changed) changed (verdict-of engine registry call stop?))])
-      (when (pair? changed) (attempt-changed-set! a changed))
+           [by-hooks (changed-by-hooks engine registry given stop?)] [changed (and (not (verdict? by-hooks)) by-hooks)]
+           [call (if changed (call-with-arguments given changed) given)]
+           [verdict (if (verdict? by-hooks) by-hooks (verdict-of engine registry call stop?))])
+      (when changed (attempt-changed-set! a changed))
       (case (verdict-kind verdict)
         [(allow)
          (attempt-rule-set! a (json-ref (verdict-details verdict) "rule"))
@@ -383,19 +385,32 @@
                 (not-run (format "The session's folder ~a is not there." (state-folder state)))]
                [(eq? how 'start) (start a call)]
                [else (check-then-start a registry call (state-setting state "unattended"))])])
+        (note-heard! a)
         (and outcome (after-hooks engine registry call outcome)))))
+
+  (define (note-heard! a)
+    (define child (child-of a))
+    (define s (and child (guard (c [(session-error? c) #f]) (state-of (attempt-engine a) child))))
+    (attempt-heard-set! a (and s (finished? s) (state-turn s))))
+
+  ;; Until the child of A is at rest again.
+  (define (wait-for-child a)
+    (define engine (attempt-engine a))
+    (define store (attempt-store a))
+    (define child (child-of a))
+    (let loop ()
+      (let ([version (version-of engine child)])
+        (unless (or (attempt-cancelled? a) (finished? (state-of engine child)))
+          (wait-store! store (lambda () (not (= version (session-version store child)))) 1000)
+          (loop)))))
 
   ;; A cancel can come before its tool has said what to end.
   (define (tell-tool-to-end a)
     (define state (attempt-state a))
-    (define (none . arguments) (void))
-    (define (yes . arguments) #t)
     (when (and (attempt-tool a) (agent-tool-cancel (attempt-tool a)) (attempt-intent a))
       (at-home (attempt-tool a)
         (lambda ()
-          ((agent-tool-cancel (attempt-tool a))
-           (call-for a state
-             (make-services none none none none yes (lambda () (own-folder a)) none none none none))
+          ((agent-tool-cancel (attempt-tool a)) (call-for a state (services-to-end (lambda () (own-folder a))))
            (car (attempt-intent a)))))))
 
   (define (trouble? c) (and c (not (session-gone? c))))
@@ -416,10 +431,11 @@
     (unless (wait-for-end (attempt-engine a) (attempt-session a) (lambda (s) (work-of s a)))
       (finish-work! a (make-outcome 'cancelled not-ended))))
 
-  ;; It can have gone to the background just before.
+  ;; It can have gone to the background just before. False as finish-work!
+  ;; says.
   (define (finish! a outcome)
-    (unless (finish-call! (attempt-engine a) (attempt-session a) (attempt-call a) outcome (first-said a))
-      (finish-work! a outcome)))
+    (or (finish-call! (attempt-engine a) (attempt-session a) (attempt-call a) outcome (first-said a))
+        (finish-work! a outcome)))
 
   ;; All of it is on a thread of its own.
   (define (run-attempt! a how)
@@ -428,7 +444,11 @@
     (define id (attempt-id a))
     (start-thread
       (lambda ()
-        (let ([outcome (outcome-of a how)]) (when outcome (finish! a outcome))))
+        (let loop ([how how])
+          (let ([outcome (outcome-of a how)])
+            (when (and outcome (not (finish! a outcome)))
+              (wait-for-child a)
+              (loop 'settle)))))
       (lambda (x)
         (when (trouble? x)
           (cond
@@ -511,18 +531,16 @@
   ;; Each hook is told what those before it came to, or #f. No later one can
   ;; lift a refusal, but it can answer a question.
   (define (verdict-of engine registry call cancelled?)
-    (let loop ([hooks (registered-hooks registry 'call)] [judged #f])
-      (if (null? hooks)
-          (or judged allow)
-          (let* ([result (run-hook engine (car hooks) cancelled? call judged)]
-                 [said (and (eq? (car result) 'returned) (cadr result))])
-            (cond
-              [(and (not said) (eq? (car result) 'returned)) (loop (cdr hooks) judged)]
-              [(not (verdict? said)) (deny (hook-trouble (car hooks) result))]
-              [(eq? (verdict-kind said) 'deny) said]
-              [(and judged (eq? (verdict-kind said) 'allow) (eq? (verdict-kind judged) 'allow))
-               (loop (cdr hooks) judged)]
-              [else (loop (cdr hooks) said)])))))
+    (define (allows? verdict) (and verdict (eq? (verdict-kind verdict) 'allow)))
+    (or
+      (through-hooks engine registry 'call cancelled? #f (lambda (judged) (list call judged)) verdict?
+        (lambda (said hook judged next)
+          (cond
+            [(eq? (verdict-kind said) 'deny) said]
+            [(and (allows? said) (allows? judged)) (next judged)]
+            [else (next said)]))
+        (lambda (trouble hook judged next) (deny trouble)))
+      allow))
 
   (define (ask-approval! a verdict)
     (define c (attempt-call a))
@@ -536,16 +554,14 @@
                          (replace-fields (introduction s c) (optional "arguments" (attempt-changed a)))))))))))
 
   (define (after-hooks engine registry call outcome)
-    (define (after hook outcome)
-      (let* ([result (run-hook engine hook (lambda () #f) call outcome)]
-             [new (and (eq? (car result) 'returned) (outcome? (cadr result)) (cadr result))]
-             [content
-              (if new (outcome-content new) (format "[The output is withheld: ~a]" (hook-trouble hook result)))]
-             [changed (make-outcome (outcome-kind outcome) content (and new (outcome-details new)))])
-        (if (outcome-ends-turn? (or new outcome)) (ending-turn changed) changed)))
+    (define (changed content details ends-turn?)
+      (let ([new (make-outcome (outcome-kind outcome) content details)]) (if ends-turn? (ending-turn new) new)))
     (if (memq (outcome-kind outcome) '(done failed))
-        (fold-left (lambda (outcome hook) (after hook outcome)) outcome
-          (registered-hooks registry 'result))
+        (through-hooks engine registry 'result (lambda () #f) outcome (lambda (outcome) (list call outcome)) outcome?
+          (lambda (said hook outcome next)
+            (next (changed (outcome-content said) (outcome-details said) (outcome-ends-turn? said))))
+          (lambda (trouble hook outcome next)
+            (next (changed (format "[The output is withheld: ~a]" trouble) #f (outcome-ends-turn? outcome)))))
         outcome))
 
   ;; What the CHILD has spent beyond what it had BEFORE.
@@ -561,12 +577,19 @@
     (guard (c [(and (session-error? c) (memq (session-error-kind c) '(unreadable no-session))) #f])
       (list->vector (map less (items (spent->json (state-of engine child)))))))
 
-  ;; Three values: the parts, the files that they name, and what the session
-  ;; CHILD has spent beyond BEFORE.
-  (define (to-save engine outcome child before)
+  ;; What the sessions that worked for the call ID have spent, CHILD beyond what
+  ;; it had BEFORE; or #f.
+  (define (spent-for-call engine session id child before)
+    (let ([all
+           (filter values
+             (map (lambda (c) (spent-since engine c (and (equal? c child) before))) (children-of-call engine session id child)))])
+      (and (pair? all) (list->vector (apply append (map vector->list all))))))
+
+  ;; Three values: the parts, the files that they name, and what was spent.
+  (define (to-save engine session id outcome child before)
     (let*-values ([(whole media-files) (content->parts (outcome-content outcome))]
                   [(parts text-files) (bounded-parts (engine-folder engine) whole)])
-      (values parts (append media-files text-files) (spent-since engine child before))))
+      (values parts (append media-files text-files) (spent-for-call engine session id child before))))
 
   ;; What a call held while it was at work, which nobody needs any more.
   (define (let-go! engine session id)
@@ -603,7 +626,7 @@
     (finish-nested! engine session id)
     (let*-values ([(now) (or (find-call (state-of engine session) id) c)]
                   [(parts files spent)
-                   (to-save engine outcome (or (call-state-child now) (child-id session id)) (call-state-child-spent now))])
+                   (to-save engine session id outcome (call-state-child now) (call-state-child-spent now))])
       (and
         (save-when-patiently! (engine-store engine) session
           (lambda (s)
@@ -619,35 +642,47 @@
         (begin (let-go! engine session id) #t))))
 
   ;; The user is told what the model may not be told where it is now, and what
-  ;; only he can look into.
+  ;; only he can look into. False when the session that did the work has gone on
+  ;; since its tool ended: a message had come that is to be answered too.
   (define (finish-work! a outcome)
     (define engine (attempt-engine a))
     (define session (attempt-session a))
     (define id (attempt-id a))
+    (define tool (attempt-tool a))
+    (define child
+      (and (memq (outcome-kind outcome) '(done failed)) (not (attempt-stopped? a)) tool (agent-tool-settle tool) (child-of a)))
     (define kind
       (if (and (attempt-stopped? a) (not (eq? (outcome-kind outcome) 'done))) 'cancelled (outcome-kind outcome)))
+    (define (heard-all? state-of)
+      (or (not child)
+          (let ([s (state-of child)]) (and (finished? s) (eqv? (state-turn s) (attempt-heard a))))))
     (let-values ([(parts files spent)
-                  (to-save engine outcome (or (child-of a) (child-id session id)) (and (attempt-child a) (cdr (attempt-child a))))])
-      (when
-        (save-when-patiently! (engine-store engine) session
-          (lambda (s)
-            (let ([w (work-of-call s id)])
-              (and w
-                   (cons
-                     (draft "work-ended"
-                       (object (field "work" (work-name w)) (field "outcome" (symbol->string kind)) (field "parts" parts)
-                         (optional "details" (outcome-details outcome)) (optional "spent" spent))
-                       #f files)
-                     (cond
-                       [(eq? kind 'unknown)
-                        (list (work-notice (work-name w) "warning"
-                                (format "It is not known what became of ~a." (work-name w)) #f))]
-                       [(not (member (work-name w) (state-shown s)))
-                        (list (work-notice (work-name w) "info"
-                                (format "~a, which was started on another branch, has ended: ~a." (work-name w) kind) #f))]
-                       [else '()]))))))
-        (let-go! engine session id)
-        (wake-session! engine session))))
+                  (to-save engine session id outcome (and (attempt-child a) (car (attempt-child a)))
+                    (and (attempt-child a) (cdr (attempt-child a))))])
+      (define (drafts s w)
+        (define name (work-name w))
+        (cons
+          (draft "work-ended"
+            (object (field "work" name) (field "outcome" (symbol->string kind)) (field "parts" parts)
+              (optional "details" (outcome-details outcome)) (optional "spent" spent))
+            #f files)
+          (cond
+            [(eq? kind 'unknown)
+             (list (work-notice name "warning" (format "It is not known what became of ~a." name) #f))]
+            [(not (member name (state-shown s)))
+             (list (work-notice name "info"
+                     (format "~a, which was started on another branch, has ended: ~a." name kind) #f))]
+            [else '()])))
+      (let loop ()
+        (let* ([s (state-of engine session)] [w (work-of-call s id)])
+          (cond
+            [(not w) #t]
+            [(save-while-patiently! (engine-store engine) session (state-n s) (drafts s w) heard-all?)
+             (let-go! engine session id)
+             (wake-session! engine session)
+             #t]
+            [(heard-all? (lambda (session) (state-of engine session))) (loop)]
+            [else #f])))))
 
   ;; Whether what GOING? tells of the state ends in time.
   (define (wait-for-end engine session going?)

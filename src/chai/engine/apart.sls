@@ -1,5 +1,5 @@
 (library (chai engine apart)
-  (export start-thread run-apart undisturbed)
+  (export start-thread run-apart ending-how ending-value undisturbed)
   (import (chezscheme) (chai engine errors) (chai engine system))
 
   ;; A forked thread's own exit handler ends the thread without a word, so
@@ -36,10 +36,13 @@
   (define ticks-between-looks 1000000)
   (define ticks-when-left 1000)
 
-  ;; Runs THUNK on a thread of its own. Gives (returned VALUE), (raised
-  ;; CONDITION) or, after MS, or once STOP? says so, (left). A thunk left
-  ;; behind ends the next time it runs Scheme code; one in a foreign call,
-  ;; when that returns.
+  ;; how: returned, with the value; raised, with the condition; or left, with
+  ;; #f, when the time was up or nobody wanted it any more.
+  (define-record-type ending (nongenerative) (sealed #t) (fields how value))
+
+  ;; Runs THUNK on a thread of its own, and gives its ending: left after MS, or
+  ;; once STOP? says so. A thunk left behind ends the next time it runs Scheme
+  ;; code; one in a foreign call, when that returns.
   (define (run-apart ms stop? thunk)
     (define mutex (make-mutex))
     (define ended (make-condition))
@@ -54,7 +57,7 @@
     (fork-thread
       (lambda ()
         (finish!
-          (guard (c [#t (list 'raised c)])
+          (guard (c [#t (make-ending 'raised c)])
             (refuse-to-leave!)
             ;; A thread begins with the parameters of the one that made it.
             (whole? #f)
@@ -62,12 +65,12 @@
             (set-timer ticks-between-looks)
             (let ([value (thunk)])
               (set-timer 0)
-              (list 'returned value))))))
+              (make-ending 'returned value))))))
     (let loop ()
       (cond
         [(with-mutex mutex
            (or result
                (begin (condition-wait ended mutex (deadline-after 50)) result)))]
         [(or (and end (> (monotonic-milliseconds) end)) (stop?))
-         (with-mutex mutex (or result (begin (set! left? #t) '(left))))]
+         (with-mutex mutex (or result (begin (set! left? #t) (make-ending 'left #f))))]
         [else (loop)]))))

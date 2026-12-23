@@ -3,7 +3,7 @@
     make-registry call-with-registry registry-owner-set! engine-here find-registered registered find-tool registered-tools
     find-provider find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
     registered-sources default-settings registry-layers registry-from registry-base registry-rules
-    registry-problem wrong-settings without-keys
+    registry-problem wrong-settings checked-settings without-keys
 
     make-agent-tool agent-tool-name agent-tool-description agent-tool-parameters agent-tool-start
     agent-tool-settle agent-tool-cancel agent-tool-traits agent-tool-home touches-problem
@@ -12,17 +12,17 @@
     register-listener! register-method! set-default-settings! load-plugin
     make-hook hook-name hook-procedure hook-limit hook-home
 
-    allow allowed-by deny ask verdict? verdict-kind verdict-text verdict-details
+    allow allowed-by deny ask verdict? denial? verdict-kind verdict-text verdict-details
 
     make-outcome outcome? outcome-kind outcome-content outcome-details outcome-ends-turn?
     outcome-text ending-turn done failed not-run unknown
 
-    make-session session? session-engine session-id session-folder
+    make-session session? session-engine session-id session-folder session-own
 
     make-call call-with-arguments call-id call-name call-arguments call-argument call-session call-folder
-    call-environment call-work-folder call-trait wrapped-command in-environments make-services
+    call-environment call-work-folder call-trait wrapped-command in-environments make-services services-to-end
     intend! call-lock! call-progress! ask-user! ask-parent! question-fields call-cancelled? call-background!
-    call-in-background? call-tool!)
+    call-in-background? call-tool! call-step!)
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine apart) (chai engine settings))
 
   (define-record-type entry (nongenerative) (sealed #t) (fields kind name value))
@@ -326,6 +326,14 @@
     (settings-problem settings (lambda (name) (find-provider registry name))
       (lambda (name) (find-agent registry name)) (lambda (name) (find-mode registry name))))
 
+  ;; As they are saved.
+  (define (checked-settings who registry settings)
+    (let ([json (settings->json settings)])
+      (check who "a list of settings with their values" json settings)
+      (let ([problem (wrong-settings registry json)])
+        (when problem (assertion-violation who problem)))
+      json))
+
   (define compiled-mark '#vu8(0 0 0 0 99 104 101 122))
   (define (compiled? bytes)
     (and (>= (bytevector-length bytes) 8)
@@ -394,6 +402,7 @@
   (define (deny why)
     (check 'deny "a string" (string? why) why)
     (make-verdict 'deny why '()))
+  (define (denial? x) (and (verdict? x) (eq? (verdict-kind x) 'deny)))
   ;; DETAILS: action, resources and patterns, which are what an answer for the
   ;; session would let through; rule, the one that asked; and proposed, what
   ;; an answer for always would write.
@@ -448,10 +457,21 @@
           content
           (apply string-append (map text-content (filter text? content))))))
 
-  (define-record-type session (nongenerative) (sealed #t) (fields engine id folder))
+  ;; own: the settings of the message for whose sake it is looked at, which hold
+  ;; for the work that this message began though its turn has ended.
+  (define-record-type session (nongenerative) (sealed #t)
+    (fields engine id folder own)
+    (protocol
+      (lambda (new)
+        (case-lambda [(engine id folder) (new engine id folder '())] [(engine id folder own) (new engine id folder own)]))))
 
   (define-record-type services (nongenerative) (sealed #t)
-    (fields intend lock progress ask cancelled? work-folder wrap background in-background? run))
+    (fields intend lock progress ask cancelled? work-folder wrap background in-background? run step))
+  ;; Of a call whose tool only has to end what it began.
+  (define (services-to-end work-folder)
+    (define (none . arguments) (void))
+    (define (yes) #t)
+    (make-services none none none none yes work-folder none none none none none))
 
   (define-record-type call (nongenerative) (sealed #t)
     (fields id name arguments session environment traits services))
@@ -514,6 +534,9 @@
     (let ([arguments (json-value arguments)])
       (check 'call-tool! "a list of arguments with their values" (or (null? arguments) (pair? arguments)) arguments)
       (service call services-run name arguments)))
+  ;; Raises when the call has begun a step of this NAME since it was run, as
+  ;; what the one gave would be taken for what the other did.
+  (define (call-step! call name) (service call services-step name))
   (define (question-fields who questions)
     (let ([fields
            (if (string? questions)

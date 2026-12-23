@@ -7,7 +7,7 @@
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine files) (chai engine settings)
     (only (chai engine state) state-setting state-agent state-parent state-allowed state-answers state-folder
-      turn-settings state-chosen-setting)
+      turn-settings state-chosen-setting state-works work-child work-call open-calls call-state-child call-state-id call-asked)
     (chai engine storage)
     (chai engine store) (chai engine registry) (chai engine core) (except (chai engine commands) message-work!)
     (prefix (only (chai engine commands) message-work!) engine:)
@@ -19,19 +19,13 @@
   (define (check-text who value) (check who "a string" (string? value) value))
   (define (state-of-session session) (state-of (session-engine session) (session-id session)))
 
-  (define (checked-settings who registry settings)
-    (let ([json (settings->json settings)])
-      (check who "a list of settings with their values" json settings)
-      (let ([problem (wrong-settings registry json)])
-        (when problem (assertion-violation who problem)))
-      json))
-
   ;; As its turn runs, or the next will, whoever chose it; #f when it is not
   ;; set.
   (define (session-setting session name)
     (check-session 'session-setting session)
     (check 'session-setting "a symbol" (symbol? name) name)
-    (state-setting (state-of-session session) (symbol->string name)))
+    (or (json-ref (session-own session) (symbol->string name))
+        (state-setting (state-of-session session) (symbol->string name))))
 
   ;; The definition of the agent that it runs with, or ().
   (define (session-agent session)
@@ -49,12 +43,23 @@
     (let ([name (session-setting session 'mode)])
       (and name (or (find-mode (registry-of-session session) name) (object (field "name" name))))))
 
-  ;; The session whose call began this one, or #f.
+  ;; The session whose call began this one, or #f. It is given as it is for
+  ;; this one's work: with the settings of the message for which that is done,
+  ;; also once its turn has ended.
   (define (session-parent session)
     (check-session 'session-parent session)
-    (let ([parent (state-parent (state-of-session session))] [engine (session-engine session)])
+    (let ([parent (state-parent (state-of-session session))] [engine (session-engine session)] [id (session-id session)])
       (and parent (stored-session-exists? (storage (engine-store engine)) (car parent))
-           (view-of engine (car parent) (state-of engine (car parent))))))
+           (let* ([s (state-of engine (car parent))] [call (or (call-at-work s id) (cdr parent))]
+                  [asked (stored-record (storage (engine-store engine)) (car parent) (or (call-asked call) ""))])
+             (make-session engine (car parent) (state-folder s)
+               (or (and asked (json-ref (string->json (stored-body asked)) "settings")) '()))))))
+
+  ;; The call that the session CHILD works for now, which is not the one that
+  ;; began it when it was asked again; or #f.
+  (define (call-at-work s child)
+    (or (exists (lambda (w) (and (equal? (work-child w) child) (work-call w))) (state-works s))
+        (exists (lambda (c) (and (equal? (call-state-child c) child) (call-state-id c))) (open-calls s))))
 
   ;; Each source of rules that it has, as (KIND FROM FOLDER RULE ...). KIND is
   ;; default, for those of register-rules!; user; source, for those of a
@@ -74,7 +79,8 @@
                (registry-layers registry)))
         (source 'agent (format "the agent ~a" (json-ref agent "name")) #f (json-ref agent "rules"))
         (source 'session "this session" #f (state-chosen-setting state "rules"))
-        (source 'message "this message" #f (json-ref (turn-settings state) "rules")))))
+        (source 'message "this message" #f (json-ref (turn-settings state) "rules"))
+        (source 'message "the message that began this" #f (json-ref (session-own session) "rules")))))
 
   ;; What its user allowed for as long as it lasts: action, resources and
   ;; patterns of each.

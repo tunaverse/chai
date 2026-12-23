@@ -282,17 +282,83 @@
             (check (member "cut" (shown (car (script-requests other))))))))
       (remove-folder folder))))
 
+(define (imported n id parent type body)
+  (append (list (cons "n" n) (cons "id" id)) (if parent (list (cons "parent" parent)) '())
+    (list (cons "type" type) (cons "version" 1) (cons "unknown" "stop") (cons "time" 5) (cons "body" body))))
+
+(test "records whose parents do not come before them are refused, and nobody waits for them"
+  (with-script (script engine s) '() ()
+    (define (data n id parent) (imported n id parent "plugin-data" '(("name" . "x") ("value" . 1))))
+    (define (try! . records)
+      (check-equal? 'refused
+        (call-refused (lambda () (import-session! engine "i" (cons (imported 1 "a" #f "created" '(("folder" . "/tmp"))) records))))))
+    (try! (data 2 "b" "c") (data 3 "c" "b") (imported 4 "d" "b" "moved" '(("from" . "a") ("waiting" . #()) ("running" . #()))))
+    (try! (data 2 "b" "b"))
+    (try! (data 2 "a" "a"))
+    (say engine s "x")
+    (check-equal? '("s") (map (lambda (e) (get e "session")) (list-sessions engine)))))
+
+(test "an import brings no permissions: what was allowed there is asked again"
+  (define calls '((call "echo" ("text" . "a")) (call "echo" ("text" . "b")) (call "echo" ("text" . "c"))))
+  (let ([ran 0])
+    (define (engine-with script procedure)
+      (let ([folder (new-folder)])
+        (call-with-engine folder
+          (scripted-plugins script (tool "echo" (lambda (call) (set! ran (+ ran 1)) (done "x")))
+            (hook 'call "asks"
+              (lambda (call judged)
+                (if (null? (session-answers (call-session call))) (ask "May it?" '((action . x) (resources "r") (patterns "*"))) #f))))
+          (lambda (engine) (procedure engine (create-session! engine (work-folder-of folder) '() "s"))))
+        (remove-folder folder)))
+    (engine-with (make-script (list (list "go" calls "end")))
+      (lambda (engine s)
+        (send! engine s "go")
+        (eventually "all ask" (lambda () (= 3 (vector-length (get (session-state engine s) "requests")))))
+        (let* ([all (records engine s)] [asked (filter (lambda (r) (equal? (get r "type") "request")) all)] [n (length all)]
+               [answered
+                (append all
+                  (list
+                    (imported (+ n 1) "one" (get (car (reverse all)) "id") "answer"
+                      `(("request" . ,(get (car asked) "id")) ("value" . "allow") ("scope" . "session")
+                        ("allowed" . (("action" . "x") ("resources" . #("r")) ("patterns" . #("*")))) ("origin" . (("kind" . "user")))))
+                    (imported (+ n 2) "two" "one" "answer"
+                      `(("request" . ,(get (cadr asked) "id")) ("value" . "allow") ("scope" . "once") ("origin" . (("kind" . "user"))))) 
+                    (imported (+ n 3) "three" "two" "request" '(("kind" . "trust") ("text" . "Fine?") ("resources" . #("/")) ("holds" . #t)))))])
+          (import-session! engine "i" answered)
+          (check-equal? 'waiting (wait engine "i"))
+          (check (contains? (get (session-state engine "i") "reason") "imported"))
+          (check-equal? 0 (vector-length (get (session-state engine "i") "requests")))
+          (continue! engine "i")
+          (eventually "all ask again" (lambda () (= 3 (vector-length (get (session-state engine "i") "requests")))))
+          (check-equal? 0 ran)
+          (vector-for-each (lambda (r) (answer! engine "i" (get r "id") 'allow)) (get (session-state engine "i") "requests"))
+          (check-equal? 'idle (wait engine "i"))
+          (check-equal? '("done" "done" "done") (outcomes engine "i"))
+          ;; One at rest forgets them too, and need not be told to go on.
+          (let ([rested (records engine "i")])
+            (import-session! engine "j" (append rested (list (imported (+ 1 (length rested)) "late" (get (session-state engine "i") "end") "request" '(("kind" . "trust") ("text" . "Fine?") ("holds" . #t))))))
+            (check-equal? 'idle (wait engine "j"))
+            (say engine "j" "x")
+            (check-equal? "ok x" (last-reply engine "j"))))))))
+
+(test "a copy of a subagent's session belongs to nobody, and stays when the original's parent is deleted"
+  (with-script (script engine s) '(("go" ((call "helper" ("task" . "dig"))) "end") ("dig" "found")) ((helper))
+    (say engine s "go")
+    (let ([child (get (find (lambda (e) (get e "parent")) (list-sessions engine)) "session")])
+      (import-session! engine "i" (records engine child))
+      (delete-session! engine s)
+      (check-equal? '(("i" #f)) (map (lambda (e) (list (get e "session") (get e "parent"))) (list-sessions engine)))
+      (say engine "i" "x")
+      (check-equal? "ok x" (last-reply engine "i")))))
+
 (test "records that name another file than one of Chai's own are refused"
   (with-script (script engine s) '() ()
-    (define (record n id parent type body)
-      (append (list (cons "n" n) (cons "id" id)) (if parent (list (cons "parent" parent)) '())
-        (list (cons "type" type) (cons "version" 1) (cons "unknown" "stop") (cons "time" 5) (cons "body" body))))
     (check-equal? 'refused
       (call-refused
         (lambda ()
           (import-session! engine "i"
-            (list (record 1 "a" #f "created" '(("folder" . "/tmp")))
-              (record 2 "b" #f "user-message" '(("parts" . #((("type" . "image") ("media-type" . "image/png") ("file" . "../sessions.db")))) ("mode" . "follow-up"))))))))
+            (list (imported 1 "a" #f "created" '(("folder" . "/tmp")))
+              (imported 2 "b" #f "user-message" '(("parts" . #((("type" . "image") ("media-type" . "image/png") ("file" . "../sessions.db")))) ("mode" . "follow-up"))))))))
     (check-equal? '("s") (map (lambda (e) (get e "session")) (list-sessions engine)))))
 
 (test "a listener hears that a session is opened"

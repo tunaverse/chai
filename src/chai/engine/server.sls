@@ -421,9 +421,9 @@
     (define procedure (find-registered (engine-registry engine) 'method method))
     (unless procedure (rpc-refuse no-method-code (string-append "there is no method " method)))
     (let ([result (run-hook engine procedure (lambda () #f) params)])
-      (case (car result)
-        [(returned) (cadr result)]
-        [(raised) (rpc-refuse internal-code (condition-text (cadr result)))]
+      (case (ending-how result)
+        [(returned) (ending-value result)]
+        [(raised) (rpc-refuse internal-code (condition-text (ending-value result)))]
         [else (rpc-refuse internal-code "it took too long")])))
 
   (define (turn params) (param params "turn" "a turn's number" fixnum?))

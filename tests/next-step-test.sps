@@ -119,7 +119,7 @@
     (let ([records so-far])
       (exists
         (lambda (r)
-          (and (string=? (type r) "request") (get r "call")
+          (and (string=? (type r) "request") (get r "call") (not (asked-elsewhere? r so-far))
                (not (exists (lambda (x) (or (and (string=? (type x) "answer") (equal? (get x "request") (saved-id r)))
                                             (and (string=? (type x) "tool-result") (equal? (get x "call") (get r "call")))))
                       records))))
@@ -191,6 +191,17 @@
           [else (earlier)]))))
 (define (held-by-a-move?) (eq? (held-by-an-end) 'a-move))
 
+(define (import? r) (and (string=? (type r) "resumed") (equal? (get r "after") "import")))
+;; What was asked there is nothing to whoever has the session now, but for what
+;; a tool that runs asks.
+(define (asked-elsewhere? r records)
+  (and (not (and (get r "call") (equal? (get r "kind") "question")))
+       (exists (lambda (i) (and (import? i) (> (saved-n i) (saved-n r)))) records)))
+(define (goes-on-by-itself?)
+  (or (open?) (pair? (starters)) (news-wakes?)
+      (let ([r (find (typed? "context-asked" "context-opened" "turn-ended" "moved" "forked") records)])
+        (and r (string=? (type r) "context-asked")))))
+
 (define (held-by-the-end-of-an-engine?)
   (let loop ([rest (reverse records)] [crashes 0] [held? #f])
     (if (null? rest)
@@ -199,7 +210,8 @@
           [("resumed")
            (let ([crashes (if (equal? (get (car rest) "after") "crash") (+ crashes 1) crashes)])
              (loop (cdr rest) crashes
-               (or held? (member (get (car rest) "after") '("reboot" "import")) (>= crashes 2))))]
+               (or held? (equal? (get (car rest) "after") "reboot") (>= crashes 2)
+                   (and (import? (car rest)) (as-of (before (car rest)) (goes-on-by-itself?))))))]
           [("message" "tool-result") (loop (cdr rest) 0 held?)]
           [("turn-ended" "moved" "forked") (loop (cdr rest) 0 #f)]
           [("continue") (loop (cdr rest) 0 #f)]
@@ -208,7 +220,7 @@
 (define (unanswered-questions)   ; oldest first
   (as-of (since-the-fork)
     (let ([answered (map (lambda (r) (get r "request")) (all "answer"))])
-      (remp (lambda (r) (or (get r "call") (member (saved-id r) answered))) (reverse (all "request"))))))
+      (remp (lambda (r) (or (get r "call") (asked-elsewhere? r records) (member (saved-id r) answered))) (reverse (all "request"))))))
 ;; Nothing is asked of a model before these have their answers.
 (define (held-by-a-question?) (exists (lambda (r) (get r "holds")) (unanswered-questions)))
 (define (stopped?) (or (held-by-the-end-of-an-engine?) (and (held-by-an-end) (not (moving?)))))
@@ -308,6 +320,16 @@
       [(string=? (type (car rest)) "message") (loop (cdr rest) (+ n 1))]
       [(reopens? (car rest)) n]
       [else (loop (cdr rest) n)])))
+
+;; Every reply costs 1, and what was spent for a call counts with its result.
+(define (cost-taken)
+  (let loop ([rest (this-turn)] [cost (steps-taken)])
+    (if (or (null? rest) (reopens? (car rest)))
+        cost
+        (loop (cdr rest)
+          (if (and (member (type (car rest)) '("tool-result" "work-ended")) (as-of (before (car rest)) (open?)))
+              (+ cost (apply + (map (lambda (e) (or (json-ref e "cost") 0)) (items (get (car rest) "spent")))))
+              cost)))))
 
 (define (result-with-work w) (find (lambda (r) (equal? (get r "work") w)) (all "tool-result")))
 
@@ -420,7 +442,7 @@
   (define (approval-open? id)
     (exists
       (lambda (r)
-        (and (equal? (get r "call") id) (equal? (get r "kind") "approval")
+        (and (equal? (get r "call") id) (equal? (get r "kind") "approval") (not (asked-elsewhere? r records))
              (not (exists (lambda (a) (equal? (get a "request") (saved-id r))) (all "answer")))))
       (all "request")))
   (must 'calls-first (for-all (lambda (n) (memq n '(check start settle cancel finish))) names))
@@ -462,9 +484,9 @@
       (append (filter waits? (waiting)) (if first (list first) '()) (if (and first (not (steer? first))) (alike) '())
         (if one-steer? '() (filter steer? (starters)))))
     (filter (lambda (r) (memq r taken)) (waiting)))
-  ;; Every reply costs 1.
-  (define limit
-    (let ([steps (setting-now "steps")] [cost (setting-now "cost")]) (if (and steps cost) (min steps cost) (or steps cost))))
+  (define (at-the-limit?)
+    (let ([steps (setting-now "steps")] [cost (setting-now "cost")])
+      (or (and steps (>= (steps-taken) steps)) (and cost (>= (cost-taken) cost)))))
   (case (car s)
     [(open-context) (must 'a-question-comes-before-a-context (or (not (held-by-a-question?)) (equal? (cadr s) "reload")))]
     [(ask)
@@ -478,7 +500,7 @@
      (must 'nothing-is-hidden-from-the-old-context
        (not (on-path-after "hidden" "context-opened")))
      (must 'something-to-answer (or (pair? (cadr s)) (news-wakes?) (and (owed?) (reply-turn?))))
-     (must 'within-the-limit (or (not limit) (< (steps-taken) limit)))]
+     (must 'within-the-limit (not (at-the-limit?)))]
     [(summarize-branch) (must 'moves-only-when-asked (and (moving?) (not (cancelled?))))]
     [(idle) (must 'idle-with-nothing-left (and (null? (starters)) (not (news-wakes?)) (not (open?))))]
     [(end-turn)
@@ -489,7 +511,7 @@
        (must 'done-means-answered (or (tool-ended-it?) (not (and (reply-turn?) (owed?)))))
        (must 'no-news-is-left (not (news-wakes?)))
        (must 'no-steer-is-left (null? (filter steer? (waiting)))))
-     (when (and (equal? (cadr s) "limit") (not (cancelled?))) (must 'the-limit (>= (steps-taken) limit)))]
+     (when (and (equal? (cadr s) "limit") (not (cancelled?))) (must 'the-limit (at-the-limit?)))]
     [else (void)]))
 
 (define (tool-ended-it?)
@@ -623,7 +645,8 @@
 (define (end-work!)
   (when (pair? (running))
     (add! "work-ended"
-      `(("work" . ,(pick (running))) ("outcome" . ,(pick '("done" "failed" "cancelled" "unknown"))) ("parts" . ,parts)))))
+      `(("work" . ,(pick (running))) ("outcome" . ,(pick '("done" "failed" "cancelled" "unknown"))) ("parts" . ,parts)
+        ,@(if (chance 3) '(("spent" . #((("provider" . "p") ("model" . "m") ("uncached" . 1) ("output" . 3) ("cost" . 1))))) '())))))
 
 (define (moved-body summary)
   `(("from" . ,(end))
@@ -699,7 +722,7 @@
             '())
       ,@(if (and (string=? kind "done") (chance 8)) '(("ends-turn" . #t)) '())
       ,@(if (chance 6)
-            '(("spent" . #((("provider" . "p") ("model" . "m") ("uncached" . 1) ("output" . 3)))))
+            `(("spent" . #((("provider" . "p") ("model" . "m") ("uncached" . 1) ("output" . 3) ("cost" . ,(pick '(0 1)))))))
             '()))))
 (define (outcome) (pick '("done" "done" "done" "failed" "unknown" "not-run" "running")))
 ;; What a call makes ends before it does.
@@ -802,7 +825,7 @@
         [else (add! "continue" `(("turn" . ,(state-turn state)))) (loop (+ k 1))]))))
 
 (define (facts s)
-  (list (state-deadline s) (map work-child (state-works s)) (state-borrowed? s) (map work-name (state-works s)) (map news-id (untold s)) (waking-news? s) (state-chosen-facts s) (map entry-of-command (state-commands s))
+  (list (state-cost s) (state-allowed s) (state-parent s) (state-deadline s) (map work-child (state-works s)) (state-borrowed? s) (map work-name (state-works s)) (map news-id (untold s)) (waking-news? s) (state-chosen-facts s) (map entry-of-command (state-commands s))
     (map asked-id (state-questions s))
     (map car (next-step s)) (state-n s) (state-end s) (state-turn s) (state-settings s) (state-labels s)
     (state-offered s) (state-spent s) (state-data s) (state-tools s) (state-changes s) (state-cut s)

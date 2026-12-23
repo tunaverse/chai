@@ -12,7 +12,7 @@
     lock-for! unlock-for! hold-lock!
 
     registry-at registry-of registry-to-show
-    settings-to-save session-environment command-environment view-of run-hook hook-trouble
+    settings-to-save session-environment command-environment view-of run-hook through-hooks hook-trouble
     announce! events-left? next-event event-heard! engine-tell-clients engine-tell-clients-set! hold-open! release!
     held-open?)
   (import (chezscheme) (only (process) environment-variables) (ai) (chai engine json)
@@ -301,9 +301,27 @@
 
   (define (hook-trouble hook result)
     (define name (hook-name hook))
-    (case (car result)
-      [(raised) (format "the hook ~s raised: ~a" name (condition-text (cadr result)))]
+    (case (ending-how result)
+      [(raised) (format "the hook ~s raised: ~a" name (condition-text (ending-value result)))]
       [(left) (format "the hook ~s took longer than ~a s" name (/ (hook-limit hook) 1000.0))]
-      [else (format "the hook ~s gave ~s" name (cadr result))]))
+      [else (format "the hook ~s gave ~s" name (ending-value result))]))
+
+  ;; Asks the hooks of POINT in turn, and gives what they make of VALUE.
+  ;; ARGUMENTS gives what a hook gets, as a list, for the value so far. #f from
+  ;; a hook leaves that. Something else that is VALID? goes to (USE SAID HOOK
+  ;; VALUE NEXT); what is not, and a hook that raised or took too long, to
+  ;; (FAILED TROUBLE HOOK VALUE NEXT). What these give is the end of it, unless
+  ;; they give what NEXT gives, which asks the hooks that are left, with the
+  ;; value that it gets.
+  (define (through-hooks engine registry point stop? value arguments valid? use failed)
+    (let loop ([hooks (registered-hooks registry point)] [value value])
+      (if (null? hooks)
+          value
+          (let* ([hook (car hooks)] [result (apply run-hook engine hook stop? (arguments value))] [said (ending-value result)])
+            (define (next value) (loop (cdr hooks) value))
+            (cond
+              [(and (eq? (ending-how result) 'returned) (not said)) (next value)]
+              [(and (eq? (ending-how result) 'returned) (valid? said)) (use said hook value next)]
+              [else (failed (hook-trouble hook result) hook value next)])))))
 
   (define (view-of engine session state) (make-session engine session (state-folder state))))

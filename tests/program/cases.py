@@ -864,7 +864,9 @@ def approvals_and_questions(a):
     commands = {id: p["arguments"] for r in v.records for id, p in calls_of(r).items()}
     for q in list(v.state["requests"]):
         answer = {"answers": {"1": "blue"}} if q["kind"] == "question" else {"value": "allow"} if "yes" in commands[q["call"]] else {"value": "deny", "words": "Not that."}
-        c.call("answer", session="s", id=q["id"], **answer)
+        given = c.call("answer", session="s", id=q["id"], request="r" + q["id"], **answer)
+        # Sent again after its reply was lost, it is what it was; another one is too late.
+        assert c.call("answer", session="s", id=q["id"], request="r" + q["id"], **answer) == given
         refused(3, c, "answer", session="s", id=q["id"], value="allow")
     until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
     assert open(a.work + "/ran").read() == "yes\n"
@@ -994,7 +996,7 @@ def a_child_that_asks_its_parent(a):
     entries = [e for e in a.vendor.entries() if e.get("session") in ("s", child)]
     first = next(e for e in entries if e["session"] == child)
     before = [e for e in entries if e["session"] == "s"][1]
-    assert first["prefix"] == before["prefix"] and first["items"][:len(before["items"])] != [], (first, before)
+    assert first["prefix"] == before["prefix"] and first["items"][:len(before["items"])] == before["items"] != [], (first, before)
     w = View()
     c.call("watch", session=child)
     until(c, w, idle)
@@ -1010,8 +1012,11 @@ def a_child_that_asks_its_parent(a):
     c = again(a, v)
     until(c, v, lambda v: idle(v) and v.state["work"])
     assert any("asks you, and waits for your answer]\n1. Which?" in t for t in news(v)), news(v)
-    c.call("message-work", session="s", work=v.state["work"][0]["work"], text="That one.")
+    message = dict(session="s", work=v.state["work"][0]["work"], text="That one.", request="q")
+    sent = c.call("message-work", **message)
     until(c, v, lambda v: idle(v) and not v.state["work"])
+    assert c.call("message-work", **message) == sent
+    refused(3, c, "message-work", **dict(message, request="another"))
     asker = [s for s in a.sessions() if s.startswith("s.") and s != child][0]
     assert results(a.records(asker)) == [("ask", "done", "That one.")]
     good(a)
@@ -1219,6 +1224,21 @@ def a_project_that_is_trusted(a):
     c.call("create", session="t", folder=a.work, settings={"agent": "tester"})
     assert c.call("state", session="t")["settings"]["tools"] == ["read"]
     refused(-32602, c, "create", session="u", folder=a.base, settings={"agent": "tester"})
+    # Code that has changed is asked about, with the files to look at, and the question outlives Chai too.
+    open(a.work + "/.chai/init.ss", "a").write("\n(system \"touch ran\")")
+    a.command("restart")
+    a.process.wait()
+    c = again(a, v)
+    c.call("send", session="s", text=script("m1b"))
+    until(c, v, lambda v: v.state["requests"] and v.state["queue"])
+    [q] = v.state["requests"]
+    assert q["resources"] == [a.work, a.work + "/.chai/init.ss"] and "init.ss (changed)" in q["text"], q
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    assert not os.path.exists(a.work + "/ran") and v.records[-1]["type"] == "user-message"
+    assert c.call("trust", folder=a.work + "/", trusted=True) == {"trusted": True}
+    until(c, v, lambda v: idle(v) and v.state["turn"] == 3)
     # Taken back, it counts no more; the session keeps the agent that it has.
     assert c.call("trust", folder=a.work, trusted=False) == {"trusted": False}
     assert "tester" not in names(session="s") and c.call("state", session="t")["agent"] == "tester"
@@ -1329,7 +1349,11 @@ def what_the_tree_shows(a):
     every = c.call("tree", session="s", all=True)["nodes"]
     assert {"settings", "context-opened", "turn-ended"} <= {n["type"] for n in every} and {n["id"] for n in nodes} <= {n["id"] for n in every}
     r = next(r for r in v.records if r["type"] == "user-message")
-    c.call("hide", session="s", records=[r["id"]])
+    hidden = c.call("hide", session="s", records=[r["id"]], request="h")
+    c.call("send", session="s", text=script("m3", delay=0.03, words=40))
+    refused(6, c, "hide", session="s", records=[r["id"]])
+    assert c.call("hide", session="s", records=[r["id"]], request="h") == hidden
+    until(c, v, idle)
     refused(3, c, "hide", session="s", records=["x"])
 
 

@@ -3,7 +3,7 @@
     cancel-session!
     wait-for-session session-last-reply
     save-branch-data! branch-data save-session-data! session-data
-    post-message! child-id spent->json last-words turn-ending finished?)
+    post-message! child-id children-of-call spent->json last-words turn-ending finished?)
   (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine files)
     (chai engine settings) (chai engine state) (chai engine next-step) (chai engine storage)
     (chai engine store) (chai engine tree) (chai engine registry) (chai engine core))
@@ -32,13 +32,36 @@
   (define (store-of session) (engine-store (session-engine session)))
 
   ;; It follows from the call's, so that a call that is run again finds the
-  ;; session it made.
-  (define (child-id session call) (string-append session "." call))
+  ;; session it made. A call that makes several names each: no call's id has
+  ;; a -, so none is taken for that of another call.
+  (define child-id
+    (case-lambda
+      [(session call) (string-append session "." call)]
+      [(session call name) (string-append session "." call "-" name)]))
+  (define (step-name? name)
+    (and (string? name) (<= 1 (string-length name) 60)
+         (for-all (lambda (c) (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9) (memv c '(#\- #\_)))) (string->list name))))
 
-  (define (child-session call)
-    (let ([parent (call-session call)])
-      (make-session (session-engine parent) (child-id (session-id parent) (call-id call))
-        (session-folder parent))))
+  ;; Of those that CALL makes, the one with the NAME, or that without one.
+  (define child-session
+    (case-lambda
+      [(call) (child-session call #f)]
+      [(call name)
+       (unless (or (not name) (step-name? name))
+         (assertion-violationf 'child-session "~s is not a name of letters, digits, - and _" name))
+       (let* ([parent (call-session call)] [id (session-id parent)])
+         (make-session (session-engine parent)
+           (if name (child-id id (call-id call) name) (child-id id (call-id call))) (session-folder parent)))]))
+
+  ;; The ids of the sessions that do the work of the call ID in SESSION. CHILD
+  ;; is the one that its tool named for that, or #f.
+  (define (children-of-call engine session id child)
+    (define from (storage (engine-store engine)))
+    (define named (child-id session id ""))
+    (define n (string-length named))
+    (define one (or child (child-id session id)))
+    (append (if (stored-session-exists? from one) (list one) '())
+      (filter (lambda (s) (and (> (string-length s) n) (string=? (substring s 0 n) named))) (stored-children from session))))
 
   (define (session-present? session)
     (check-session 'session-present? session)
@@ -50,17 +73,30 @@
           (+ 1 (depth engine (state-of engine (car parent))))
           0)))
 
+  ;; What a turn of the parent may still spend is the most that one of its
+  ;; children may, whatever its agent has.
+  (define (with-cost-left who parent settings)
+    (define limit (state-setting parent "cost"))
+    (define left (and limit (- limit (or (state-cost parent) 0))))
+    (define own (or (json-ref settings "cost") (json-ref settings "agent" "cost")))
+    (when (and left (<= left 0)) (errorf who "the turn reached its limit of $~a" limit))
+    (if (and left (or (not own) (< left own))) (replace-fields settings (field "cost" left)) settings))
+
   ;; An agent whose context is parent goes on with a copy of the conversation
-  ;; of the call's session, as it was before the reply that made the call.
+  ;; of the call's session, as it was before the reply that made the call. A
+  ;; call that makes several gives each a NAME of its own, by which it finds
+  ;; them when it is run again.
   (define create-child-session!
     (case-lambda
       [(call) (create-child-session! call '())]
-      [(call settings)
+      [(call settings) (create-child-session! call settings #f)]
+      [(call settings name)
        (define who 'create-child-session!)
-       (define child (child-session call))
+       (define child (child-session call name))
        (define engine (session-engine child))
        (define given (settings->json settings))
        (unless given (assertion-violationf who "~s is not a list of settings" settings))
+       (when name (call-step! call name))
        (unless (session-present? child)
          (let* ([parent (state-of-session (call-session call))] [registry (registry-of engine parent)]
                 [problem (wrong-settings registry given)])
@@ -69,7 +105,7 @@
              (errorf who "sessions can be nested no deeper than ~a" most-depth))
            (let* ([from (field "parent"
                           (object (field "session" (session-id (call-session call))) (field "call" (call-id call))))]
-                  [chosen (settings-to-save registry given (state-setting parent "provider"))]
+                  [chosen (with-cost-left who parent (settings-to-save registry given (state-setting parent "provider")))]
                   [layer
                    (lambda (name settings)
                      (draft "settings" (object (field "layer" name) (field "settings" settings))))]
@@ -98,31 +134,30 @@
   ;; What the hooks make of what is sent, or #f when they leave it.
   (define (content-by-hooks engine session content origin)
     (define state (state-of engine session))
-    (let loop ([hooks (registered-hooks (registry-of engine state) 'message)] [changed #f])
-      (if (null? hooks)
-          changed
-          (let* ([result
-                  (run-hook engine (car hooks) (lambda () #f) (view-of engine session state) (or changed content)
-                    origin)]
-                 [said (and (eq? (car result) 'returned) (cadr result))])
-            (cond
-              [(and (not said) (eq? (car result) 'returned)) (loop (cdr hooks) changed)]
-              [(or (string? said) (pair? said)) (loop (cdr hooks) said)]
-              [(and (verdict? said) (eq? (verdict-kind said) 'deny)) (refuse 'refused (verdict-text said))]
-              [else (refuse 'refused (hook-trouble (car hooks) result))])))))
+    (through-hooks engine (registry-of engine state) 'message (lambda () #f) #f
+      (lambda (changed) (list (view-of engine session state) (or changed content) origin))
+      (lambda (said) (or (string? said) (pair? said) (denial? said)))
+      (lambda (said hook changed next) (if (denial? said) (refuse 'refused (verdict-text said)) (next said)))
+      (lambda (trouble hook changed next) (refuse 'refused trouble))))
+
+  (define (words-of content)
+    (if (string? content) content (apply string-append (map text-content (filter text? content)))))
 
   ;; MORE is what the record says besides its parts. What was typed is kept
   ;; when something else is sent. SAVE! is save!, or save-patiently! for one
   ;; that waits for a full disk.
   (define (post-message! save! engine session content origin more request)
-    (define changed (content-by-hooks engine session content origin))
-    (define typed (and changed (string? content) (not (json-ref more "typed")) content))
+    ;; One that was sent already is not for the hooks to refuse.
+    (define changed
+      (and (not (and request (stored-request (storage (engine-store engine)) session request)))
+           (content-by-hooks engine session content origin)))
+    (define typed (and changed (not (json-ref more "typed")) (words-of content)))
     (let-values ([(parts files) (content->parts (or changed content))])
       (let ([saved
              (save! (engine-store engine) session #f
                (list
                  (draft "user-message"
-                   (object (field "parts" parts) (optional "typed" typed) more (field "origin" origin))
+                   (object (field "parts" parts) (if (member typed '(#f "")) '() (field "typed" typed)) more (field "origin" origin))
                    request files)))])
         (wake-session! engine session)
         (car saved))))
@@ -160,7 +195,7 @@
   (define (turn-ending type s request)
     (draft type
       (object (field "turn" (state-turn s))
-        (field "messages" (list->vector (map pending-id (state-pending s)))))
+        (field "messages" (ids-of (state-pending s))))
       request))
 
   (define (cancel-session! session)

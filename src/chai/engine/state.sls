@@ -22,12 +22,12 @@
     state-stop state-steps state-cost state-finished? state-tries state-failure state-retry-at
     state-crowded? state-wanted state-words state-moving state-requests state-held state-halted
     state-stopped? state-owed-here? state-unknown? state-cut-off state-deadline state-borrowed?
-    current-tools find-call open-calls nested-calls new-nested-call find-work work-of-call new-work-name
+    current-tools find-call open-calls call-asked nested-calls new-nested-call find-work work-of-call new-work-name
     same-conversation?
 
     item-kind item-n item-id item-source item-value
     context-n context-id context-system context-tools context-effort context-summary
-    pending-id pending-body steer? starts?
+    pending-id ids-of pending-body steer? starts?
     call-state-id call-state-name call-state-arguments
     call-state-by call-state-child call-state-child-spent call-state-status call-state-done? call-state-data call-state-locks
     call-state-words call-state-answers
@@ -154,6 +154,7 @@
   ;; it starts a turn.
   (define-record-type news (nongenerative) (sealed #t) (fields work about wakes? id))
 
+  (define (ids-of pending) (list->vector (map pending-id pending)))
   (define (pending-parts p) (json-ref (pending-body p) "parts"))
   (define (pending-mode p) (json-ref (pending-body p) "mode"))
   (define (steer? p) (string=? (pending-mode p) "steer"))
@@ -466,6 +467,9 @@
            [held
             (and (not (member (get "reason") '("done" "cancelled"))) (starter-waits? s)
                  (if (and (state-to-move? s) (not (state-held s))) 'move 'failed))])]
+        ;; What another Chai was told, and who began the session there, is
+        ;; nothing to this one.
+        [("resumed") (if (equal? (get "after") "import") (state-with s [allowed '()] [questions '()] [parent #f]) s)]
         ;; The work goes on in the session it was started in.
         [("forked")
          (state-with (next-turn s) [forked-from (get "from")]
@@ -485,6 +489,26 @@
   ;; for does, while the queue is held.
   (define (state-stopped? s)
     (and (or (state-halted s) (and (state-held s) (not (state-moving s)))) #t))
+
+  ;; What the calls spent whose results the turn has.
+  (define (add-cost s spent)
+    (state-with s [cost (fold-left (lambda (cost e) (sum cost (json-ref e "cost"))) (state-cost s) (items spent))]))
+
+  ;; Without the answers and questions about calls that have not begun, so that
+  ;; each is judged again, from what the model asked for.
+  (define (with-calls-unjudged s time)
+    (state-with (with-requests s (remp (lambda (r) (equal? (asked-kind r) "approval")) (state-requests s)) time)
+      [calls
+       (map (lambda (c)
+              (if (memq (call-state-status c) '(asked allowed))
+                  (call-state-with c [status 'new]
+                    [changed-arguments (and (call-state-by c) (call-state-changed-arguments c))])
+                  c))
+            (state-calls s))]))
+
+  ;; Whether the model would be asked something although nobody says anything.
+  (define (goes-on? s)
+    (or (state-open? s) (exists starts? (state-pending s)) (waking-news? s) (state-wanted s)))
 
   (define (close-turn s)
     (state-with s
@@ -507,6 +531,11 @@
       (and minutes (state-open? s) (not (state-cancelled? s)) (state-began s) (not (state-waiting-since s))
            (+ (state-began s) (* 60 minutes)))))
 
+  ;; The id of the request whose reply asked for the call ID, or for the one
+  ;; that made it: it stands before the last _.
+  (define (call-asked id)
+    (let loop ([i (- (string-length id) 1)])
+      (cond [(<= i 0) #f] [(char=? (string-ref id i) #\_) (substring id 1 i)] [else (loop (- i 1))])))
   (define (reply-calls e reply)
     (define status
       (case (reply-stop reply) [(tool-calls) 'new] [(length) 'cut] [else #f]))
@@ -678,7 +707,7 @@
            (call-state-with c [status 'started] [data (get "data")] [locks (items (get "locks"))]
              [child (get "child")] [child-spent (get "child-spent")])))]
       [("tool-result")
-       (let* ([s (with-call s)] [id (get "call")] [c (find-call s id)] [running? (equal? (get "outcome") "running")]
+       (let* ([s (add-cost (with-call s) (get "spent"))] [id (get "call")] [c (find-call s id)] [running? (equal? (get "outcome") "running")]
               [s (state-with
                    (with-requests
                      (change-call s id (lambda (c) (call-state-with c [status 'done] [outcome (get "outcome")])))
@@ -760,13 +789,15 @@
          [else (misfit "nothing waits to be continued")])]
       [("context-asked") (state-with s [wanted (get "how")] [words (get "instructions")])]
       [("summary-asked") (state-with s [moving body] [open? #t] [began (entry-time e)])]
+      [("work-ended") (if (state-open? s) (add-cost s (get "spent")) s)]
       [("resumed")
-       (let ([resumes (+ (state-resumes s) (if (equal? (get "after") "crash") 1 0))])
+       (let* ([resumes (+ (state-resumes s) (if (equal? (get "after") "crash") 1 0))] [import? (equal? (get "after") "import")]
+              [s (if import? (with-calls-unjudged s (entry-time e)) s)])
          (state-with s [resumes resumes]
            [halted
             (cond
               [(equal? (get "after") "reboot") 'reboot]
-              [(equal? (get "after") "import") 'import]
+              [import? (or (and (goes-on? s) 'import) (state-halted s))]
               [(>= resumes 2) 'crashes]
               [else (state-halted s)])]))]
       [("turn-ended")

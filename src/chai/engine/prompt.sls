@@ -3,7 +3,7 @@
 (library (chai engine prompt)
   (export prompt-sections section-changes works-text)
   (import (chezscheme) (chai engine json) (chai engine state) (chai engine registry)
-    (chai engine core))
+    (chai engine core) (only (chai engine apart) ending-how ending-value))
 
   ;; Two values: (NAME . TEXT) ..., and what went wrong with those that are
   ;; left out.
@@ -11,26 +11,24 @@
     (define registry (registry-of engine state))
     (define view (view-of engine session state))
     (define problems '())
-    (define (gives hook valid? . arguments)
-      (let* ([result (apply run-hook engine hook (lambda () #f) arguments)]
-             [value (and (eq? (car result) 'returned) (cadr result))])
-        (cond
-          [(and value (valid? value)) value]
-          [(and (not value) (eq? (car result) 'returned)) #f]
-          [else (set! problems (cons (hook-trouble hook result) problems)) #f])))
+    (define (problem! trouble) (set! problems (cons trouble problems)))
     (define (section entry)
-      (let ([text (gives (cdr entry) string? view)]) (if text (list (cons (car entry) text)) '())))
+      (let* ([hook (cdr entry)] [result (run-hook engine hook (lambda () #f) view)] [text (ending-value result)])
+        (cond
+          [(and (eq? (ending-how result) 'returned) (string? text)) (list (cons (car entry) text))]
+          [else (when (or text (not (eq? (ending-how result) 'returned))) (problem! (hook-trouble hook result))) '()])))
     (define (given name text) (if text (list (cons name text)) '()))
     (define (sections? value)
       (and (list? value)
            (for-all (lambda (s) (and (pair? s) (string? (car s)) (string? (cdr s)))) value)))
-    (let* ([all
+    (let* ([own
             (append (apply append (map section (registered registry 'section)))
               (given "agent" (json-ref (or (state-agent state) '()) "text"))
               (given "added" (state-setting state "prompt")))]
            [all
-            (fold-left (lambda (all hook) (or (gives hook sections? view all) all)) all
-              (registered-hooks registry 'context))])
+            (through-hooks engine registry 'context (lambda () #f) own (lambda (all) (list view all)) sections?
+              (lambda (said hook all next) (next said))
+              (lambda (trouble hook all next) (problem! trouble) (next all)))])
       (values all (reverse problems))))
 
   ;; The instructions that make what the model was told into WANTED.

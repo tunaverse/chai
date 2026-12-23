@@ -62,46 +62,48 @@
     (define session (run-session run))
     (define n (state-n state))
     (define (due? when) (not (wait-until! engine session when)))
-    (case (car step)
-      [(idle) #f]
-      [(open-context) (open-context! engine session state (cadr step) #f) #t]
-      [(ask)
-       (when (due? (cadddr step))
-         (unless (take-configuration! engine session state) (ask-model! engine run)))
-       #t]
-      [(summarize) (when (due? (cadr step)) (summarize! engine run state)) #t]
-      [(summarize-branch) (when (due? (cadr step)) (summarize-branch! engine run state)) #t]
-      [(cut-vendor-data) (engine-save! engine session n (draft "vendor-data-cut" '())) #t]
-      [(check start settle) (start-call! engine session state (cadr step) (car step)) #f]
-      [(cancel)
-       (start-call! engine session state (cadr step) 'settle)
-       (cancel-call! engine session (cadr step))
-       #f]
-      [(finish)
-       (finish-call! engine session (cadr step)
-         (make-outcome (string->symbol (caddr step)) (cadddr step)) '())
-       #t]
-      [(end-turn) (end-turn! engine session state (cadr step) (caddr step)) #t]))
+    (apply
+      (case (car step)
+        [(idle) (lambda () #f)]
+        [(open-context) (lambda (why) (open-context! engine session state why #f) #t)]
+        [(ask)
+         (lambda (takes news at)
+           (when (due? at)
+             (unless (take-configuration! engine session state) (ask-model! engine run)))
+           #t)]
+        [(summarize) (lambda (at) (when (due? at) (summarize! engine run state)) #t)]
+        [(summarize-branch) (lambda (at) (when (due? at) (summarize-branch! engine run state)) #t)]
+        [(cut-vendor-data) (lambda () (engine-save! engine session n (draft "vendor-data-cut" '())) #t)]
+        [(check start settle) (lambda (call) (start-call! engine session state call (car step)) #f)]
+        [(cancel)
+         (lambda (call)
+           (start-call! engine session state call 'settle)
+           (cancel-call! engine session call)
+           #f)]
+        [(finish)
+         (lambda (call outcome text)
+           (finish-call! engine session call (make-outcome (string->symbol outcome) text) '())
+           #t)]
+        [(end-turn) (lambda (reason message) (end-turn! engine session state reason message) #t)])
+      (cdr step)))
 
-  ;; Of a hook that has nothing to refuse or to withhold.
-  (define (passed-over! engine session hook result)
-    (engine-save! engine session #f
-      (draft "notice"
-        (object (field "text" (hook-trouble hook result)) (field "level" "warning")
-          (field "from" (hook-name hook))))))
+  ;; The first thing that a hook of POINT says and that is VALID?, or #f. One
+  ;; that goes wrong has nothing to refuse or to withhold here, so its user is
+  ;; told, and it is passed over.
+  (define (first-said engine session registry point stop? arguments valid? use)
+    (through-hooks engine registry point stop? #f (lambda (value) arguments) valid?
+      (lambda (said hook value next) (use said hook))
+      (lambda (trouble hook value next)
+        (engine-save! engine session #f
+          (draft "notice"
+            (object (field "text" trouble) (field "level" "warning") (field "from" (hook-name hook)))))
+        (next #f))))
+  (define (cancelled-now? engine session) (lambda () (state-cancelled? (state-of engine session))))
 
   ;; (HOOK . WORDS) of the first that wants the turn to go on, or #f.
   (define (words-to-go-on engine session state)
-    (let loop ([hooks (registered-hooks (registry-of engine state) 'turn-end)])
-      (and (pair? hooks)
-           (let* ([result (run-hook engine (car hooks) (lambda () #f) (view-of engine session state))]
-                  [said (and (eq? (car result) 'returned) (cadr result))])
-             (cond
-               [(string? said) (cons (car hooks) said)]
-               [else
-                (when (or said (not (eq? (car result) 'returned)))
-                  (passed-over! engine session (car hooks) result))
-                (loop (cdr hooks))])))))
+    (first-said engine session (registry-of engine state) 'turn-end (lambda () #f)
+      (list (view-of engine session state)) string? (lambda (said hook) (cons hook said))))
 
   (define (end-turn! engine session state reason message)
     (define going-on (and (string=? reason "done") (words-to-go-on engine session state)))
@@ -116,9 +118,8 @@
                 (field "origin" (object (field "kind" "plugin") (field "name" (hook-name (car going-on)))))))
             (draft "turn-ended"
               (object (field "turn" (state-turn now)) (field "reason" reason) (optional "message" message)
-                (field "waiting" (waiting-ids now)) (field "running" (running-names now))))))))
+                (field "waiting" (ids-of (state-pending now))) (field "running" (running-names now))))))))
 
-  (define (waiting-ids state) (list->vector (map pending-id (state-pending state))))
   (define (running-names state) (list->vector (map work-name (state-works state))))
 
   ;; Waits until WHEN has come, or something else has. False when it has
@@ -274,9 +275,9 @@
        (when (or (cancelled?) (eq? (engine-stage engine) 'stopped)) (cancel! canceller))
        (let ([result (run-apart #f given-up? ask)])
          (run-canceller-set! run #f)
-         (case (car result)
-           [(returned) (judged (cadr result) (+ 1 (state-tries state)))]
-           [(raised) (failed-answer "provider" (condition-text (cadr result)))]
+         (case (ending-how result)
+           [(returned) (judged (ending-value result) (+ 1 (state-tries state)))]
+           [(raised) (failed-answer "provider" (condition-text (ending-value result)))]
            [else (failed-answer "cancelled" "the turn was stopped")]))]))
 
   (define (cache-of name)
@@ -291,18 +292,9 @@
   (define (advice engine session failure)
     (define state (state-of engine session))
     (define registry (registry-of engine state))
-    (let loop ([hooks (registered-hooks registry 'retry)])
-      (and (pair? hooks)
-           (let* ([result
-                   (run-hook engine (car hooks) (lambda () (state-cancelled? (state-of engine session)))
-                     (view-of engine session state) failure (state-tries state))]
-                  [said (and (eq? (car result) 'returned) (cadr result))])
-             (cond
-               [(advice? registry said) said]
-               [else
-                (when (or said (not (eq? (car result) 'returned)))
-                  (passed-over! engine session (car hooks) result))
-                (loop (cdr hooks))])))))
+    (first-said engine session registry 'retry (cancelled-now? engine session)
+      (list (view-of engine session state) failure (state-tries state))
+      (lambda (said) (advice? registry said)) (lambda (said hook) said)))
   (define (advice? registry said)
     (and (pair? said) (list? said) (for-all pair? said)
          (let ([wait (assq 'wait said)] [settings (assq 'settings said)])
@@ -345,17 +337,17 @@
              (lambda (e)
                (and (pair? e) (memq (car e) names) (or (not (eq? (car e) 'tell)) (string? (cdr e)))))
              x)))
-    (let loop ([hooks (registered-hooks (registry-of engine state) 'request)] [added '()])
-      (if (null? hooks)
-          (reverse added)
-          (let* ([result (run-hook engine (car hooks) (lambda () #f) (view-of engine session state))]
-                 [said (and (eq? (car result) 'returned) (cadr result))])
-            (cond
-              [(string? said) (loop (cdr hooks) (cons (cons 'tell said) added))]
-              [(and (not said) (eq? (car result) 'returned)) (loop (cdr hooks) added)]
-              [(and (verdict? said) (eq? (verdict-kind said) 'deny)) (verdict-text said)]
-              [(addition? said) (loop (cdr hooks) (append (reverse said) added))]
-              [else (hook-trouble (car hooks) result)])))))
+    (define added
+      (through-hooks engine (registry-of engine state) 'request (lambda () #f) '()
+        (lambda (added) (list (view-of engine session state)))
+        (lambda (said) (or (string? said) (denial? said) (addition? said)))
+        (lambda (said hook added next)
+          (cond
+            [(string? said) (next (cons (cons 'tell said) added))]
+            [(verdict? said) (verdict-text said)]
+            [else (next (append (reverse said) added))]))
+        (lambda (trouble hook added next) trouble)))
+    (if (string? added) added (reverse added)))
 
   ;; What the model is to be told since the session has another agent than the
   ;; one it knows, or other words of its own: drafts; or #f when only a new
@@ -398,10 +390,12 @@
     ;; A hook may have saved something, and the user may have spoken, so what
     ;; to ask is worked out again.
     (let loop ()
-      (let* ([s (state-of engine session)] [step (assq 'ask (next-step s))]
-             [effort (setting s "effort")]
-             [difference (and (not (state-borrowed? s)) (tool-difference engine session s))]
-             [told (and step (told-of-agent engine session s))])
+      (let*-values ([(s) (state-of engine session)]
+                    [(step) (assq 'ask (next-step s))]
+                    [(takes news at) (if step (apply values (cdr step)) (values '() '() #f))]
+                    [(effort) (setting s "effort")]
+                    [(difference) (and (not (state-borrowed? s)) (tool-difference engine session s))]
+                    [(told) (and step (told-of-agent engine session s))])
         (cond
           [(not step) (void)]
           [(not told) (open-context! engine session s "agent" #f)]
@@ -419,8 +413,8 @@
                    '()
                    (map (lambda (a) (draft "instruction" (object (field "text" (cdr a)))))
                         (filter (lambda (a) (eq? (car a) 'tell)) added)))
-               (map (lambda (news) (news->draft engine session news)) (caddr step))
-               (list (model-started engine s "reply" (cadr step) (setting s "model")))))
+               (map (lambda (news) (news->draft engine session news)) news)
+               (list (model-started engine s "reply" takes (setting s "model")))))
            => (lambda (saved)
                 (reply! engine run s (cdar (reverse saved)) trouble (if trouble '() added)))]
           [else (loop)]))))
@@ -448,19 +442,9 @@
   ;; What a hook says of a summary that is wanted: a text to take in its
   ;; place, a refusal, or #f.
   (define (summary-verdict engine session state purpose text)
-    (let loop ([hooks (registered-hooks (registry-of engine state) 'summary)])
-      (and (pair? hooks)
-           (let* ([result
-                   (run-hook engine (car hooks) (lambda () (state-cancelled? (state-of engine session)))
-                     (view-of engine session state)
-                     (if (string=? purpose "summary") 'compaction 'branch) text)]
-                  [said (and (eq? (car result) 'returned) (cadr result))])
-             (cond
-               [(or (string? said) (and (verdict? said) (eq? (verdict-kind said) 'deny))) said]
-               [else
-                (when (or said (not (eq? (car result) 'returned)))
-                  (passed-over! engine session (car hooks) result))
-                (loop (cdr hooks))])))))
+    (first-said engine session (registry-of engine state) 'summary (cancelled-now? engine session)
+      (list (view-of engine session state) (if (string=? purpose "summary") 'compaction 'branch) text)
+      (lambda (said) (or (string? said) (denial? said))) (lambda (said hook) said)))
 
   ;; USE! gets the id of the request, or #f when a hook gave the summary, and
   ;; the fields that a record says it with.
@@ -546,7 +530,7 @@
                      (list
                        (draft "moved"
                          (object (field "from" (state-end s)) (field "told" told)
-                           (field "waiting" (waiting-ids s)) (field "running" (running-names s)) fields)))))
+                           (field "waiting" (ids-of (state-pending s))) (field "running" (running-names s)) fields)))))
               there)
             (not asked))
           (abandon! engine session asked
