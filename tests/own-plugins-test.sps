@@ -19,7 +19,6 @@
                [else '()])))
          (sort string<? (directory-list folder)))))
 
-;; (name . required?) of each that the program loads, in its order.
 (define listed
   (let find ([form (forms "program/chai/main.sls")])
     (cond
@@ -34,7 +33,6 @@
 
 (define (library-of spec)
   (if (memq (car spec) '(only except prefix rename for)) (library-of (cadr spec)) spec))
-;; Every library that an import or an environment anywhere in FORM names.
 (define (imported form)
   (cond
     [(and (pair? form) (list? form))
@@ -49,7 +47,6 @@
     [(pair? form) (append (imported (car form)) (imported (cdr form)))]
     [else '()]))
 
-;; What every plugin can import.
 (define open-to-all
   '((chezscheme) (ai) (json) (process) (host) (digest) (net) (net unix) (libcurl) (sqlite) (chai plugin) (chai places)))
 

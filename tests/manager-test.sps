@@ -1,5 +1,3 @@
-;;; Plugins that are folders or Git repositories, the libraries that they
-;;; bring, and updates.
 (import (chezscheme) (test) (support) (scripted) (chai engine) (chai plugin) (chai manager)
   (only (chai engine system) path-join ensure-folder!) (only (chai engine errors) condition-text))
 
@@ -136,7 +134,6 @@
 
 ;;; Libraries. Chez keeps what it has loaded, so each test has names of its own.
 
-;; A library NAME whose procedure says WORDS.
 (define (library! folder name export words)
   (ensure-folder! folder)
   (write! (path-join folder (format "~a.sls" name))
@@ -202,7 +199,6 @@
       (check-equal? '("b") (map car failed))
       (check (contains? (cadr (car failed)) "gone-words")))))
 
-;; A repository with one library, committed.
 (define (library-repository! folder name words)
   (define repository (path-join folder name))
   (library! (path-join repository "src") name name words)

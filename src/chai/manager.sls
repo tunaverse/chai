@@ -289,9 +289,6 @@
     (parameterize ([source-directories (cons folder (source-directories))])
       (with-libraries (lambda () (load-code (path-join folder "plugin.ss"))))))
 
-  ;; A plugin is one file, or a folder with plugin.ss, which can have libraries
-  ;; in src and name others in chai.manifest. Its name is that of its file or
-  ;; folder.
   (define-syntax load-plugin
     (lambda (x)
       ;; Whether the user wrote WORD. As a literal of syntax-rules it would not
@@ -311,9 +308,6 @@
               (with-source-path 'load-plugin path (lambda (found) (load-folder! (path-parent (plain found)))))
               (with-libraries (lambda () (load-code path))))))))
 
-  ;; Loads the plugin of the repository at URL. Without a commit it is what its
-  ;; main branch had when it was first fetched, or at the last update that it
-  ;; loaded with.
   (define-syntax use-plugin
     (lambda (x)
       ;; As in load-plugin.
@@ -347,15 +341,11 @@
 
   ;;; ---------------------------------------------------------------- updates
 
-  ;; Fetches what is new of each plugin that was used without a commit. TRY
-  ;; gets the address of one and a commit, and gives (FROM . WHY) of each
-  ;; plugin that does not load when that one is at that commit. Gives a list of
-  ;; the address, the commit before and the one now, and why the newest is not
-  ;; used, or #f.
+  ;; TRY gets the address of a plugin and a commit, and gives (FROM . WHY) of
+  ;; each plugin that does not load when that one is at that commit.
   (define (update-plugins! folder try)
     (define all (path-join folder "plugins"))
     (define (short commit) (substring commit 0 10))
-    ;; Why NEW is not to be taken in the place of BEFORE, or #f.
     (define (trouble url before new)
       (let ([with-new (try url new)])
         (cond

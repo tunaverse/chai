@@ -11,7 +11,6 @@
   (ensure-folder! (path-parent path))
   (call-with-output-file path (lambda (out) (display text out)) 'truncate))
 
-;; (NAME . TEXT) of each block of Scheme in the page.
 (define examples
   (call-with-input-file "docs/plugins.md"
     (lambda (in)
