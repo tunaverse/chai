@@ -1351,6 +1351,7 @@ def what_the_tree_shows(a):
     r = next(r for r in v.records if r["type"] == "user-message")
     hidden = c.call("hide", session="s", records=[r["id"]], request="h")
     c.call("send", session="s", text=script("m3", delay=0.03, words=40))
+    until(c, v, lambda v: v.live)
     refused(6, c, "hide", session="s", records=[r["id"]])
     assert c.call("hide", session="s", records=[r["id"]], request="h") == hidden
     until(c, v, idle)
