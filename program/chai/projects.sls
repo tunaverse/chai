@@ -120,12 +120,12 @@
   (define (trust-question folder code)
     (question
       (string-append
-        (format "Do you trust ~a? Its agents, rules, skills and plugins would then be used for sessions there and in all folders below it. A plugin can do whatever you can." folder)
+        (format "Do you trust ~a?\nIts agents, rules, skills and plugins would then be used for sessions there and in all folders below it. A plugin can do whatever you can." folder)
         (if (null? code) "" (string-append "\nThis code would run, so read it first:" (listed code))))
       folder code))
   (define (code-question folder unknown)
     (question
-      (format "May this code of ~a run? It can do whatever you can, so read it first. If not, all that the folder brings is left out.~a" folder (listed unknown))
+      (format "May this code of ~a run?\nIt can do whatever you can, so read it first. If not, all that the folder brings is left out.~a" folder (listed unknown))
       folder unknown))
 
   ;; One question for each project, as a folder that holds others can be one

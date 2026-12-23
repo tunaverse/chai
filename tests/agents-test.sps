@@ -98,6 +98,8 @@
           (check-equal? #f (agent engine work "local"))
           (let ([request (trust-asked engine s)])
             (check-equal? (vector work (path-join work ".chai/init.ss")) (get request "resources"))
+            ;; A client shows the first line as the question's title.
+            (check (contains? (get request "text") (string-append "Do you trust " work "?\n")))
             (answer! engine s (get request "id") 'allow))
           ;; One answer is for all that ask the same.
           (for-each
