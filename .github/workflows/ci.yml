@@ -37,3 +37,8 @@ jobs:
       - run: make cases
         working-directory: chai
         timeout-minutes: 15
+      # What ends the program at a system call is made for Linux.
+      - if: runner.os == 'Linux'
+        run: make kill KILLS=100
+        working-directory: chai
+        timeout-minutes: 10
