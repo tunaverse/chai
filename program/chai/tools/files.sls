@@ -4,7 +4,7 @@
 ;;; comes after a crash how far it got.
 (library (chai tools files)
   (export read-tool write-tool edit-tool)
-  (import (chezscheme) (digest) (host) (chai plugin) (chai paths))
+  (import (chezscheme) (host) (chai plugin) (except (chai paths) file-bytes))
 
   (define (given-path call)
     (let ([path (call-argument call "path")])
@@ -42,7 +42,7 @@
                (let ([bytes (get-bytevector-all in)]) (if (eof-object? bytes) (bytevector) bytes)))))))
 
   (define (hash bytes)
-    (if bytes (format "~(~64,'0x~)" (bytevector-uint-ref (digest sha256 bytes) 0 'big 32)) "absent"))
+    (if bytes (hash-of bytes) "absent"))
 
   (define mark '#vu8(#xEF #xBB #xBF))
 

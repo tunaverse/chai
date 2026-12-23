@@ -326,12 +326,66 @@
     (settings-problem settings (lambda (name) (find-provider registry name))
       (lambda (name) (find-agent registry name)) (lambda (name) (find-mode registry name))))
 
-  ;; Each file has definitions of its own, so that two can use one name.
-  (define (load-plugin path)
-    (open-registry 'load-plugin)
-    (check 'load-plugin "a path" (string? path) path)
+  (define compiled-mark '#vu8(0 0 0 0 99 104 101 122))
+  (define (compiled? bytes)
+    (and (>= (bytevector-length bytes) 8)
+         (let loop ([i 0])
+           (or (= i 8) (and (= (bytevector-u8-ref bytes i) (bytevector-u8-ref compiled-mark i)) (loop (+ i 1)))))))
+
+  ;; What is run is what CHECK saw.
+  (define (checked-bytes path check)
+    (let* ([read (call-with-port (open-file-input-port path) get-bytevector-all)] [bytes (if (eof-object? read) (bytevector) read)])
+      (check path bytes)
+      bytes))
+  (define (forms-in path bytes)
+    (let ([file (make-source-file-descriptor path (open-bytevector-input-port bytes))]
+          [in (open-bytevector-input-port bytes (native-transcoder))])
+      (let loop ([at 0] [forms '()])
+        (let-values ([(form at) (get-datum/annotations in file at)])
+          (if (eof-object? form) (reverse forms) (loop at (cons form forms)))))))
+
+  ;; CHECK gets the path and the bytes of this file, and of each that it loads
+  ;; or includes, whenever that is, before they are run, and raises when they
+  ;; may not be. Each file has definitions of its own, so that two can use one
+  ;; name.
+  (define load-plugin
+    (case-lambda
+      [(path) (load-plugin path (lambda (path bytes) (void)))]
+      [(path check)
+       (open-registry 'load-plugin)
+       (check-procedure 'load-plugin check)
+       (load-file 'load-plugin path check)]))
+  (define (load-file who path check)
+    (check-path who path)
     (let ([place (copy-environment (environment '(chezscheme) '(ai) '(chai plugin)) #t)])
-      (load path (lambda (form) (eval form place)))))
+      (define (run! path)
+        (with-source-path who path
+          (lambda (path)
+            (let ([bytes (checked-bytes path check)])
+              (if (compiled? bytes)
+                  (load-compiled-from-port (open-bytevector-input-port bytes))
+                  (for-each (lambda (form) (eval form place)) (forms-in path bytes)))))))
+      (define (included name)
+        (with-source-path 'include name (lambda (path) (forms-in path (checked-bytes path check)))))
+      (define-top-level-value 'load
+        (case-lambda [(path) (check-path 'load path) (run! path)] [(path eval) (checked-bytes path check) (load path eval)])
+        place)
+      (define-top-level-value 'load-plugin
+        (case-lambda
+          [(path) (load-plugin path check)]
+          [(path more) (load-plugin path (lambda (path bytes) (check path bytes) (more path bytes)))])
+        place)
+      (eval
+        `(define-syntax include
+           (lambda (x)
+             (syntax-case x ()
+               [(k name)
+                (string? (syntax->datum #'name))
+                (with-syntax ([(form ...) (map (lambda (form) (datum->syntax #'k form)) (',included (syntax->datum #'name)))])
+                  #'(begin form ...))])))
+        place)
+      (run! path)))
+  (define (check-path who path) (check who "a path" (string? path) path))
 
   ;; details is a JSON object, for the record.
   (define-record-type verdict (nongenerative) (sealed #t) (fields kind text details))

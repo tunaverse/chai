@@ -1,6 +1,7 @@
 (library (chai paths)
-  (export home-of path-for expanded-path plain-path real-path folders-to in-folder within? make-folder! file-stamp)
-  (import (chezscheme) (host) (chai plugin) (only (chai engine system) plain-path))
+  (export home-of path-for expanded-path plain-path real-path folders-to in-folder within? make-folder! file-stamp file-bytes
+    hash-of)
+  (import (chezscheme) (digest) (host) (chai plugin) (only (chai engine system) plain-path))
 
   ;; As the session's commands would find it.
   (define (home-of environment)
@@ -52,6 +53,10 @@
       (let ([time (file-modification-time path)])
         (list path (time-second time) (time-nanosecond time)
           (call-with-port (open-file-input-port path) port-length)))))
+
+  (define (file-bytes path)
+    (let ([bytes (call-with-port (open-file-input-port path) get-bytevector-all)]) (if (eof-object? bytes) (bytevector) bytes)))
+  (define (hash-of bytes) (format "~(~64,'0x~)" (bytevector-uint-ref (digest sha256 bytes) 0 'big 32)))
 
   (define (within? path folder)
     (let ([n (string-length folder)])

@@ -92,7 +92,7 @@
         (define skills
           (if session
               (skills-of (or (session-named session) (error #f "there is no such session" session)) folders projects)
-              (skills-for (json-ref params "folder") folders projects)))
+              (skills-for (let ([folder (json-ref params "folder")]) (and folder (plain-path folder))) folders projects)))
         (list
           (cons "skills"
             (list->vector
