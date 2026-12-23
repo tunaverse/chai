@@ -282,7 +282,10 @@ class Trial:
     def forget(self, s):
         """A session that is deleted. What it was running must not go on."""
         lines = open(self.effects).read().splitlines()
-        said = set(re.findall(r"echo start (t\d+)", json.dumps(self.views[s].records)))
+        records = self.views[s].records
+        copied = max([r["n"] for r in records if r["type"] == "forked"] or [0])
+        # What a fork only copied is run by the session that it is a copy of, which goes on.
+        said = set(re.findall(r"echo start (t\d+)", json.dumps([r for r in records if r["n"] > copied])))
         begun = {l[6:] for l in lines if l.startswith("start ")}
         self.cut_off |= {t for t in begun if t.split("x")[0] in said and "end " + t not in lines and not self.runs_elsewhere(t)}
         calls = self.a.data + "/calls"

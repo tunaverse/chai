@@ -530,7 +530,6 @@
     (ask-for-summary! engine run state "branch-summary" since (json-ref (state-moving state) "instructions")
       (lambda (asked fields)
         (define there (branch-at store session to))
-        (define told (told-at store session there (json-ref fields "summary")))
         (unless
           (or
             (save-when-patiently! store session
@@ -538,7 +537,10 @@
                 (and (state-moving s) (not (state-cancelled? s))
                      (list
                        (draft "moved"
-                         (object (field "from" (state-end s)) (field "told" told)
+                         ;; Asked anew when a record came first, as work that
+                         ;; no call began can be saved at any time.
+                         (object (field "from" (state-end s))
+                           (field "told" (told-at store session there (json-ref fields "summary")))
                            (field "waiting" (ids-of (state-pending s))) (field "running" (running-names s)) fields)))))
               there)
             (not asked))
