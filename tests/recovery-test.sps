@@ -1,6 +1,6 @@
 ;;; An engine is killed at a chosen moment, and another takes up its sessions.
 (import (chezscheme) (test) (support) (scenarios) (scripted) (chai engine) (chai plugin)
-  (chai engine storage) (sqlite) (only (chai engine errors) condition-text) (only (chai engine system) path-join pause! monotonic-milliseconds lock-file!))
+  (chai engine storage) (sqlite) (only (chai engine errors) condition-text) (only (chai engine system) path-join pause! monotonic-milliseconds))
 
 (define (die! folder name)
   (system
@@ -236,10 +236,7 @@
           (lambda ()
             (let ([child (find (lambda (e) (get e "parent")) (list-sessions engine))])
               (and child (pair? (bodies engine (get child "session") "request"))))))))
-    ;; The tool that waits for the child hears that the engine is closed only
-    ;; once it is, and nobody else gets the folder before that tool has ended.
-    (eventually "the folder is free"
-      (lambda () (let ([lock (lock-file! (path-join folder "data/lock"))]) (and lock (begin (close-port lock) #t)))))
+    (wait-for-folder folder)
     (call-with-database folder
       (lambda (changes) (sqlite-execute changes "UPDATE record SET body = '{' WHERE session LIKE 's.%' AND n = 3")))
     (parameterize ([console-error-port log])

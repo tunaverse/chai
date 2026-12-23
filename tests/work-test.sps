@@ -166,6 +166,7 @@
         (say engine "s" "go")
         (send! engine "t" "wait")
         (pause! 50)))
+    (wait-for-folder folder)
     (call-with-engine folder (scripted-plugins script bash)
       (lambda (engine)
         (check-equal? '("bash-1") (goes-on engine "s"))

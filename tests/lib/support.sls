@@ -1,5 +1,5 @@
 (library (support)
-  (export new-folder remove-folder call-with-test-engine call-with-engine work-folder-of
+  (export new-folder remove-folder call-with-test-engine call-with-engine wait-for-folder work-folder-of
     scripted-plugins say wait records types bodies last-body record-of said-id get
     contains? eventually call-refused results outcomes count-of
     define-gate tool hook listener sections-of question-of tiny-png)
@@ -27,6 +27,12 @@
         void
         (lambda () (procedure engine))
         (lambda () (close-engine engine 0)))))
+
+  ;; For a test that closed an engine whose tools were at work: they can end
+  ;; after it, and until then nobody else gets the folder.
+  (define (wait-for-folder folder)
+    (eventually "the folder is free"
+      (lambda () (let ([lock (lock-file! (path-join folder "data/lock"))]) (and lock (begin (close-port lock) #t))))))
 
   ;; PROCEDURE is given the engine and a new session in a folder of its own.
   (define (call-with-test-engine plugins procedure)
