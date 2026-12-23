@@ -240,6 +240,8 @@ class Chai:
                 os.killpg(g, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        if not os.path.exists(self.data + "/sessions.db"):
+            return None
         db = sqlite3.connect(self.data + "/sessions.db", isolation_level=None, timeout=20)
         found = db.execute("SELECT value FROM meta WHERE key = 'boot'").fetchall() if db.execute("SELECT 1 FROM sqlite_schema").fetchall() else []
         if not found:  # it was killed before it had saved any
@@ -253,7 +255,10 @@ class Chai:
         return boot, earlier
 
     def query(self, sql, *arguments):
-        db = sqlite3.connect(os.path.join(self.data, "sessions.db"), timeout=20)
+        path = os.path.join(self.data, "sessions.db")
+        if not os.path.exists(path):  # it was killed before it had made one
+            return []
+        db = sqlite3.connect(path, timeout=20)
         try:
             return db.execute(sql, arguments).fetchall()
         except sqlite3.OperationalError as e:

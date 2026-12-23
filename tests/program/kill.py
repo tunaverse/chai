@@ -285,6 +285,8 @@ class Trial:
 
     def met_later(self):
         """A later program was here, and left records that this one does not know and may ignore."""
+        if not self.a.sessions():
+            return
         db = sqlite3.connect(self.a.data + "/sessions.db", isolation_level=None, timeout=20)
         for s in random.sample(list(self.views), 1):
             rows = db.execute("SELECT n, id, parent, type FROM record WHERE session = ? ORDER BY n", (s,)).fetchall() if db.execute("SELECT 1 FROM sqlite_schema").fetchall() else []
