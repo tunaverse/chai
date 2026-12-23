@@ -106,6 +106,14 @@
   (check-equal? '(("act" "running")) (map (lambda (r) (list (car r) (cadr r))) (results engine "s")))
   (check-equal? '(1 1) (list (count-of "work-ended" engine "s") (count-of "work-told" engine "s"))))
 
+;; The message had been sent when the engine died, but not that it was.
+(after-dying (engine folder "messages")
+  (check-equal? 'idle (wait engine "s"))
+  (check-equal? '("running" "done") (outcomes engine "s"))
+  (let ([child (get (car (bodies engine "s" "tool-result")) "child")])
+    (eventually "it ends" (lambda () (null? (vector->list (get (session-state engine "s") "work")))))
+    (check-equal? '("help" "hi") (map (lambda (b) (get (vector-ref (get b "parts") 0) "text")) (bodies engine child "user-message")))))
+
 (after-dying (engine folder "nested")
   (check-equal? 'idle (wait engine "s"))
   (check-equal? '("a" "b" "c") (without-ends folder))

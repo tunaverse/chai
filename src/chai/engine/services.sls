@@ -117,14 +117,20 @@
     (void))
 
   ;; As the agent of SESSION, whose work NAME is another session's. It joins
-  ;; the turn there, or begins one, and answers a question for this agent.
-  (define (send-to-work! session name text)
-    (check-session 'message-work! session)
-    (check-text 'message-work! name)
-    (check-text 'message-work! text)
-    (engine:message-work! (session-engine session) (session-id session) name text
-      (object (field "kind" "session") (field "name" (session-id session))) #f)
-    (void))
+  ;; the turn there, or begins one, and answers a question for this agent. With
+  ;; the REQUEST of an earlier message nothing is sent, so a call that is run
+  ;; again can send again.
+  (define send-to-work!
+    (case-lambda
+      [(session name text) (send-to-work! session name text #f)]
+      [(session name text request)
+       (check-session 'message-work! session)
+       (check-text 'message-work! name)
+       (check-text 'message-work! text)
+       (check 'message-work! "a request's id" (or (not request) (string? request)) request)
+       (engine:message-work! (session-engine session) (session-id session) name text
+         (object (field "kind" "session") (field "name" (session-id session))) request)
+       (void)]))
 
   (define ask-options '(kind holds request))
 

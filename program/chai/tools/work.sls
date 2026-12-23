@@ -49,7 +49,7 @@
        (stop-work! session name)
        (done (format "~a was told to end." name))]
       [(string? text)
-       (message-work! session name text)
+       (message-work! session name text (call-id call))
        (done "It has your message.")]
       [else (failed "text must be a string")]))
 

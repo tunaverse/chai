@@ -163,6 +163,8 @@ FAULTS = [
     ("a plugin is updated whenever Chai starts", "fetched.sls",
      "(made! repository (lambda (new) (must-git url \"clone\" \"--quiet\" \"--bare\" \"--\" url new)))",
      "(made! repository (lambda (new) (must-git url \"clone\" \"--quiet\" \"--bare\" \"--\" url new)))\n    (fetch! url repository)", ["fetched"]),
+    ("a message to work is sent again after a crash", PROGRAM + "tools/work.sls",
+     "(message-work! session name text (call-id call))", "(message-work! session name text)", ["recovery"]),
     ("a fork has the work of the original", "state.sls",
      "[works '()] [news '()]\n           [quiet? #f]", "[quiet? #f]", ["next-step"]),
     ("the model is not told of another agent", "loop.sls",

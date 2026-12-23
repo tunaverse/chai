@@ -3,7 +3,7 @@
 ;;; same folder with the same plugins, in which nothing kills.
 (library (scenarios)
   (export scenario-plugins begin-scenario! kill-self! ran)
-  (import (chezscheme) (ai) (chai engine) (chai plugin) (scripted) (support)
+  (import (chezscheme) (ai) (chai engine) (chai plugin) (chai tools work) (scripted) (support)
     (only (chai engine system) path-join pause!))
 
   (define (kill-self!)
@@ -49,6 +49,11 @@
       (cond
         [(member (call-argument call "text") (ran folder)) (done "settled")]
         [else 'not-started]))
+    (define (help call)
+      (let ([child (create-child-session! call)])
+        (send-message! child "help" '((request . "task")))
+        (call-background! call)
+        (let-values ([(reason why) (wait-for-session child)]) (done "helped"))))
     (define (child call)
       (let ([child (create-child-session! call)])
         (send-message! child "child" '((request . "task")))
@@ -71,11 +76,16 @@
           ("child" ((call "act" ("text" . "a") ("die" . "ran"))) "found")
           ("cancelled" ((call "deaf")) "end")
           ("background" ((call "act" ("text" . "a") ("die" . "ran") ("background" . #t))) "end")
-          ("nested" ((call "maker")) "end"))
+          ("nested" ((call "maker")) "end")
+          ("messages" ((call "helper")) ((call "work" ("action" . "message") ("work" . "helper-1") ("text" . "hi"))) "end")
+          ("help" ((slowly 200 5))))
         `("SUM" (do ,die!) "MARY"))
       (tool "act" run settle)
       (tool "late" run settle)
       (tool "lost" run)
+      (tool "helper" (lambda (call) (intend! call '()) (help call)) (lambda (call data) (help call)) (lambda (call data) (cancel-session! (child-session call))))
+      (lambda () (register-tool! work-tool))
+      (hook 'result "dies too" (lambda (call outcome) (when (equal? (call-name call) "work") (die!)) outcome))
       (tool "maker" (lambda (call) (intend! call '()) (make-calls call)) (lambda (call data) (make-calls call)))
       (tool "asks" (lambda (call) (done (ask-user! call "?"))))
       (tool "deaf"
