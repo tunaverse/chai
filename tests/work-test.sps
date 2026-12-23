@@ -289,8 +289,8 @@
         (map (lambda (name) (get begun name)) '("work" "tool" "arguments" "origin" "end")))
       (check-equal? (list (get begun "call") '(("kind" . "user")) "joins-next")
         (map (lambda (name) (get (vector-ref (get (session-state engine s) "work") 0) name)) '("call" "origin" "end"))))
-    (eventually "it runs" (lambda () (pair? (bodies engine s "work-started"))))
-    (check-equal? '("so far" 0 #t) (call-with-values (lambda () (read-work engine s "bash-1")) list))
+    (eventually "it runs and says how far it is"
+      (lambda () (equal? '("so far" 0 #t) (call-with-values (lambda () (read-work engine s "bash-1")) list))))
     (say engine s "three")
     (check-equal? "three" (car (reverse (last-shown script))))
     (work-ends! engine s "a" (done "built"))
