@@ -1,6 +1,7 @@
 (library (chai engine registry)
   (export
-    make-registry call-with-registry call-as-plugin registry-owner-set! engine-here plugin-name-here find-registered registered
+    make-registry call-with-registry call-as-plugin registry-owner-set! engine-here plugin-name-here project-folder-here
+    find-registered registered
     run-plugin! registered-plugins failed-plugins plugin-name plugin-from plugin-state plugin-problem undone-with-plugin!
     find-tool registered-tools
     find-provider find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
@@ -11,7 +12,7 @@
     agent-tool-settle agent-tool-cancel agent-tool-traits agent-tool-home touches-problem
     register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
-    register-listener! register-method! register-setting! set-default-settings! load-plugin load-code without-plugin
+    register-listener! register-method! register-setting! set-default-settings! load-code without-plugin
     make-hook hook-name hook-procedure hook-limit hook-home hook-owner
 
     allow allowed-by deny ask verdict? denial? verdict-kind verdict-text verdict-details
@@ -26,10 +27,6 @@
     intend! call-lock! call-progress! ask-user! ask-parent! question-fields call-cancelled? call-background!
     call-in-background? call-tool! call-step!)
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine apart) (chai engine settings))
-
-  ;; Whether the user wrote WORD. As a literal of syntax-rules it would not be
-  ;; known in a file that is loaded, whose names are of its own environment.
-  (meta define (word? id word) (and (identifier? id) (eq? (syntax->datum id) word)))
 
   (define-record-type entry (nongenerative) (sealed #t) (fields kind name value plugin))
 
@@ -86,6 +83,11 @@
   (define (here who)
     (or (plugin-here) (assertion-violation who "this is only for what Chai calls, such as a plugin")))
   (define (plugin-name-here) (and (plugin-here) (plugin-name (plugin-here))))
+
+  ;; The folder of the project whose code runs, or #f.
+  (define (project-folder-here)
+    (let ([plugin (plugin-here)])
+      (and plugin (registry-from (plugin-registry plugin)) (registry-base (plugin-registry plugin)))))
 
   (define (engine-here who)
     (or (registry-owner (plugin-registry (here who)))
@@ -547,19 +549,6 @@
       (let loop ([at 0] [forms '()])
         (let-values ([(form at) (get-datum/annotations in file at)])
           (if (eof-object? form) (reverse forms) (loop at (cons form forms)))))))
-
-  ;; A plugin is one file, with what that loads. Its name is the file's, or that
-  ;; of its folder when the file is plugin.ss.
-  (define-syntax load-plugin
-    (lambda (x)
-      (syntax-case x ()
-        [(_ path) #'(load-plugin-at! path #f)]
-        [(_ path [word]) (word? #'word 'required) #'(load-plugin-at! path #t)])))
-  (define (load-plugin-at! path required?)
-    (check-path 'load-plugin path)
-    (let* ([file (path-root (path-last path))] [folder (path-last (path-parent path))])
-      (run-plugin! (if (and (string=? file "plugin") (not (string=? folder ""))) folder file) path required?
-        (lambda () (load-code path)))))
 
   ;; Runs the file at PATH as part of the plugin that calls this. CHECK gets the
   ;; path and the bytes of this file, and of each that it or a plugin that it

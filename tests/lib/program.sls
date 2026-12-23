@@ -3,7 +3,7 @@
 (library (program)
   (export program-plugins with-projects ran forget-ran! put! home-of-test settings-of allowed-file)
   (import (chezscheme) (support) (scripted) (chai plugin) (only (chai engine system) path-join ensure-folder!)
-    (chai rules) (chai agents) (chai projects) (chai instructions) (chai tools files) (chai tools search) (chai tools conversing))
+    (chai rules) (chai agents) (chai projects) (chai prompt) (chai skills) (chai context-files) (chai tools files) (chai tools search) (chai tools ask) (chai tools subagent))
 
   (define (put! path text)
     (ensure-folder! (path-parent path))

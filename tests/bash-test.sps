@@ -2,7 +2,7 @@
 ;;; the engine dies is tested with the program itself.
 (import (chezscheme) (test) (support) (scripted) (ai) (chai engine)
   (only (chai engine registry) make-call make-services make-session agent-tool-start agent-tool-cancel outcome-kind)
-  (only (chai engine system) path-join pause! monotonic-milliseconds) (chai tools bash) (chai tools conversing))
+  (only (chai engine system) path-join pause! monotonic-milliseconds) (chai tools bash) (chai tools ask) (chai tools subagent))
 
 (define (with-commands commands procedure)
   (let ([folder (new-folder)]

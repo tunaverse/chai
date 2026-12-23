@@ -1,5 +1,5 @@
 (import (chezscheme) (test) (support) (scripted) (chai engine) (only (chai engine system) path-join ensure-folder!)
-  (chai instructions))
+  (chai prompt) (chai skills) (chai context-files))
 
 (define (put! path text)
   (ensure-folder! (path-parent path))

@@ -1,7 +1,7 @@
 ;;; What a project brings for its own sessions, in .chai and .agents/skills: it
 ;;; is used once the user trusts the folder.
 (library (chai projects)
-  (export add-projects!)
+  (export add-projects! trusted-projects)
   (import (chezscheme) (chai plugin) (chai paths) (chai agents))
 
   (define (settings-in folder) (in-folder folder ".chai"))
@@ -207,8 +207,11 @@
         (lambda ()
           (parameterize ([source-directories (list (settings-in folder))]) (load-code (init-in folder) (check-code folder)))))))
 
-  ;; Gives what gives the trusted projects that a folder is in, the nearest
-  ;; first.
+  ;; The trusted projects that a folder is in, the nearest first; none before
+  ;; add-projects!.
+  (define in-trusted (lambda (folder) '()))
+  (define (trusted-projects folder) (in-trusted folder))
+
   (define (add-projects! home)
     (define projects (make-hashtable string-hash string=?))
     (define loading (make-mutex))
@@ -297,4 +300,5 @@
     (register-hook! 'call "trust" judge)
     (register-hook! 'answer "trust" hear-answer)
     (register-method! "trust" trust-method)
+    (set! in-trusted trusted)
     trusted))

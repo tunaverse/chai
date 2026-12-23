@@ -28,6 +28,8 @@
   (map (lambda (r) (cons (get r "kind") r)) (vector->list (get (session-state engine s) "requests"))))
 (define (trust-asked engine s) (cond [(assoc "trust" (asks engine s)) => cdr] [else #f]))
 
+(define (condition-text-of thunk) (guard (c [#t (condition-text c)]) (thunk) "nothing was raised"))
+
 (define reviewer
   (lines "---" "description: Reviews a change. Fixes nothing." "model: [none/x, scripted/big]   # the first there is" "effort: high"
     "tools: read, bash" "rules: { edit: deny, \"bash git push*\": deny }" "subagents: []" "---" "Review it."))
@@ -199,6 +201,23 @@
 (define (call-method engine name params)
   (call-with-registry (engine-registry engine) (lambda () ((hook-procedure (find-registered (engine-registry engine) 'method name)) params))))
 (define (trust! engine folder value) (call-method engine "trust" (list (cons "folder" folder) (cons "trusted" value))))
+
+(test "a project names the whole commit of a plugin, and one in its own folder brings no libraries"
+  (with-home (folder work)
+    (let ([init (path-join work ".chai/init.ss")])
+      (for-each
+        (lambda (text why)
+          (put! init text)
+          (put! (path-join work ".chai/own/plugin.ss") "")
+          (put! (path-join work ".chai/own/src/theirs.sls") "(library (theirs) (export) (import (chezscheme)))")
+          (parameterize ([console-error-port (open-output-string)])
+            (with-engine (engine folder (make-script go)) (void)
+              (let ([s (create-session! engine work)])
+                (trust! engine work #t)
+                (check-equal? 'refused (call-refused (lambda () (send! engine s "go"))))
+                (check (contains? (condition-text-of (lambda () (send! engine s "go"))) why))))))
+        '("(use-plugin \"file:///none\")" "(use-plugin \"file:///none\" [commit \"0123456789\"])" "(load-plugin \"own/plugin.ss\")")
+        '("must name the commit" "must name the commit" "can bring no libraries")))))
 
 (test "code that comes to a trusted folder, or changes there, does not run before the user has said yes to it"
   (with-home (folder work)

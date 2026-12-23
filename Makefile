@@ -25,7 +25,9 @@ empty :=
 space := $(empty) $(empty)
 compiled-to = $(subst $(space),:,$(strip $(1:%=%::$(2))))
 DEPENDENCIES := $(call compiled-to,$(SOURCES) $(GENERATED),$(OBJ)/dependencies)
-LIBDIRS := src::$(OBJ)/src:program::$(OBJ)/program:tests/lib::$(OBJ)/tests/lib:$(DEPENDENCIES)
+PLUGIN_SOURCES := $(sort $(wildcard plugins/*/src))
+plugin-dirs = $(subst $(space),:,$(strip $(foreach dir,$(PLUGIN_SOURCES),$(dir)::$(1)/$(dir))))
+LIBDIRS := src::$(OBJ)/src:program::$(OBJ)/program:$(call plugin-dirs,$(OBJ)):tests/lib::$(OBJ)/tests/lib:$(DEPENDENCIES)
 TESTS := $(sort $(wildcard tests/*-test.sps))
 RUN = $(CAP) env SCHEME='$(SCHEME)' LIBDIRS='$(LIBDIRS)' OBJ='$(OBJ)' $(SCHEME) --libdirs '$(LIBDIRS)' --program
 
@@ -60,7 +62,7 @@ build: $(LAYOUTS) $(PROCESS_SHIM)
 # chez-digest finds it there and one process should have one of it.
 EXE := build/exe
 EXE_DEPENDENCIES := $(call compiled-to,$(SOURCES) $(EXE)/gen,$(EXE)/dependencies)
-EXE_LIBDIRS := src::$(EXE)/src:program::$(EXE)/program:$(EXE_DEPENDENCIES)
+EXE_LIBDIRS := src::$(EXE)/src:program::$(EXE)/program:$(call plugin-dirs,$(EXE)):$(EXE_DEPENDENCIES)
 # make install puts scheme in PREFIX/bin, away from the archives that the
 # program links, which go in PREFIX/lib/csvVERSION/MACHINE.
 CHEZ_DIR = $(patsubst %/,%,$(dir $(firstword $(wildcard $(dir $(shell command -v $(SCHEME)))scheme.h $(dir $(shell command -v $(SCHEME)))../lib/csv$(shell $(SCHEME) --version 2>&1)/*/scheme.h))))

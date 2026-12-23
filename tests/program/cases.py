@@ -1157,34 +1157,57 @@ def what_clients_can_list_find_and_take_elsewhere(a):
     good(a)
 
 
-@case
-def plugins_from_git(a):
-    source = a.base + "/plugin"
-    os.mkdir(source)
-    git = lambda *args: subprocess.run(["git", "-C", source, "-c", "user.name=a", "-c", "user.email=a@b", *args], check=True, capture_output=True)
+def repository(folder):
+    os.makedirs(folder)
+    git = lambda *args: subprocess.run(["git", "-C", folder, "-c", "user.name=a", "-c", "user.email=a@b", *args], check=True, capture_output=True)
     git("init", "-q", "-b", "main")
 
-    def commit(text):
-        open(source + "/plugin.ss", "w").write('(register-method! "says" (lambda (params) "%s"))' % text)
+    def commit(files):
+        for name, text in files.items():
+            os.makedirs(os.path.dirname(folder + "/" + name), exist_ok=True)
+            open(folder + "/" + name, "w").write(text)
         git("add", "-A")
         git("commit", "-q", "-m", "x")
-    commit("one")
+        return git("rev-parse", "HEAD").stdout.decode().strip()
+    return commit
+
+
+@case
+def plugins_from_git(a):
+    """Also with libraries of their own and of others, which the program compiles; an update that does not load is not used."""
+    library = repository(a.base + "/chez-words")
+    words = library({"src/words.sls": '(library (words) (export said) (import (chezscheme)) (define (said text) (string-upcase text)))'})
+    source = a.base + "/plugin"
+    commit = repository(source)
+
+    def plugin(text):
+        return commit({
+            "chai.manifest": '(library chez-words (git "file://%s/chez-words") (commit "%s") (library-directories ("src" . "build/obj/src")) (build))' % (a.base, words),
+            "src/own.sls": '(library (own) (export own) (import (chezscheme)) (define own "%s"))' % text,
+            "plugin.ss": '(import (own) (words)) (register-method! "says" (lambda (params) (said own)))'})
+    first = plugin("one")
     a.init('(use-plugin "file://%s")' % source)
     a.serve()
-    assert a.client().call("says") == "one"
-    commit("two")
+    assert a.client().call("says") == "ONE", a.logged()
+    second = plugin("two")
     r = a.command("update")
-    assert r.returncode == 0 and "file://%s: " % source in r.stdout and "chai restart" in r.stdout, r
+    assert r.returncode == 0 and "file://%s: %s, before %s" % (source, second[:10], first[:10]) in r.stdout and "chai restart" in r.stdout, r
     assert "has nothing new" in a.command("update").stdout
-    assert a.client().call("says") == "one"
+    assert a.client().call("says") == "ONE"
     a.command("restart")
     a.process.wait()
-    assert a.client().call("says") == "two"
+    assert a.client().call("says") == "TWO"
+    commit({"plugin.ss": "(car 1)"})
+    r = a.command("update")
+    assert r.returncode == 1 and "did not load, and the old one is kept: car: 1 is not a pair" in r.stderr, r
+    assert not [n for n in os.listdir(a.data) if n.startswith("trial-")], os.listdir(a.data)
+    a.command("restart")
+    assert a.client().call("says") == "TWO", a.logged()
+    assert os.listdir(a.data + "/compiled") and not [f for f, _, names in os.walk(a.data + "/plugins") for n in names if n.endswith(".so")]
     a.command("stop")
-    first = git("rev-parse", "main~1").stdout.decode().strip()
     a.init('(use-plugin "file://%s" [commit "%s"] [required])' % (source, first))
     a.serve()
-    assert a.client().call("says") == "one"
+    assert a.client().call("says") == "ONE"
 
 
 @case

@@ -9,9 +9,14 @@
 ;; The program's build has its dependencies compiled otherwise, and no tests.
 (define tests? (null? (cddr (command-line-arguments))))
 
+(define plugin-roots
+  (map (lambda (name) (string-append "plugins/" name "/src"))
+       (filter (lambda (name) (file-directory? (string-append "plugins/" name "/src")))
+         (sort string<? (directory-list "plugins")))))
+
 (define library-roots
   (map (lambda (root) (cons root (string-append object-root "/" root)))
-       (if tests? '("src" "program" "tests/lib") '("src" "program"))))
+       (append '("src" "program") plugin-roots (if tests? '("tests/lib") '()))))
 
 (library-directories (append library-roots (library-directories)))
 (source-directories (cons "." (source-directories)))

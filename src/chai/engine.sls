@@ -12,12 +12,12 @@
 
     register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
-    register-listener! register-method! register-setting! set-default-settings! load-plugin load-code use-plugin without-plugin)
+    register-listener! register-method! register-setting! set-default-settings! load-code without-plugin)
   (import (chezscheme) (chai engine errors) (chai engine system) (chai engine files)
     (chai engine settings) (chai engine json) (chai engine state)
     (only (chai engine store) save! with-store wait-store! session-version touch!)
     (chai engine registry) (chai engine core) (chai engine status) (chai engine opening)
-    (rename (chai engine commands) (hide! hide-records!)) (chai engine server) (chai engine fetched)
+    (rename (chai engine commands) (hide! hide-records!)) (chai engine server)
     (rename (only (chai engine works) read-work end-works! send-call-to-background!) (read-work read-work-of))
     (only (chai engine sessions) last-words post-message!) (only (chai engine apart) start-thread))
 
