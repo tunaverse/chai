@@ -262,12 +262,23 @@ class Trial:
         for child in state.get("children", []):
             self.respond(child["session"], child)
 
+    def runs_elsewhere(self, t):
+        """Whether a session that is there began this command itself. A fork can ask the model again from a message that it has
+        from another session, and so run what looks the same. What it only has a copy of is still the other's."""
+        for s in self.a.sessions():
+            rows = self.a.records(s)
+            copied = max([r["n"] for r in rows if r["type"] == "forked"] or [0])
+            called = {id for r in rows for id, call in calls_of(r).items() if re.search(r"echo start %s " % t, json.dumps(call))}
+            if any(r["type"] == "tool-started" and r["n"] > copied and r["body"]["call"] in called for r in rows):
+                return True
+        return False
+
     def forget(self, s):
         """A session that is deleted. What it was running must not go on."""
         lines = open(self.effects).read().splitlines()
         said = set(re.findall(r"echo start (t\d+)", json.dumps(self.views[s].records)))
         begun = {l[6:] for l in lines if l.startswith("start ")}
-        self.cut_off |= {t for t in begun if t.split("x")[0] in said and "end " + t not in lines}
+        self.cut_off |= {t for t in begun if t.split("x")[0] in said and "end " + t not in lines and not self.runs_elsewhere(t)}
         calls = self.a.data + "/calls"
         if [f for f in (os.listdir(calls) if os.path.isdir(calls) else []) if f.split(".")[0] == s]:
             problem("%s was deleted, and left a folder for its calls" % s)
