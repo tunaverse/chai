@@ -1,5 +1,5 @@
 (library (chai engine system)
-  (export random-id seconds-now milliseconds-now monotonic-milliseconds pause! deadline-after
+  (export random-id random-hex seconds-now milliseconds-now monotonic-milliseconds pause! deadline-after
     boot-id lock-file! absolute-path? plain-path path-join ensure-folder! remove-tree! sync-folder!)
   (import (chezscheme) (host))
 
@@ -16,12 +16,14 @@
   (define set-descriptor-flags 2)
   (define close-on-exec 1)
 
-  (define (random-id)
-    (let ([bytes (make-bytevector 8)])
-      (unless (fx= 0 (c-getentropy bytes 8)) (error 'random-id "the system gave no random bytes"))
-      (let ([digits (number->string (bytevector-u64-native-ref bytes 0) 16)])
-        (string-append (make-string (fx- 16 (string-length digits)) #\0)
+  ;; Of N random bytes, at most 256.
+  (define (random-hex n)
+    (let ([bytes (make-bytevector n)])
+      (unless (fx= 0 (c-getentropy bytes n)) (error 'random-hex "the system gave no random bytes"))
+      (let ([digits (number->string (bytevector-uint-ref bytes 0 'big n) 16)])
+        (string-append (make-string (fx- (fx* 2 n) (string-length digits)) #\0)
           (string-downcase digits)))))
+  (define (random-id) (random-hex 8))
 
   (define (seconds-now) (time-second (current-time 'time-utc)))
 

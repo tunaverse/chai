@@ -1,5 +1,5 @@
 (library (chai client)
-  (export connect hello call hang-up! next-news refused? refused-message ended?
+  (export connect hello call ask! hang-up! next-news refused? refused-message ended?
     other-protocol? engine-pid engine-problem failed-plugins)
   (import (chezscheme) (json) (net) (net unix) (chai engine json) (chai engine errors)
     (chai engine rpc))
@@ -34,10 +34,15 @@
               [(fx= b 10) (bytevector->json (take))]
               [else (put-u8 out b) (loop)]))))))
 
-  (define (call connection method params)
+  ;; What comes of it is among the news.
+  (define (ask! connection method params)
     (let ([id (+ (connection-last-id connection) 1)])
       (connection-last-id-set! connection id)
       (socket-send (connection-socket connection) (request-line id method params))
+      id))
+
+  (define (call connection method params)
+    (let ([id (ask! connection method params)])
       (let loop ()
         (let ([message (next-line connection)])
           (cond

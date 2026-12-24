@@ -10,7 +10,7 @@
 
     session-error? session-error-kind
 
-    register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
+    register-provider! register-account! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
     register-listener! register-method! register-setting! set-default-settings! load-code without-plugin)
   (import (chezscheme) (chai engine errors) (chai engine system) (chai engine files)

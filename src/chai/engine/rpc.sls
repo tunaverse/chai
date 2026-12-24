@@ -11,7 +11,8 @@
   (define own-methods
     '("hello" "stop" "list" "create" "defaults" "delete" "state" "tree" "watch-list" "unwatch-list" "agents" "modes" "plugins"
       "models" "history" "watch" "unwatch" "send" "take-back" "cancel" "continue" "answer" "settings" "compact" "reload" "move"
-      "read-work" "message-work" "stop-work" "send-to-background" "import" "hide" "fork" "label" "offer-tools" "tool-result"))
+      "read-work" "message-work" "stop-work" "send-to-background" "import" "hide" "fork" "label" "offer-tools" "tool-result"
+      "accounts" "sign-in" "answer-sign-in" "stop-sign-in" "sign-out"))
 
   (define parse-code -32700)
   (define invalid-request-code -32600)

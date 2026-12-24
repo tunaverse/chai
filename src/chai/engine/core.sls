@@ -289,7 +289,7 @@
   ;; default can name an agent that is not there: the session is made all the
   ;; same, and the name is what there is to show.
   (define (with-configuration registry state)
-    (let* ([configured (default-settings registry)] [agent (json-ref configured "agent")])
+    (let* ([configured (configured-settings registry)] [agent (json-ref configured "agent")])
       (define record
         (object (field "layer" "configured")
           (field "settings"

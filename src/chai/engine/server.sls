@@ -4,7 +4,7 @@
     (chai engine system) (chai engine apart) (chai engine rpc) (chai engine files)
     (chai engine settings) (chai engine presence) (chai engine state) (chai engine storage)
     (chai engine store) (chai engine registry) (chai engine core) (chai engine client-tools)
-    (chai engine status) (chai engine commands) (chai engine models) (only (chai engine sessions) post-message!)
+    (chai engine status) (chai engine commands) (chai engine models) (chai engine sign-ins) (only (chai engine sessions) post-message!)
     (only (chai engine works) read-work end-works! send-call-to-background!))
 
   (define own-pid (foreign-procedure "getpid" () int))
@@ -34,8 +34,9 @@
             (mutable listed)                     ; session -> (version . entry) as last told to who
                                                  ; watches the list, or #f
             (mutable greeted?) (mutable closed?)
-            (mutable instance) (mutable notify))
-    (protocol (lambda (new) (lambda (socket) (new socket '() 0 '() #f #f #f #f #f #f)))))
+            (mutable instance) (mutable notify)
+            (mutable sign-ins))                  ; (id . sign-in) of those that it began and that go on
+    (protocol (lambda (new) (lambda (socket) (new socket '() 0 '() #f #f #f #f #f #f '())))))
 
   (define (store-of server) (engine-store (server-engine server)))
 
@@ -129,6 +130,7 @@
                (server-used-at-set! server (monotonic-milliseconds))
                first?))])
       (wake-waiters! store)
+      (for-each (lambda (entry) (stop-sign-in! (cdr entry))) (with-store store (client-sign-ins client)))
       (when first?
         (guard (c [(socket-error? c) (void)]) (socket-shutdown! (client-socket client)))
         (socket-close! (client-socket client)))))
@@ -425,7 +427,43 @@
               [wanted? (return! (engine-presence engine) id (text params "call") outcome)])
          (when wanted? (wake-waiters! store))
          (object (field "wanted" wanted?)))]
+      [("accounts") (object (field "accounts" (list->vector (accounts-status engine))))]
+      [("sign-in") (sign-in! server client (text params "id") (text params "name") (optional-text params "account")) (object)]
+      [("answer-sign-in")
+       (cond [(give-to-sign-in! (sign-in-under-way server client params) (text params "text")) => wrong-param] [else (object)])]
+      [("stop-sign-in") (stop-sign-in! (sign-in-under-way server client params)) (object)]
+      [("sign-out")
+       (object (field "account" (sign-out! engine (text params "name") (optional-text params "account"))))]
       [else (plugin-method engine method params)]))
+
+  ;; It is this client's alone, and ends with it: whoever is shown the address
+  ;; is also who gives back what it leads to.
+  (define (sign-in! server client id name account)
+    (define store (store-of server))
+    (define engine (server-engine server))
+    (define registered (find-account (engine-registry engine) name))
+    (define (forget!)
+      (with-store store
+        (client-sign-ins-set! client (remp (lambda (entry) (string=? (car entry) id)) (client-sign-ins client)))))
+    (define (tell kind fields)
+      (when (eq? kind 'ended) (forget!))
+      (post! server client
+        (notification-line (if (eq? kind 'ended) "signed-in" "sign-in-shown") (object (field "id" id) fields))))
+    (when (with-store store (assoc id (client-sign-ins client))) (wrong-param "there is already a sign-in with this id"))
+    (unless registered (wrong-param (format "nothing named ~a can be signed in to" name)))
+    (let ([s (make-sign-in account tell)])
+      ;; A client can have left meanwhile, and what it began was then stopped.
+      (if (with-store store
+            (client-sign-ins-set! client (cons (cons id s) (client-sign-ins client)))
+            (client-closed? client))
+          (forget!)
+          (run-sign-in! engine registered s))))
+
+  (define (sign-in-under-way server client params)
+    (define id (text params "id"))
+    (cond
+      [(with-store (store-of server) (assoc id (client-sign-ins client))) => cdr]
+      [else (wrong-param "there is no such sign-in")]))
 
   (define (plugin-method engine method params)
     (define procedure (find-registered (engine-registry engine) 'method method))

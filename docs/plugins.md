@@ -132,6 +132,108 @@ What a plugin begins is judged by hooks and rules, as a model's call is. Nobody 
 
 With `(origin . user)` among the options, no hook and no rule judges the work. Use it only where the user himself asked for what is run, and never for what a model or a file says.
 
+## Signing in
+
+`register-account!` names something that the user can sign in to. He does it with `chai sign-in NAME`, or from another client. What must stay secret goes to `save-secret!`, which keeps it in a file that only he can read.
+
+This one is for a vendor that has OAuth with a page on the user's machine:
+
+```scheme login.ss
+(import (json) (libcurl))
+(define login "https://login.example.com")
+(define client (make-http-client))
+(define changing (make-mutex))
+
+(define (form fields)
+  (define (escaped text)
+    (apply string-append (map (lambda (byte) (format "%~2,'0x" byte)) (bytevector->u8-list (string->utf8 text)))))
+  (apply string-append (map (lambda (f) (string-append (car f) "=" (escaped (cdr f)) "&")) fields)))
+
+(define (tokens . fields)
+  (let ([response (http-request client "POST" (string-append login "/token")
+                    '(("content-type" . "application/x-www-form-urlencoded"))
+                    (string->utf8 (form (cons '("client_id" . "chai") fields))))])
+    (case (http-response-status response)
+      [(200)
+       (let ([answer (string->json (utf8->string (http-response-body response)))])
+         (save-secret! "example" (json-ref answer "refresh_token"))
+         answer)]
+      [(400 401) (error 'example "The login has ended. Sign in again: chai sign-in example")]
+      [else (error 'example "The login server is in trouble")])))
+
+(define (renew)
+  (with-mutex changing
+    (let ([refresh (or (secret "example") (error 'example "Nobody is signed in: chai sign-in example"))])
+      (let ([answer (tokens '("grant_type" . "refresh_token") (cons "refresh_token" refresh))])
+        (values (json-ref answer "access_token") (* 900 (json-ref answer "expires_in")))))))
+
+(define (offer!)
+  (register-provider! "example" (at-url (openai (renewed-credential renew)) "https://api.example.com/v1")
+    '(((name . "gpt-5.6-sol") (window . 272000)))))
+
+(define (sign-in s)
+  (define page (sign-in-page! s "http://127.0.0.1/callback"))
+  (sign-in-show! s
+    (string-append login "/authorize?"
+      (form (list '("client_id" . "chai") '("response_type" . "code") (cons "redirect_uri" page) (cons "state" (sign-in-state s))
+              (cons "code_challenge" (sign-in-challenge s)) '("code_challenge_method" . "S256")))))
+  (let ([code (json-ref (sign-in-answer s) "code")])
+    (with-mutex changing
+      (tokens '("grant_type" . "authorization_code") (cons "code" code) (cons "redirect_uri" page)
+        (cons "code_verifier" (sign-in-verifier s)))))
+  (offer!)
+  "main")
+(define (sign-out account)
+  (with-mutex changing (forget-secret! "example"))
+  (offer!))
+(define (accounts) (if (secret "example") '("main") '()))
+
+(offer!)
+(register-account! "example" sign-in sign-out accounts)
+```
+
+- `sign-in-answer` gives what came back to the page, or what the user pasted, whichever is first. Chai has checked the `state` of both. A code pasted alone has none, so send the challenge always.
+- Many servers give a new refresh token with each renewal, and take the old one no more. So `tokens` saves the new one before anybody uses the access token, and the mutex keeps two renewals, or a renewal and a sign-out, from crossing. `renewed-credential` already has requests that come together wait for one renewal.
+- `offer!` runs again after each change, as a credential keeps the key that it has.
+- When something fails, the user is told the message of the condition, and never its irritants, as these can be secrets. Put none in the message.
+
+Where the user types a code at the vendor's page, show both, and ask the vendor until he has:
+
+```scheme device.ss
+(import (json) (libcurl))
+(define client (make-http-client))
+(define (post path text)
+  (let ([response (http-request client "POST" (string-append "https://login.example.com" path)
+                    '(("content-type" . "application/x-www-form-urlencoded")) (string->utf8 text))])
+    (string->json (utf8->string (http-response-body response)))))
+
+(define (sign-in s)
+  (define account (or (sign-in-account s) "main"))
+  (define device (post "/device" "client_id=chai"))
+  (sign-in-show! s (json-ref device "verification_uri") (json-ref device "user_code"))
+  (let loop ()
+    (sign-in-pause! s (* 1000 (or (json-ref device "interval") 5)))
+    (let* ([answer (post "/token"
+                     (string-append "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=chai&device_code="
+                       (json-ref device "device_code")))]
+           [refresh (json-ref answer "refresh_token")] [trouble (json-ref answer "error")])
+      (cond
+        [refresh
+         (save-secret! (string-append "device/" account) refresh)
+         (save-shared-data! "device accounts"
+           (list->vector (cons account (remove account (accounts)))))
+         account]
+        [(member trouble '("authorization_pending" "slow_down")) (loop)]
+        [else (error 'device "The code was not taken in time")]))))
+(define (accounts) (vector->list (or (shared-data "device accounts") '#())))
+(define (sign-out account)
+  (forget-secret! (string-append "device/" account))
+  (save-shared-data! "device accounts" (list->vector (remove account (accounts)))))
+(register-account! "device" sign-in sign-out accounts)
+```
+
+Each `chai sign-in device NAME` adds an account here. `sign-in-pause!` raises when the user has given up, where a plain `sleep` would go on asking.
+
 ## Libraries of your own
 
 A folder plugin's `src` holds its libraries. Plugins listed after it can import them too.

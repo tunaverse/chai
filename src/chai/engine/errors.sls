@@ -1,5 +1,5 @@
 (library (chai engine errors)
-  (export session-error? session-error-kind session-gone? refuse condition-text report)
+  (export session-error? session-error-kind session-gone? refuse condition-text text-without-values report)
   (import (chezscheme))
 
   ;; kind: no-session, working, out-of-date, refused, unreadable or closed.
@@ -35,6 +35,14 @@
       [else
        (without-prefix (call-with-string-output-port (lambda (out) (display-condition c out)))
          '("Exception: " "Exception in "))]))
+
+  ;; For what can fail with a secret at hand: the values that a condition has,
+  ;; and Chez's own message, which shows them, can be one.
+  (define (text-without-values c)
+    (cond
+      [(and (message-condition? c) (not (format-condition? c))) (condition-message c)]
+      [(and (who-condition? c) (condition-who c)) => (lambda (who) (format "an error in ~a" who))]
+      [else "an error without a message"]))
 
   ;; The log can be on the disk that has just filled up.
   (define (report who trouble)

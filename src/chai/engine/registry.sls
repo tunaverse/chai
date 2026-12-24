@@ -4,13 +4,13 @@
     find-registered registered
     run-plugin! plugin-patience registered-plugins failed-plugins some-failed? plugin-name plugin-from plugin-state plugin-problem undone-with-plugin!
     find-tool registered-tools
-    find-provider find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
-    registered-sources default-settings registry-layers registry-from registry-base default-rules
+    find-provider offered-models find-account registered-accounts account-sign-in account-sign-out account-list find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
+    registered-sources default-settings configured-settings agent-as-default registry-layers registry-from registry-base default-rules
     check-defaults! wrong-settings wrong-message-settings session-settings-only checked-settings without-keys
 
     make-agent-tool agent-tool-name agent-tool-description agent-tool-parameters agent-tool-start
     agent-tool-settle agent-tool-cancel agent-tool-traits agent-tool-home touches-problem
-    register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
+    register-provider! register-account! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
     register-listener! register-method! register-setting! set-default-settings! load-code without-plugin
     make-hook hook-name hook-procedure hook-limit hook-home hook-owner
@@ -100,7 +100,7 @@
 
   ;; Of these, whoever looks one up by its name gets the nearest. All others
   ;; count, whatever others are named.
-  (define looked-up '(tool provider agent mode section method setting))
+  (define looked-up '(tool provider account agent mode section method setting))
 
   ;; What another plugin has that ENTRY would take the place of, or #f. Only an
   ;; agent can be meant to: one of a project counts there before the user's.
@@ -299,20 +299,49 @@
   (define (find-tool registry name) (find-registered registry 'tool name))
   (define (registered-tools registry) (map cdr (registered registry 'tool)))
 
-  (define (register-provider! name provider)
-    (let ([registry (plugin-registry (here 'register-provider!))])
-      (check-name 'register-provider! name)
-      (check 'register-provider! "a provider" (provider? provider) provider)
-      ;; Kept when another provider takes this one's place, as the variable
-      ;; still holds a key.
-      (let ([variable (provider-key-variable provider)])
-        (when variable
-          (with-registry registry
-            (registry-key-variables-set! registry (cons variable (registry-key-variables registry))))))
-      (register! 'register-provider! 'provider name provider)))
+  ;; MODELS are those that it has, each a list of name, window and efforts with
+  ;; their values, and #f when chez-ai's own table knows them.
+  (define register-provider!
+    (case-lambda
+      [(name provider) (register-provider! name provider #f)]
+      [(name provider models)
+       (define who 'register-provider!)
+       (define registry (plugin-registry (here who)))
+       (define json (and models (json-value models)))
+       (check-name who name)
+       (check who "a provider" (provider? provider) provider)
+       (cond [(and json (models-problem json)) => (lambda (problem) (assertion-violation who problem models))])
+       ;; Kept when another provider takes this one's place, as the variable
+       ;; still holds a key.
+       (let ([variable (provider-key-variable provider)])
+         (when variable
+           (with-registry registry
+             (registry-key-variables-set! registry (cons variable (registry-key-variables registry))))))
+       (register! who 'provider name (cons provider json))]))
   (define (without-keys registry environment)
     (without-fields environment (apply append (map registry-key-variables (registry-layers registry)))))
-  (define (find-provider registry name) (find-registered registry 'provider name))
+  (define (find-provider registry name)
+    (let ([found (find-registered registry 'provider name)]) (and found (car found))))
+  ;; What its plugin says of its models, or #f.
+  (define (offered-models registry name)
+    (let ([found (find-registered registry 'provider name)]) (and found (cdr found) (items (cdr found)))))
+
+  (define-record-type account (nongenerative) (sealed #t) (fields sign-in sign-out list))
+  ;; What can be signed in to. SIGN-IN gets a sign-in, waits for its user, and
+  ;; gives the name of the account, or #f when there can be only one. SIGN-OUT
+  ;; gets such a name, or #f. ACCOUNTS gives those that are signed in to, each a
+  ;; name or a list of name, description and problem with their values.
+  (define (register-account! name sign-in sign-out accounts)
+    (define who 'register-account!)
+    (check-name who name)
+    (for-each (lambda (p) (check-procedure who p)) (list sign-in sign-out accounts))
+    (register! who 'account name
+      (make-account (make-hook name sign-in sign-in-patience) (make-hook name sign-out method-patience)
+        (make-hook name accounts (* 1000 usual-seconds)))))
+  ;; As long as the codes that vendors have a user type last.
+  (define sign-in-patience 900000)
+  (define (find-account registry name) (find-registered registry 'account name))
+  (define (registered-accounts registry) (registered registry 'account))
 
   (define (checked-fields who name fields problem-of)
     (check-name who name)
@@ -493,6 +522,36 @@
         (defaults-in (append own others))))
     (without-fields (fold-right (lambda (layer under) (replace-fields under (defaults-of-layer layer))) '() (registry-layers registry))
       '("rules")))
+  ;; What the init.ss of the user or of the nearest project sets NAME to, or #f.
+  (define (set-by-init registry name)
+    (exists (lambda (layer) (json-ref (defaults-of (registry-own layer)) name)) (registry-layers registry)))
+
+  ;; AGENT as it is for a session whose user did not choose it. Unless init.ss
+  ;; names it, a plugin did, and that must not loosen the mode that init.ss
+  ;; sets, by its own mode or by a rule, as rules that allow come before a mode.
+  (define (agent-as-default registry agent)
+    (define chosen (set-by-init registry "agent"))
+    (define mode-set (set-by-init registry "mode"))
+    (define limit
+      (and mode-set (not (equal? (if (pair? chosen) (json-ref chosen "name") chosen) (json-ref agent "name")))
+           (find-mode registry mode-set)))
+    (define mode (and (json-ref agent "mode") (find-mode registry (json-ref agent "mode"))))
+    (define rules (json-ref agent "rules"))
+    (if limit
+        (append
+          (without-fields agent (if (and mode (not (as-strict? mode limit))) '("mode" "rules") '("rules")))
+          (cond
+            [(not rules) '()]
+            [(null? (stopping-rules (json-ref limit "rules"))) (field "rules" rules)]
+            [else (field "rules" (list->vector (stopping-rules rules)))]))
+        agent))
+
+  ;; The defaults as a session takes them, with the agent whole when it is there.
+  (define (configured-settings registry)
+    (let* ([settings (default-settings registry)] [named (json-ref settings "agent")]
+           [agent (if (string? named) (find-agent registry named) named)])
+      (if agent (replace-fields settings (field "agent" (agent-as-default registry agent))) settings)))
+
   (define (defaults-of plugin)
     (defaults-in (filter (lambda (e) (eq? (entry-plugin e) plugin)) (registry-entries (plugin-registry plugin)))))
   ;; Those of one registry, a list for each plugin: (WHOSE RULE ...). WHOSE is #f

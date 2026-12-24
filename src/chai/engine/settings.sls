@@ -1,5 +1,5 @@
 (library (chai engine settings)
-  (export json-value settings->json settings-problem agent-problem mode-problem rules-problem
+  (export json-value settings->json settings-problem agent-problem mode-problem rules-problem models-problem as-strict? stopping-rules
     message-settings-problem known-settings own-setting? make-declared declared-of declared-scopes)
   (import (chezscheme) (json) (chai engine json) (chai engine system))
 
@@ -141,6 +141,40 @@
 
   (define (mode-problem definition) (problem-in definition of-modes "field of a mode"))
   (define (rules-problem rules) (problem-in (list (cons "rules" rules)) of-sessions "setting"))
+
+  (define (stopping-rules rules) (filter (lambda (rule) (not (equal? (json-ref rule "effect") "allow"))) (items rules)))
+
+  ;; Whether MODE stops all that UNDER does, as far as this shows without a
+  ;; call to judge. The last rule that matches counts, so one of MODE that is
+  ;; weaker than what UNDER has could undo another before it.
+  (define (as-strict? mode under)
+    (define rules (items (json-ref mode "rules")))
+    (define stopping (stopping-rules (json-ref under "rules")))
+    (define (weaker? rule)
+      (exists
+        (lambda (s) (not (member (json-ref rule "effect") (if (equal? (json-ref s "effect") "ask") '("ask" "deny") '("deny")))))
+        stopping))
+    (define (covered? s)
+      (exists
+        (lambda (rule)
+          (and (equal? (json-ref rule "action") (json-ref s "action"))
+               (member (json-ref rule "pattern") (list #f "*" (json-ref s "pattern")))))
+        rules))
+    (and (or (equal? rules (items (json-ref under "rules")))
+             (and (not (exists weaker? rules)) (for-all covered? stopping)))
+         (for-all (lambda (name) (member name (items (json-ref mode "without-tools")))) (items (json-ref under "without-tools")))
+         #t))
+
+  ;; What a provider's author says of its models.
+  (define (models-problem models)
+    (define of-models (list (cons "name" word?) (cons "window" count?) (cons "efforts" words?)))
+    (define (problem model)
+      (cond
+        [(not (object? model)) "a model is a list of name, window and efforts with their values"]
+        [(problem-in model of-models "field of a model") => values]
+        [(not (json-ref model "name")) "a model has a name"]
+        [else #f]))
+    (if (vector? models) (exists problem (vector->list models)) "the models are not a list"))
 
   ;; KNOWN is what known-settings gives. What finds a provider, an agent and a
   ;; mode takes a name, and gives #f when there is none.

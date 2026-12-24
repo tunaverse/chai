@@ -1,4 +1,4 @@
-(import (chezscheme) (test) (support) (scripted) (chai engine) (chai plugin) (only (ai) tool-name) (only (ai format) request-tools)
+(import (chezscheme) (test) (support) (scripted) (login) (chai engine) (chai plugin) (only (ai) tool-name) (only (ai format) request-tools)
   (only (chai engine system) path-join ensure-folder! remove-tree! random-id)
   (only (chai engine core) engine-registry) (only (chai engine errors) condition-text)
   (only (chai engine registry) call-with-registry find-registered hook-procedure))
@@ -62,6 +62,10 @@
   (for-each (lambda (name) (copy! (format "plugins/~a/plugin.ss" name) (at "own" name "plugin.ss"))) '("bash" "files" "search" "rules"))
   (write! (at "curl") "#!/bin/sh\necho \"$@\" >> \"$0.sent\"\nwhile [ ! -e \"$0.answers\" ]; do sleep 0.02; done\n")
   (chmod (at "curl") #o755)
+  (start-login!)
+  (write! (at "login.ss")
+    (replaced (replaced (example "login.ss") "https://login.example.com" (login-address)) "https://api.example.com" (login-address)))
+  (write! (at "device.ss") (replaced (example "device.ss") "https://login.example.com" (login-address)))
   (write! (at "notify.ss") (replaced (example "notify.ss") "\"curl\"" (format "~s" (at "curl"))))
   (let-values ([(url commit)
                 (repository! "chez-shouting"
@@ -153,6 +157,55 @@
         (run-checks engine s)
         (eventually "the turn after the work ends" (lambda () (pair? (bodies engine s "turn-ended"))))
         (check (contains? (format "~s" (bodies engine s "work-ended")) "all is well")))))
+
+  (test "a login by a page, renewed when it is refused, and ended"
+    (define (last-key) (get (car (reverse (login-log))) "key"))
+    (with-examples '() (lambda () (load-example! "login.ss"))
+      (lambda (engine s script work)
+        (define (ask! text) (send! engine s text 'follow-up #f '((provider . "example") (model . "gpt-5.6-sol"))) (wait engine s))
+        (define (failure) (get (last-body engine s "turn-ended") "message"))
+        (ask! "a")
+        (check (contains? (failure) "Nobody is signed in: chai sign-in example"))
+        (let ([a (begin! engine "example")])
+          (check-equal? '(200 "Chai has what it needs. You can close this page.\n") (browse (get (told-to-user a) "address")))
+          (check-equal? '(("account" . "main")) (how-ended a)))
+        (ask! "b")
+        (check-equal? "hello" (last-reply engine s))
+        (check-equal? 272000 (get (last-body engine s "model-started") "window"))
+        (let ([before (last-key)])
+          (browse (string-append (login-address) "/expire"))
+          (ask! "c")
+          (check-equal? 2 (count-of "message" engine s))
+          (check (not (equal? before (last-key)))))
+        ;; Two sessions that find the key refused at once renew it once: the
+        ;; server ends a login of which one refresh token comes twice.
+        (let ([other (create-session! engine work)] [renewals (lambda () (length (filter (lambda (e) (get e "given")) (login-log))))])
+          (define before (renewals))
+          (browse (string-append (login-address) "/expire"))
+          (for-each (lambda (s) (send! engine s "e" 'follow-up #f '((provider . "example") (model . "gpt-5.6-sol")))) (list s other))
+          (for-each (lambda (s) (wait engine s) (check-equal? "done" (get (last-body engine s "turn-ended") "reason"))) (list s other))
+          (check-equal? (+ before 1) (renewals)))
+        ;; The new key is not used where the login that goes with it cannot be
+        ;; kept, or it would be lost once Chai ends.
+        (let ([blocked (at "data/secrets/example.new")])
+          (ensure-folder! blocked)
+          (browse (string-append (login-address) "/expire"))
+          (ask! "f")
+          (check (contains? (failure) "another program writes there"))
+          (check (get (car (reverse (login-log))) "given"))
+          (delete-directory blocked))
+        (browse (string-append (login-address) "/expire?all=1"))
+        (ask! "d")
+        (check (contains? (failure) "The login has ended. Sign in again: chai sign-in example")))))
+
+  (test "a login by a code that the user types at the vendor's page"
+    (with-examples '() (lambda () (load-example! "device.ss"))
+      (lambda (engine s script work)
+        (let ([a (begin! engine "device" "work")])
+          (check-equal? "https://login.example.com/device" (get (told-to-user a) "address"))
+          (check-equal? "This sign-in wants nothing back." (give! a "x"))
+          (browse (string-append (login-address) "/approve?code=" (get (told-to-user a) "code")))
+          (check-equal? '(("account" . "work")) (how-ended a))))))
 
   (test "libraries of a plugin, imported by it and by one listed after it, in init.ss with the rest"
     (with-examples '(("go" ((call "shout" ("text" . "hi")) (call "weather" ("place" . "Rome"))) "end"))

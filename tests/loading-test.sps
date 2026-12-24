@@ -183,6 +183,51 @@
     `(("init.ss" "(load-plugin \"states.ss\")") ("states.ss" "(register-method! \"state\" (lambda (params) 1))"))
     (check-equal? '(("states" "register-method!: \"state\" is a method of Chai itself")) (left-out engine s))))
 
+;; A plugin has the agent "theirs", with the rules and in the mode given, as
+;; every session's.
+(define (with-their-agent mode rules lines procedure)
+  (define (modes)
+    (run-plugin! "modes" #f #f
+      (lambda ()
+        (register-mode! "allow" '((rules)))
+        (register-mode! "ask" '((rules (change ask))))
+        (register-mode! "never" '((rules (change deny)) (without-tools "bash")))
+        (register-mode! "but" '((rules (change deny) (edit "notes" ask))))
+        (register-mode! "leaves" '((rules (change deny) (edit "notes" allow))))
+        (set-default-settings! '((mode . "allow"))))))
+  (with-files (engine s script) '() modes
+    `(("init.ss" "(load-plugin \"agent.ss\")" ,lines)
+      ("agent.ss" ,(format "(register-agent! \"theirs\" '((mode . ~s) (rules . ~s))) (set-default-settings! '((agent . \"theirs\")))" mode rules)))
+    (procedure engine s)))
+(define (mode-of engine s) (get (session-state engine s) "settings" "mode"))
+(define (effects engine s) (map (lambda (r) (get r "effect")) (vector->list (or (get (session-agent (view engine s)) "rules") '#()))))
+
+(test "the agent that a plugin has for every session does not loosen the mode that init.ss sets"
+  (for-each
+    (lambda (users theirs expected)
+      (with-their-agent theirs '((bash "ls" allow) (bash "rm *" deny)) (format "(set-default-settings! '((mode . ~s)))" users)
+        (lambda (engine s)
+          (define (check-now)
+            (check-equal? (list users theirs expected) (list users theirs (mode-of engine s)))
+            (check-equal? (if (string=? users "allow") '("allow" "deny") '("deny")) (effects engine s)))
+          (check-now)
+          (say engine s "x")
+          (check-now)
+          (check-equal? "theirs" (get (session-state engine s) "agent")))))
+    '("ask" "ask" "never" "never" "ask" "ask" "but" "allow" "never") '("allow" "never" "ask" "never" "leaves" "but" "but" "ask" "but")
+    '("ask" "never" "never" "never" "ask" "but" "but" "ask" "never")))
+
+(test "an agent that the user chose, and one that he has no mode against, bring theirs"
+  (define rules '((bash "ls" allow)))
+  (define (check-allowed engine s) (check-equal? '("allow" ("allow")) (list (mode-of engine s) (effects engine s))))
+  (with-their-agent "allow" rules "(set-default-settings! '((agent . \"theirs\") (mode . \"ask\")))" check-allowed)
+  (with-their-agent "allow" rules "(set-default-settings! '((mode . \"ask\")))"
+    (lambda (engine s)
+      (check-equal? "ask" (mode-of engine s))
+      (change-settings! engine s '((agent . "theirs")))
+      (check-allowed engine s)))
+  (with-their-agent "ask" rules "" (lambda (engine s) (check-equal? '("ask" ("allow")) (list (mode-of engine s) (effects engine s))))))
+
 (test "while the plugin of a tool has failed, what that tool began is left, and gone on with once it loads"
   (let ([folder (new-folder)] [script (make-script '(("go" ((call "act" ("in" . "back")) (call "act")) "end") ("other" "fine")))])
     (define file (path-join folder "act.ss"))

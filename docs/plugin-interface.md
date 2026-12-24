@@ -12,7 +12,8 @@ Each `register-…` gives a procedure that withdraws what was registered. All of
 |---|---|
 | `(register-tool! tool)` | a tool of `make-agent-tool` |
 | `(make-agent-tool name description parameters start [settle cancel traits])` | `parameters` is a JSON Schema. `start` gets the call and gives an outcome. [Settle and cancel](plugins.md#a-tool-that-acts-once) get the call and what `intend!` saved, and either can be `#f`. `traits` is a list of `reads-only`, `alone` (runs beside no other call), `needs-user`, and `(touches (action . edit) (paths "path"))`: what rules judge, and the arguments that say on what, as `paths`, `commands` or `names` |
-| `(register-provider! name provider)` | a provider of `(ai)` |
+| `(register-provider! name provider [models])` | a provider of `(ai)`, or one that `format-provider` of `(ai format)` makes for a server that speaks a known format: `messages-format` is that of Anthropic, `responses-format` that of OpenAI. `models` lists what clients can choose, each `((name . "m") (window . 200000) (efforts low high))`; without it they are those that `(ai)` knows of the provider. `window`, in tokens, says when Chai makes room. A field left out is as `(ai)` has it. An effort is sent only for a model that `(ai)` knows, and `read-models!` tells it of others |
+| `(register-account! name sign-in sign-out accounts)` | see [Signing in](#signing-in) |
 | `(register-agent! name fields)`, `(define-agent name [field value] …)` | an agent, with the fields of an agent's file, its text as `text` |
 | `(change-agent! name fields)`, `(change-agent name [field value] …)` | changes an agent, whoever defined it. `#f` takes a field away |
 | `(register-mode! name fields)` | a mode: `description`, `rules`, `without-tools` |
@@ -144,6 +145,30 @@ The options of `start-work!` are an alist of `end`, `request` and `origin`. `end
 | `(save-shared-data! name value)`, `(shared-data name)` | of all sessions |
 
 Values are JSON. Reading gives `#f` for what there is not.
+
+## Secrets
+
+| | |
+|---|---|
+| `(save-secret! name value)` | keeps `value`, which is JSON, in a file that only the user can read, and which is not in the database. Once this returns it is on the disk; until then what was there stays whole. The name belongs to all plugins, so begin it with your own, as in `"example/work"` |
+| `(secret name)` | the value, or `#f` |
+| `(forget-secret! name)` | |
+
+Chai puts a secret in no log, export or environment of a command. An agent that may read any file can read these too.
+
+## Signing in
+
+[An example](plugins.md#signing-in) shows both ways. Of what `register-account!` gets, `accounts` gives a list, for each account its name or an alist of `name`, `description` and `problem`, all texts. `sign-out` gets such a name. `sign-in` gets a sign-in, waits up to 15 minutes for its user, and gives the account's name, or `#f` where there is only one.
+
+| | |
+|---|---|
+| `(sign-in-account s)` | the name that the user gave the account, or `#f` |
+| `(sign-in-show! s address [code])` | has the client show an `https` address. With `code`, a text, the user types that there. Without, he can paste what he gets there |
+| `(sign-in-page! s address)` | answers at an address of this machine, such as `http://127.0.0.1/callback`, and gives it with a free port. `http://localhost:1455/callback` asks for that port, and raises when another program has it |
+| `(sign-in-answer s)` | waits for what comes back to the page or is pasted, and gives its fields, an alist of texts, with `code` among them. It raises when the vendor says that the user refused |
+| `(sign-in-pause! s milliseconds)` | waits, and raises once nobody wants the sign-in any more |
+| `(sign-in-state s)` | a random text to send as `state`. Chai takes nothing back to the page, and no pasted address, that does not have it |
+| `(sign-in-verifier s)`, `(sign-in-challenge s)` | the `code_verifier`, and the `code_challenge` of the method `S256` |
 
 ## The user, models and clients
 

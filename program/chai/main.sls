@@ -1,6 +1,6 @@
 (library (chai main)
   (export main)
-  (import (chezscheme) (json) (ai) (chai engine) (chai plugin) (chai engine json)
+  (import (chezscheme) (json) (ai) (only (ai format)) (chai engine) (chai plugin) (chai engine json)
     (chai engine apart) (process)
     (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file! random-id remove-tree!)
     (only (chai manager) update-plugins! plugin-store plugin-trial) (only (chai engine rpc) program-version)
@@ -17,6 +17,9 @@
        chai list            the sessions, the last active first
        chai export SESSION  a session's records, one JSON object on a line
        chai import FILE     makes a session of what export wrote, and prints its id
+       chai accounts        what plugins can sign in to, and as whom they are
+       chai sign-in NAME [ACCOUNT]
+       chai sign-out NAME [ACCOUNT]
        chai update          fetches what is new of the plugins that init.ss uses
        chai version
 ")
@@ -234,6 +237,80 @@
       (engine:hang-up! connection)
       (printf "~a\n" id)))
 
+  ;; What others wrote could have a terminal do more than show it.
+  (define (shown text)
+    (list->string (map (lambda (c) (if (memq (char-general-category c) '(cc cf zl zp)) #\space c)) (string->list text))))
+
+  ;; PROCEDURE gets a connection to a Chai that runs, as only that has plugins.
+  (define (with-plugins program procedure)
+    (let ([connection (start program)])
+      (say-failed! (engine:failed-plugins connection))
+      (procedure connection)
+      (engine:hang-up! connection)))
+
+  (define (show-accounts program)
+    (define (show-account name)
+      (lambda (a)
+        (printf "~a  ~a~@[  ~a~]~@[  (~a)~]\n" (padded name) (shown (json-ref a "name"))
+          (let ([description (json-ref a "description")]) (and description (shown description)))
+          (let ([problem (json-ref a "problem")]) (and problem (shown problem))))))
+    (with-plugins program
+      (lambda (connection)
+        (define all (items (json-ref (engine:call connection "accounts" (object)) "accounts")))
+        (when (null? all) (printf "No plugin has anything to sign in to.\n"))
+        (for-each
+          (lambda (entry)
+            (define name (json-ref entry "name"))
+            (define accounts (items (json-ref entry "accounts")))
+            (cond
+              [(json-ref entry "problem") => (lambda (problem) (printf "~a  not known: ~a\n" (padded name) (shown problem)))]
+              [(null? accounts) (printf "~a  not signed in\n" (padded name))]
+              [else (for-each (show-account name) accounts)]))
+          all))))
+
+  ;; The terminal is read on a thread of its own, as the page can have the
+  ;; answer before its user types anything.
+  (define (sign-in program name account)
+    (define id (random-id))
+    (define (give-what-is-typed! connection)
+      (let loop ()
+        (let ([line (get-line (console-input-port))])
+          (unless (eof-object? line)
+            (engine:ask! connection "answer-sign-in" (object (field "id" id) (field "text" line)))
+            (loop)))))
+    (define (show params)
+      (define code (json-ref params "code"))
+      (printf "Open this address:\n\n  ~a\n\n" (json-ref params "address"))
+      (if code
+          (printf "and type this code there: ~a\n" (shown code))
+          (printf "If you are given a code there, or end at a page that does not load, paste the code or that page's address here.\n"))
+      (flush-output-port (current-output-port))
+      (not code))
+    (with-plugins program
+      (lambda (connection)
+        (engine:call connection "sign-in" (object (field "id" id) (field "name" name) (optional "account" account)))
+        (let loop ([reading? #f])
+          (let* ([news (engine:next-news connection)] [params (json-ref news "params")])
+            (case (json-ref news "method")
+              [("sign-in-shown")
+               (let ([pasted? (show params)])
+                 (when (and pasted? (not reading?))
+                   (fork-thread (lambda () (guard (c [#t (void)]) (give-what-is-typed! connection)))))
+                 (loop (or reading? pasted?)))]
+              [("signed-in")
+               (let ([problem (json-ref params "problem")])
+                 (when problem (error 'chai (string-append "not signed in: " (shown problem)))))
+               (printf "Signed in to ~a~@[ as ~a~].\n" name (let ([account (json-ref params "account")]) (and account (shown account))))]
+              [else
+               (when (json-ref news "error") (say (shown (json-ref news "error" "message"))))
+               (loop reading?)]))))))
+
+  (define (sign-out program name account)
+    (with-plugins program
+      (lambda (connection)
+        (define result (engine:call connection "sign-out" (object (field "name" name) (optional "account" account))))
+        (printf "Signed out of ~a, account ~a.\n" name (shown (json-ref result "account"))))))
+
   ;; (FROM . WHY) of each plugin that does not load when the one at URL is at
   ;; COMMIT. It is tried in a process of its own, as what is loaded stays.
   (define (try program url commit)
@@ -295,6 +372,11 @@
       [(and (= (length arguments) 2) (string=? (car arguments) "export")) (export-session (cadr arguments))]
       [(and (= (length arguments) 2) (string=? (car arguments) "import")) (import-session program (cadr arguments))]
       [(is? "update") (update program)]
+      [(is? "accounts") (show-accounts program)]
+      [(and (memv (length arguments) '(2 3)) (string=? (car arguments) "sign-in"))
+       (sign-in program (cadr arguments) (and (pair? (cddr arguments)) (caddr arguments)))]
+      [(and (memv (length arguments) '(2 3)) (string=? (car arguments) "sign-out"))
+       (sign-out program (cadr arguments) (and (pair? (cddr arguments)) (caddr arguments)))]
       [(and (= (length arguments) 3) (string=? (car arguments) "try")) (try-plugin (cadr arguments) (caddr arguments))]
       [(is? "serve") (exit (serve))]
       [(or (is? "version") (is? "--version")) (printf "chai ~a\n" program-version)]

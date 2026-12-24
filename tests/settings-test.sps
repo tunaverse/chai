@@ -3,7 +3,8 @@
 (import (chezscheme) (test) (support) (scripted) (json) (ai) (chai engine) (chai plugin)
   (only (ai format) request-messages request-system request-tools request-cache)
   (only (chai engine system) path-join)
-  (chai engine settings) (only (chai engine errors) condition-text))
+  (chai engine settings) (chai engine models) (only (chai engine core) engine-registry) (only (chai engine registry) call-with-registry)
+  (only (chai engine errors) condition-text))
 
 (define-syntax with-script
   (syntax-rules ()
@@ -232,6 +233,34 @@
     (set-default-settings! '((model . "small")))
     (add)))
 (define (whys engine s) (map (lambda (b) (get b "why")) (bodies engine s "context-opened")))
+
+(test "a provider's plugin says which models it has, and their windows count"
+  (with-script (script engine s) talk
+    ((with-window 1000 echo)
+     (lambda ()
+       (set-default-settings! '((provider . "theirs")))
+       (register-provider! "theirs" (script-provider script)
+         '(((name . "small") (window . 40) (efforts low high)) ((name . "other") (efforts))))))
+    (define (models-of name) (filter (lambda (m) (equal? (get m "provider") name)) (known-models (engine-registry engine))))
+    (check-equal?
+      '((("provider" . "theirs") ("name" . "small") ("window" . 40) ("efforts" . #("low" "high")))
+        (("provider" . "theirs") ("name" . "other") ("efforts" . #())))
+      (models-of "theirs"))
+    (change-settings! engine s '((compaction-share . 1/4)))
+    (say engine s "one" "two")
+    (check (member "compaction" (whys engine s)))
+    (check-equal? '(40 1000 #f)
+      (map (lambda (provider model) (window-of (engine-registry engine) provider model)) '("theirs" "scripted" "none") '("small" "small" "small")))
+    (call-with-registry (engine-registry engine)
+      (lambda ()
+        (for-each
+          (lambda (wrong) (check-raises assertion-violation? (register-provider! "bad" (script-provider script) wrong)))
+          '(((window . 1)) (((window . 1))) (((name . "a") (window . "1"))) (((name . "a") (price . 1))) ("a") #t))
+        ;; What it leaves out is as chez-ai has it.
+        (register-provider! "known" (anthropic (fixed-key "k")) '(((name . "claude-haiku-5-5")) ((name . "claude-opus-5-6") (window . 7))))))
+    (check-equal? '(#t 7 #t)
+      (let ([found (models-of "known")])
+        (list (> (get (car found) "window") 7) (get (cadr found) "window") (> (vector-length (get (cadr found) "efforts")) 0))))))
 
 ;; The script says that each request had 18 tokens.
 (test "room is made before the window is full, unless the user wants none made"

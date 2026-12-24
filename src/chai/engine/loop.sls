@@ -4,7 +4,7 @@
     (chai engine apart) (chai engine live) (chai engine files) (chai engine settings)
     (chai engine state) (chai engine next-step) (chai engine store) (chai engine registry)
     (chai engine core) (chai engine prompt) (chai engine calls) (chai engine conversation)
-    (chai engine tree))
+    (chai engine tree) (chai engine models))
 
   (define (run-session! engine run)
     (define session (run-session run))
@@ -143,7 +143,7 @@
   ;; nothing to take.
   (define (take-configuration! engine session state)
     (define registry (registry-of engine state))
-    (define configured (default-settings registry))
+    (define configured (configured-settings registry))
     (define (new? name) (and (not (state-setting state name)) (json-ref configured name)))
     (and (if (null? (state-configured state)) (pair? configured) (or (new? "provider") (new? "model")))
          (begin
@@ -213,11 +213,6 @@
   (define cancel-grace 5000)
 
   (define (setting state name) (state-setting state name))
-
-  (define (window-of registry provider model)
-    (let* ([provider (and provider (find-provider registry provider))]
-           [model (and provider model (find-model provider model))])
-      (and model (model-window model))))
 
   (define (model-started engine state purpose takes model)
     (define provider (setting state "provider"))

@@ -125,8 +125,9 @@
         (or found (json-ref (car records) "body" "folder"))))
     (define registry (registry-at engine (if (and (string? folder) (absolute-path? folder)) folder "/")))
     (define (stops? rule) (member (json-ref rule "effect") '("ask" "deny")))
-    ;; MODE takes the place of the one in SETTINGS, unless it is #f.
-    (define (changed settings mode)
+    ;; MODE takes the place of the one in SETTINGS, unless it is #f. AS-HERE
+    ;; gives what an agent of this machine is there.
+    (define (changed settings mode as-here)
       (define (change s)
         (define value (cdr s))
         (cond
@@ -134,19 +135,20 @@
           [(string=? (car s) "rules")
            (field "rules" (if (vector? value) (list->vector (filter stops? (vector->list value))) 'null))]
           [(and (string=? (car s) "agent") (pair? value))
-           (let ([name (json-ref value "name")])
-             (field "agent" (changed value (and (string? name) (json-ref (find-agent registry name) "mode")))))]
+           (let* ([name (json-ref value "name")] [here (and (string? name) (find-agent registry name))])
+             (field "agent" (changed value (and here (json-ref (as-here here) "mode")) values)))]
           [else (list s)]))
       (append (apply append (map change settings))
         (if (assoc "mode" settings) '() (optional "mode" mode))))
     (define (change-record r)
       (define settings (settings-of r))
-      (define mode
-        (and (equal? (json-ref r "body" "layer") "configured") (json-ref (default-settings registry) "mode")))
+      (define configured? (equal? (json-ref r "body" "layer") "configured"))
+      (define mode (and configured? (json-ref (default-settings registry) "mode")))
+      (define (as-here agent) (if configured? (agent-as-default registry agent) agent))
       (define (with name value fields) (map (lambda (f) (if (equal? (car f) name) (cons name value) f)) fields))
       (if (null? settings)
           r
-          (with "body" (with "settings" (changed settings mode) (json-ref r "body")) r)))
+          (with "body" (with "settings" (changed settings mode as-here) (json-ref r "body")) r)))
     (map change-record records))
 
   ;; What ends the work of imported records, and the calls that had begun there.
