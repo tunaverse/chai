@@ -79,10 +79,11 @@
   (cons (get (session-state engine s) "settings" "mode")
     (map (lambda (r) (get r "effect")) (vector->list (or (get (session-agent (view engine s)) "rules") '#())))))
 
-;; What the user's files and init.ss, and a plugin, which is loaded before what
-;; else init.ss does and after it, make of a session with SETTINGS: its mode,
-;; and what its agent's rules do.
+;; What SEEN gives of a session with SETTINGS where these are the user's files,
+;; MINE is what init.ss does, and THEIRS a plugin, loaded before that and after.
 (define (check-mode expected settings files mine theirs)
+  (check-with mode-and-rules expected settings files mine theirs))
+(define (check-with seen expected settings files mine theirs)
   (for-each
     (lambda (first?)
       (with-home (folder work)
@@ -98,9 +99,9 @@
               (unless first? (load!))))
           (lambda (engine)
             (let ([s (create-session! engine work settings)])
-              (check-equal? (list first? expected) (list first? (mode-and-rules engine s)))
+              (check-equal? (list first? expected) (list first? (seen engine s)))
               (say engine s "x")
-              (check-equal? (list first? expected) (list first? (mode-and-rules engine s))))))))
+              (check-equal? (list first? expected) (list first? (seen engine s))))))))
     '(#t #f)))
 (define (ask-mode) (set-default-settings! '((mode . ask))))
 (define (loosen name) (lambda () (change-agent name [mode "allow"] [rules '((bash "ls" allow))])))
@@ -124,6 +125,39 @@
     (check-mode '("ask") '() careful void (lambda () (change-agent "chai" [mode #f]))))
   (check-mode '("ask") '() '() (lambda () (change-agent "chai" [mode "ask"])) (loosen "chai"))
   (check-mode '("allow" "allow") '() '() void (loosen "chai")))
+
+(test "what the user wrote of an agent's rules stands, and a plugin can only add to them"
+  (define rules-file (list (cons "chai" (lines "---" "rules: { \"bash rm *\": deny, bash ls: allow }" "---" "Mine."))))
+  (define (rules-now engine s)
+    (map (lambda (r) (list (get r "action") (get r "pattern") (get r "effect"))) (vector->list (get (session-agent (view engine s)) "rules"))))
+  (define his '(("bash" "rm *" "deny") ("bash" "ls" "allow")))
+  (define (check-rules expected files mine theirs)
+    (check-with rules-now expected '() files mine theirs))
+  (define (by-init) (change-agent "chai" [rules '((bash "rm *" deny) (bash "ls" allow))]))
+  (for-each
+    (lambda (files mine)
+      (check-rules his files mine (lambda () (change-agent "chai" [rules #f])))
+      (check-rules his files mine (lambda () (change-agent "chai" [rules '()])))
+      (check-rules (append '(("bash" "rm *" "ask") ("edit" #f "ask")) his) files mine
+        (lambda () (change-agent "chai" [rules '((bash "rm *" ask) (edit ask))])))
+      (check-rules (append '(("bash" "rm *" "allow")) his) files mine (lambda () (change-agent "chai" [rules '((bash "rm *" allow))])))
+      (check-rules his files (lambda () (mine) (ask-mode)) (lambda () (change-agent "chai" [rules '((bash "rm *" allow))]))))
+    (list rules-file '()) (list void by-init))
+  ;; Those that a plugin's agent came with are his to replace.
+  (check-rules his '()
+    (lambda () (change-agent "theirs" [rules '((bash "rm *" deny) (bash "ls" allow))]) (set-default-settings! '((agent . "theirs"))))
+    (lambda () (register-agent! "theirs" '((rules (edit deny)))))))
+
+(test "a call is judged by the user's rule for the agent, and by a plugin's where he has none"
+  (with-home (folder work)
+    (put! (agent-file folder "chai") (lines "---" "rules: { \"bash rm *\": deny, bash ls: allow }" "---" "Mine."))
+    (let ([script (make-script '(("go" ((call "bash" ("command" . "rm x")) (call "bash" ("command" . "ls")) (call "bash" ("command" . "make"))) "end")))])
+      (with-engine (engine folder script)
+        (run-plugin! "theirs" "/theirs.ss" #t (lambda () (change-agent "chai" [rules '((bash allow) (bash "ls" deny) (bash "make" deny))])))
+        (let ([s (create-session! engine work)])
+          (say engine s "go")
+          (check-equal? '("denied" "denied" "done") (sort string<? (outcomes engine s)))
+          (check-equal? '("ls") (ran)))))))
 
 (test "an agent of a plugin's that the user names has the mode it was made with, and no other plugin loosens that"
   (define (auto) (register-agent! "auto" '((mode . "allow") (rules (bash "ls" allow)))))

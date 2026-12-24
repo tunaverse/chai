@@ -403,7 +403,8 @@
   ;; DEFINITION with CHANGES, each (USER? . FIELDS), USER? being whether the user
   ;; wrote them, as BY-USER? is for the definition. What a plugin wrote must not
   ;; loosen the mode that he set, for this agent or for all, by another mode or
-  ;; by a rule, as rules that allow come before a mode.
+  ;; by a rule, as rules that allow come before a mode. Nor may it undo a rule of
+  ;; his: the last that matches counts, so his come last.
   (define (settled-definition registry by-user? definition changes)
     (define parts (cons (cons by-user? definition) changes))
     (define (mode-named name) (and name (find-mode registry name)))
@@ -413,20 +414,22 @@
         (lambda (limit part)
           (if (and (car part) (assoc "mode" (cdr part))) (or (mode-named (json-ref (cdr part) "mode")) for-all-agents) limit))
         for-all-agents parts))
-    (define (within-limit f)
-      (cond
-        [(string=? (car f) "mode")
-         (let* ([name (json-ref (cdr f))] [mode (if name (mode-named name) for-all-agents)])
-           (if (and mode (as-strict? mode limit)) (list f) '()))]
-        [(and (string=? (car f) "rules") (pair? (stopping-rules (json-ref limit "rules"))))
-         (field "rules" (list->vector (stopping-rules (cdr f))))]
-        [else (list f)]))
-    (remp (lambda (f) (memq (cdr f) '(#f null)))
-      (fold-left
-        (lambda (agent part)
-          (replace-fields agent
-            (if (or (car part) (not limit)) (cdr part) (apply append (map within-limit (cdr part))))))
-        '() parts)))
+    (define (within-limit? f)
+      (or (not limit) (not (string=? (car f) "mode"))
+          (let* ([name (json-ref (cdr f))] [mode (if name (mode-named name) for-all-agents)]) (and mode (as-strict? mode limit)))))
+    ;; What the last of PARTS that says something of rules has, or #f.
+    (define (rules-of parts)
+      (fold-left (lambda (found part) (cond [(assoc "rules" (cdr part)) => cdr] [else found])) #f parts))
+    (define his (rules-of (filter car parts)))
+    (define theirs (rules-of (remp car (if his changes parts))))
+    (define rules
+      (append (if (and limit (pair? (stopping-rules (json-ref limit "rules")))) (stopping-rules theirs) (items theirs)) (items his)))
+    (append
+      (remp (lambda (f) (or (memq (cdr f) '(#f null)) (string=? (car f) "rules")))
+        (fold-left
+          (lambda (agent part) (replace-fields agent (if (car part) (cdr part) (filter within-limit? (cdr part)))))
+          '() parts))
+      (if (null? rules) '() (field "rules" (list->vector rules)))))
   (define (settled-agent registry entry by-user?)
     (settled-definition registry by-user? (entry-value entry)
       (map cddr (filter (lambda (c) (equal? (cadr c) (entry-name entry))) (registered registry 'agent-change)))))

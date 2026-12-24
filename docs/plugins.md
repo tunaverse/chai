@@ -80,6 +80,8 @@ A path can be written in several ways, such as `./Makefile`, so the hook compare
 
 A `call` hook gives `(deny "why")`, `(ask "May it?")`, or `#f` when it has nothing against the call. **Do not give `allow` for that.** `allow` is a yes in the user's place: it answers what his rules or his mode would have asked him.
 
+`(change-agent "chai" [rules '((bash "git push*" ask))])` gives an agent rules, also one that the user defined. His own rules for it stay and count first, so yours hold for what his say nothing about. You can make an agent ask or refuse more, and never less: where he has set a mode, a looser one and rules that allow are left out.
+
 ## Data of a session
 
 `save-branch-data!` saves data with the conversation, so that it survives a restart and follows a move in the tree.
