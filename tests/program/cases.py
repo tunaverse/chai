@@ -180,6 +180,18 @@ def the_folder_is_private(a):
 
 
 @case
+def clients_that_leave_at_once(a):
+    a.serve()
+    stays = a.client()
+    for _ in range(200):
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(a.socket)
+        s.close()
+    turn(stays, open_session(a, stays), "s", script("m1"))
+    assert a.client().hello["pid"] == a.process.pid and a.logged() == "", a.logged()
+
+
+@case
 def without_a_runtime_folder(a):
     path = "/tmp/chai-%d" % os.getuid()
     if os.path.exists(path):

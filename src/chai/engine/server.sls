@@ -511,10 +511,18 @@
     (define (accept! listener)
       (guard (c [(and (socket-error? c) (memq (socket-error-errno c) '(etimedout ecanceled))) (void)]
                 [(socket-error? c) (report 'accept c) (pause! 100)])
-        (let ([socket (socket-accept listener look-interval accepting)])
-          (if (eqv? (unix-credentials-uid (unix-socket-peer-credentials socket)) (own-user))
-              (admit! server socket)
-              (socket-close! socket)))))
+        (let* ([socket (socket-accept listener look-interval accepting)]
+               [user
+                (guard (c [#t
+                           (socket-close! socket)
+                           ;; macOS does not tell who a client was that has left.
+                           (unless (and (socket-error? c) (eq? (socket-error-errno c) 'enotconn)) (raise c))
+                           #f])
+                  (unix-credentials-uid (unix-socket-peer-credentials socket)))])
+          (cond
+            [(not user) (void)]
+            [(eqv? user (own-user)) (admit! server socket)]
+            [else (socket-close! socket)]))))
     (define lock
       (begin
         (ensure-folder! (path-parent path))
