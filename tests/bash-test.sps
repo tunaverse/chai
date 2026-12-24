@@ -114,7 +114,8 @@
     (lambda (engine s)
       (send! engine s "go")
       ;; Not when ps shows it, which can take as long as the command may.
-      (eventually "it runs" (lambda () (pair? (bodies engine s "tool-started"))))
+      (eventually "it runs"
+        (lambda () (equal? '("started") (map (lambda (c) (get c "status")) (vector->list (get (session-state engine s) "calls"))))))
       (send-to-background! engine s (get (last-body engine s "tool-started") "call"))
       (wait engine s)
       (pause! 900)
