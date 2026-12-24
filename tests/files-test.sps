@@ -206,9 +206,12 @@
 
 (test "a change that would make a file too large for the next one is refused"
   (with-folder (folder path)
-    (put! path (make-string 8388600 #\a))
-    (check-equal? '("failed") (map outcome (results-of folder (edit (make-string 8388600 #\a) (make-string 8388609 #\b)))))
-    (check-equal? 8388600 (bytevector-length (bytes-in path)))))
+    (put! path (string-append (make-string 8388600 #\a) "b"))
+    (let ([all (results-of folder (edit "b" "123456789"))])
+      (check-equal? '("failed") (map outcome all))
+      (check (contains? (text (car all)) "8 MB")))
+    (check-equal? 8388601 (bytevector-length (bytes-in path)))
+    (check-equal? '("done") (map outcome (results-of folder (edit "b" "12345678"))))))
 
 (test "a part deep in a long file is found, whatever its lines end with"
   (with-folder (folder path)
