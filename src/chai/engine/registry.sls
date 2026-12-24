@@ -5,7 +5,7 @@
     run-plugin! plugin-patience registered-plugins failed-plugins some-failed? plugin-name plugin-from plugin-state plugin-problem undone-with-plugin!
     find-tool registered-tools
     find-provider offered-models find-account registered-accounts account-sign-in account-sign-out account-list find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
-    registered-sources default-settings configured-settings agent-as-default registry-layers registry-from registry-base default-rules
+    registered-sources default-settings configured-settings default-agent registry-layers registry-from registry-base default-rules
     check-defaults! wrong-settings wrong-message-settings session-settings-only checked-settings without-keys
 
     make-agent-tool agent-tool-name agent-tool-description agent-tool-parameters agent-tool-start
@@ -49,7 +49,7 @@
             from                ; whose it is, for whoever meets a rule of it, or #f for the user's
             base                ; the folder where relative paths in its rules begin, or #f
             over                ; the registries that this one counts before, the nearest first
-            outer               ; the one beside which it is to count, or #f
+            maker               ; the plugin whose source gives it, or #f
             (mutable entries)   ; latest first
             (mutable plugins)   ; without its own, latest first
             (mutable own)
@@ -60,12 +60,15 @@
         (define make
           (case-lambda
             [() (make #f #f '() #f #f)]
-            [(from base over outer owner)
-             (let ([registry (new (make-mutex) from base over outer '() '() #f '() owner)])
+            [(from base over maker owner)
+             (let ([registry (new (make-mutex) from base over maker '() '() #f '() owner)])
                (registry-own-set! registry (make-plugin registry (or from "init.ss") #f #f (lambda (path bytes) (void)) 'on #f))
                registry)]))
         make)))
 
+  ;; The one beside which it is to count, or #f.
+  (define (registry-outer registry)
+    (let ([maker (registry-maker registry)]) (and maker (plugin-registry maker))))
   ;; It and those it counts before, the nearest first.
   (define (registry-layers registry)
     (cons registry (apply append (map registry-layers (registry-over registry)))))
@@ -95,6 +98,13 @@
         (assertion-violation who "this cannot be done before Chai has started")))
 
   (define (own? plugin) (not (plugin-loader plugin)))
+  ;; Whether the user wrote what PLUGIN registers: in his init.ss, or in what
+  ;; Chai's own plugins read for him, his agents' files and the projects that he
+  ;; trusts.
+  (define (of-the-user? plugin)
+    (define maker (registry-maker (plugin-registry plugin)))
+    (and (own? plugin)
+         (or (not maker) (of-the-user? maker) (and (not (own? maker)) (not (plugin-from maker))))))
   (define (described plugin)
     (if (own? plugin) (plugin-name plugin) (format "the plugin ~s" (plugin-name plugin))))
 
@@ -210,10 +220,10 @@
       (unless found (error who (format "there is no plugin named ~s before this" name)))
       (take-back! found 'off #f)))
 
+  (define (find-entry registry kind name)
+    (find (lambda (e) (and (eq? (entry-kind e) kind) (equal? (entry-name e) name))) (all-entries registry)))
   (define (find-registered registry kind name)
-    (let ([entry (find (lambda (e) (and (eq? (entry-kind e) kind) (equal? (entry-name e) name)))
-                   (all-entries registry))])
-      (and entry (entry-value entry))))
+    (let ([entry (find-entry registry kind name)]) (and entry (entry-value entry))))
 
   ;; (name . value) of each that counts, in the order in which they first came:
   ;; what replaces a section of the prompt takes its place there.
@@ -329,7 +339,7 @@
   (define-record-type account (nongenerative) (sealed #t) (fields sign-in sign-out list))
   ;; What can be signed in to. SIGN-IN gets a sign-in, waits for its user, and
   ;; gives the name of the account, or #f when there can be only one. SIGN-OUT
-  ;; gets such a name, or #f. ACCOUNTS gives those that are signed in to, each a
+  ;; gets such a name. ACCOUNTS gives those that are signed in to, each a
   ;; name or a list of name, description and problem with their values.
   (define (register-account! name sign-in sign-out accounts)
     (define who 'register-account!)
@@ -378,22 +388,64 @@
   ;; Whoever defined it, and whether that comes before or after.
   (define (change-agent! name fields)
     (let ([changes (without-fields (checked-agent 'change-agent! name fields) '("name"))])
-      (register! 'change-agent! 'agent-change (gensym) (cons name changes))))
+      (register! 'change-agent! 'agent-change (gensym) (cons* name (of-the-user? (here 'change-agent!)) changes))))
   (define-syntax define-agent
     (syntax-rules () [(_ name [field value] ...) (register-agent! name (list (cons 'field value) ...))]))
   (define-syntax change-agent
     (syntax-rules () [(_ name [field value] ...) (change-agent! name (list (cons 'field value) ...))]))
-  (define (changed-agent registry definition)
-    (fold-left
-      (lambda (definition change)
-        (if (equal? (cadr change) (json-ref definition "name"))
-            (remp (lambda (f) (memq (cdr f) '(#f null))) (replace-fields definition (cddr change)))
-            definition))
-      definition (registered registry 'agent-change)))
+  ;; What the user sets NAME to, in his init.ss or the nearest project's, or #f.
+  (define (set-by-user registry name)
+    (exists
+      (lambda (layer)
+        (let ([own (registry-own layer)]) (and (of-the-user? own) (json-ref (defaults-of own) name))))
+      (registry-layers registry)))
+
+  ;; DEFINITION with CHANGES, each (USER? . FIELDS), USER? being whether the user
+  ;; wrote them, as BY-USER? is for the definition. What a plugin wrote must not
+  ;; loosen the mode that he set, for this agent or for all, by another mode or
+  ;; by a rule, as rules that allow come before a mode.
+  (define (settled-definition registry by-user? definition changes)
+    (define parts (cons (cons by-user? definition) changes))
+    (define (mode-named name) (and name (find-mode registry name)))
+    (define for-all-agents (mode-named (set-by-user registry "mode")))
+    (define limit
+      (fold-left
+        (lambda (limit part)
+          (if (and (car part) (assoc "mode" (cdr part))) (or (mode-named (json-ref (cdr part) "mode")) for-all-agents) limit))
+        for-all-agents parts))
+    (define (within-limit f)
+      (cond
+        [(string=? (car f) "mode")
+         (let* ([name (json-ref (cdr f))] [mode (if name (mode-named name) for-all-agents)])
+           (if (and mode (as-strict? mode limit)) (list f) '()))]
+        [(and (string=? (car f) "rules") (pair? (stopping-rules (json-ref limit "rules"))))
+         (field "rules" (list->vector (stopping-rules (cdr f))))]
+        [else (list f)]))
+    (remp (lambda (f) (memq (cdr f) '(#f null)))
+      (fold-left
+        (lambda (agent part)
+          (replace-fields agent
+            (if (or (car part) (not limit)) (cdr part) (apply append (map within-limit (cdr part))))))
+        '() parts)))
+  (define (settled-agent registry entry by-user?)
+    (settled-definition registry by-user? (entry-value entry)
+      (map cddr (filter (lambda (c) (equal? (cadr c) (entry-name entry))) (registered registry 'agent-change)))))
+
+  ;; As it is for whoever names it. The user who does so takes it with the mode
+  ;; and the rules that its author gave it.
   (define (find-agent registry name)
-    (let ([found (find-registered registry 'agent name)]) (and found (changed-agent registry found))))
+    (let ([entry (find-entry registry 'agent name)]) (and entry (settled-agent registry entry #t))))
   (define (registered-agents registry)
-    (map (lambda (a) (changed-agent registry (cdr a))) (registered registry 'agent)))
+    (map (lambda (a) (find-agent registry (car a))) (registered registry 'agent)))
+  ;; As it is for a session that nobody chose an agent for. AGENT is a name, or
+  ;; the definition itself. #f when it is not there.
+  (define (default-agent registry agent)
+    (define chosen (set-by-user registry "agent"))
+    (define (chosen? name) (equal? name (if (pair? chosen) (json-ref chosen "name") chosen)))
+    (if (string? agent)
+        (let ([entry (find-entry registry 'agent agent)])
+          (and entry (settled-agent registry entry (or (chosen? agent) (of-the-user? (entry-plugin entry))))))
+        (settled-definition registry (chosen? (json-ref agent "name")) agent '())))
 
   ;; FIELDS: description, rules, and without-tools, the names of the tools
   ;; that it leaves out.
@@ -436,7 +488,7 @@
   ;; begin at FOLDER, or at a session's own when it is #f.
   (define (registrations from folder thunk)
     (check 'registrations "a string" (string? from) from)
-    (let* ([outer (plugin-registry (here 'registrations))] [new (make-registry from folder '() outer (registry-owner outer))])
+    (let* ([maker (here 'registrations)] [new (make-registry from folder '() maker (registry-owner (plugin-registry maker)))])
       (call-with-registry new thunk)
       new))
   ;; PROCEDURE gets a session's folder, and gives the registrations that count
@@ -522,35 +574,10 @@
         (defaults-in (append own others))))
     (without-fields (fold-right (lambda (layer under) (replace-fields under (defaults-of-layer layer))) '() (registry-layers registry))
       '("rules")))
-  ;; What the init.ss of the user or of the nearest project sets NAME to, or #f.
-  (define (set-by-init registry name)
-    (exists (lambda (layer) (json-ref (defaults-of (registry-own layer)) name)) (registry-layers registry)))
-
-  ;; AGENT as it is for a session whose user did not choose it. Unless init.ss
-  ;; names it, a plugin did, and that must not loosen the mode that init.ss
-  ;; sets, by its own mode or by a rule, as rules that allow come before a mode.
-  (define (agent-as-default registry agent)
-    (define chosen (set-by-init registry "agent"))
-    (define mode-set (set-by-init registry "mode"))
-    (define limit
-      (and mode-set (not (equal? (if (pair? chosen) (json-ref chosen "name") chosen) (json-ref agent "name")))
-           (find-mode registry mode-set)))
-    (define mode (and (json-ref agent "mode") (find-mode registry (json-ref agent "mode"))))
-    (define rules (json-ref agent "rules"))
-    (if limit
-        (append
-          (without-fields agent (if (and mode (not (as-strict? mode limit))) '("mode" "rules") '("rules")))
-          (cond
-            [(not rules) '()]
-            [(null? (stopping-rules (json-ref limit "rules"))) (field "rules" rules)]
-            [else (field "rules" (list->vector (stopping-rules rules)))]))
-        agent))
-
   ;; The defaults as a session takes them, with the agent whole when it is there.
   (define (configured-settings registry)
-    (let* ([settings (default-settings registry)] [named (json-ref settings "agent")]
-           [agent (if (string? named) (find-agent registry named) named)])
-      (if agent (replace-fields settings (field "agent" (agent-as-default registry agent))) settings)))
+    (let* ([settings (default-settings registry)] [named (json-ref settings "agent")] [agent (and named (default-agent registry named))])
+      (if agent (replace-fields settings (field "agent" agent)) settings)))
 
   (define (defaults-of plugin)
     (defaults-in (filter (lambda (e) (eq? (entry-plugin e) plugin)) (registry-entries (plugin-registry plugin)))))

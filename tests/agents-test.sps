@@ -1,6 +1,6 @@
 ;;; Agents that are files, what a project brings, and starting one agent from
 ;;; another.
-(import (chezscheme) (test) (support) (scripted) (program) (chai engine) (chai plugin)
+(import (chezscheme) (test) (support) (scripted) (program) (chai engine) (chai plugin) (chai rules) (chai agents)
   (only (ai format) request-system) (only (chai engine system) path-join ensure-folder! remove-tree! random-id)
   (only (chai engine errors) condition-text) (only (chai engine core) registry-at engine-registry) (only (chai engine registry) registered-agents run-plugin! find-registered hook-procedure call-with-registry))
 
@@ -72,6 +72,68 @@
       (begin (define-agent "own" [text "Mine."] [tools '(read)]) (change-agent "reviewer" [effort 'low]))
       (check-equal? '("low" "Review it.") (map (lambda (f) (get (agent engine work "reviewer") f)) '("effort" "text")))
       (check-equal? '#("read") (get (agent engine work "own") "tools")))))
+
+;;; ---------------------------------------------------------------- whose mode holds
+
+(define (mode-and-rules engine s)
+  (cons (get (session-state engine s) "settings" "mode")
+    (map (lambda (r) (get r "effect")) (vector->list (or (get (session-agent (view engine s)) "rules") '#())))))
+
+;; What the user's files and init.ss, and a plugin, which is loaded before what
+;; else init.ss does and after it, make of a session with SETTINGS: its mode,
+;; and what its agent's rules do.
+(define (check-mode expected settings files mine theirs)
+  (for-each
+    (lambda (first?)
+      (with-home (folder work)
+        (for-each (lambda (f) (put! (agent-file folder (car f)) (cdr f))) files)
+        (call-with-engine folder
+          (scripted-plugins (make-script '())
+            (lambda ()
+              (define (load!) (run-plugin! "theirs" "/theirs.ss" #t theirs))
+              (run-plugin! "rules" #f #t (lambda () (add-rules! (allowed-file folder) (home-of-test folder))))
+              (run-plugin! "agents" #f #t (lambda () (add-agents! (path-join (settings-of folder) "agents"))))
+              (when first? (load!))
+              (mine)
+              (unless first? (load!))))
+          (lambda (engine)
+            (let ([s (create-session! engine work settings)])
+              (check-equal? (list first? expected) (list first? (mode-and-rules engine s)))
+              (say engine s "x")
+              (check-equal? (list first? expected) (list first? (mode-and-rules engine s))))))))
+    '(#t #f)))
+(define (ask-mode) (set-default-settings! '((mode . ask))))
+(define (loosen name) (lambda () (change-agent name [mode "allow"] [rules '((bash "ls" allow))])))
+(define loose (lines "---" "mode: allow" "rules: { bash ls: allow }" "---" "Mine."))
+
+(test "what the user wrote of an agent counts, also of the one that Chai has for every session"
+  (check-mode '("allow" "allow") '() (list (cons "chai" loose)) ask-mode void)
+  (check-mode '("allow" "allow") '() '() (lambda () (ask-mode) ((loosen "chai"))) void)
+  (check-mode '("read-only" "allow") '() (list (cons "chai" loose)) ask-mode (lambda () (change-agent "chai" [mode "read-only"]))))
+
+(test "a plugin that changes an agent does not loosen the mode that the user set, whoever names the agent"
+  (define chai-named '((agent . "chai")))
+  (check-mode '("ask") '() '() ask-mode (loosen "chai"))
+  (check-mode '("ask") '() '() (lambda () (ask-mode) (set-default-settings! chai-named)) (loosen "chai"))
+  (check-mode '("ask") chai-named '() ask-mode (loosen "chai"))
+  (check-mode '("ask") '() '() ask-mode
+    (lambda () (let ([brought (registrations "theirs" #f (loosen "chai"))]) (register-source! "theirs" (lambda (folder) (list brought))))))
+  ;; The mode can be one that he gave the agent itself.
+  (let ([careful (list (cons "chai" (lines "---" "mode: ask" "---" "Mine.")))])
+    (check-mode '("ask") '() careful void (loosen "chai"))
+    (check-mode '("ask") '() careful void (lambda () (change-agent "chai" [mode #f]))))
+  (check-mode '("ask") '() '() (lambda () (change-agent "chai" [mode "ask"])) (loosen "chai"))
+  (check-mode '("allow" "allow") '() '() void (loosen "chai")))
+
+(test "an agent of a plugin's that the user names has the mode it was made with, and no other plugin loosens that"
+  (define (auto) (register-agent! "auto" '((mode . "allow") (rules (bash "ls" allow)))))
+  (define (careful) (register-agent! "careful" '((mode . "read-only"))) (run-plugin! "others" "/others.ss" #t (loosen "careful")))
+  (define (naming name) (lambda () (ask-mode) (set-default-settings! (list (cons 'agent name)))))
+  (check-mode '("allow" "allow") '() '() (naming "auto") auto)
+  (check-mode '("allow" "allow") '((agent . "auto")) '() ask-mode auto)
+  (check-mode '("ask") '() '() ask-mode (lambda () (auto) (set-default-settings! '((agent . "auto")))))
+  (check-mode '("read-only") '() '() (naming "careful") careful)
+  (check-mode '("read-only") '((agent . "careful")) '() ask-mode careful))
 
 ;;; ---------------------------------------------------------------- projects
 
@@ -201,6 +263,13 @@
 (define (call-method engine name params)
   (call-with-registry (engine-registry engine) (lambda () ((hook-procedure (find-registered (engine-registry engine) 'method name)) params))))
 (define (trust! engine folder value) (call-method engine "trust" (list (cons "folder" folder) (cons "trusted" value))))
+
+(test "an agent's file in a project that is trusted counts as the user's own"
+  (with-home (folder work)
+    (put! (path-join work ".chai/agents/chai.md") loose)
+    (with-engine (engine folder (make-script '())) (ask-mode)
+      (trust! engine work #t)
+      (check-equal? '("allow" "allow") (mode-and-rules engine (create-session! engine work))))))
 
 (test "a project names the whole commit of a plugin, and one in its own folder brings no libraries"
   (with-home (folder work)
