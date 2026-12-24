@@ -1278,6 +1278,45 @@ def what_a_new_session_would_start_with(a):
 
 
 @case
+def what_a_new_session_with_settings_would_start_with(a):
+    """defaults and create agree on it, and refuse the same in the same words."""
+    a.serve()
+    c = a.client()
+    defaults = lambda settings: c.call("defaults", folder=a.work, settings=settings)["settings"]
+    assert defaults({})["mode"] == c.call("defaults")["settings"]["mode"] == "allow"
+    plan = defaults({"agent": "plan"})
+    assert (plan["agent"], plan["mode"]) == ("plan", "read-only"), plan
+    assert c.call("defaults", settings={"agent": "plan"})["settings"] == plan
+    os.mkdir(a.base + "/other")
+    given = [{"agent": "plan"}, {"agent": "plan", "mode": "ask"}, {"mode": "ask", "effort": "high"}, {"agent": None}, {"model": None, "steps": 3},
+             {"provider": "gpt", "model": "gpt-5.6-sol", "name": "N", "metadata": {"a": 1}}, {"folder": a.base + "/other"}]
+    for i, settings in enumerate(given):
+        would = defaults(settings)
+        c.call("create", session="s%d" % i, folder=a.work, settings=settings)
+        state = c.call("state", session="s%d" % i)
+        assert dict(state["settings"], agent=state["agent"]) == would, (settings, state, would)
+    v = View()
+    c.call("watch", session="s0")
+    until(c, v, lambda v: v.state)
+    turn(c, v, "s0", script("m1", [tool("bash", command="touch made")]))
+    assert v.state["settings"]["mode"] == "read-only" and not os.path.exists(a.work + "/made")
+    count = len(c.call("list")["sessions"])
+
+    def refusal(method, params):
+        try:
+            c.call(method, **params)
+        except Refused as e:
+            return e.args
+        raise AssertionError("%s took %s" % (method, params))
+
+    for folder, settings in [(a.work, {"agent": "none"}), (a.work, {"mode": "none"}), (a.work, {"steps": 0}), (a.work, {"colour": 1}), (a.work, 1),
+                             (a.base + "/none", {}), ("here", {})]:
+        said = [refusal("create", {"session": "x", "folder": folder, "settings": settings}), refusal("defaults", {"folder": folder, "settings": settings})]
+        assert said[0] == said[1], said
+    assert len(c.call("list")["sessions"]) == count
+
+
+@case
 def what_agents_files_say_reaches_the_model(a):
     open(a.settings + "/AGENTS.md", "w").write("Say it in French.")
     open(a.work + "/AGENTS.md", "w").write("Use tabs.")

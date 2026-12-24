@@ -12,7 +12,7 @@
     lock-for! unlock-for! hold-lock!
 
     registry-at registry-of registry-to-show
-    settings-to-save with-configuration configured-state new-session-settings session-environment command-environment view-of run-hook through-hooks hook-trouble
+    settings-to-save with-configuration configured-state session-beginning new-session-settings session-environment command-environment view-of run-hook through-hooks hook-trouble
     announce! events-left? next-event event-heard! engine-tell-clients engine-tell-clients-set! hold-open! release!
     held-open?)
   (import (chezscheme) (only (process) environment-variables) (ai) (chai engine json)
@@ -309,14 +309,27 @@
            [agent (or (json-ref (or (state-agent state) '()) "name") (json-ref (default-settings registry) "agent"))])
       (append settings (optional "agent" agent))))
 
-  ;; Those of a session made in FOLDER now with none given, or for all when it
-  ;; is #f.
-  (define (new-session-settings engine folder)
-    (let ([registry (if folder (registry-at engine folder) (engine-registry engine))])
-      (when (and folder (not (file-directory? folder))) (error 'create-session! "there is no such folder" folder))
-      (effective-settings registry
-        (with-configuration registry
-          (advance empty-state (make-entry 1 "" #f "created" (object (field "folder" (or folder "/"))) 0) #f)))))
+  ;; The type and the body of each record that a session made in FOLDER with
+  ;; SETTINGS begins with.
+  (define (session-beginning engine folder settings environment)
+    (let* ([folder (plain-path folder)] [registry (registry-at engine folder)])
+      (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
+      (cons
+        (cons "created" (object (field "folder" folder) (field "environment" (without-keys registry environment))))
+        (if (null? settings)
+            '()
+            (list
+              (cons "settings"
+                (object (field "layer" "chosen") (field "settings" (settings-to-save registry settings #f)))))))))
+
+  ;; What such a session would start with, which is not made.
+  (define (new-session-settings engine folder settings)
+    (let ([state
+           (fold-left
+             (lambda (state record)
+               (advance state (make-entry (+ (state-n state) 1) "" #f (car record) (cdr record) 0) #f))
+             empty-state (session-beginning engine folder settings '()))])
+      (effective-settings (registry-to-show engine (state-folder state)) (configured-state engine state))))
 
   (define (session-environment state)
     (replace-fields (or (json-ref (state-created state) "environment") '())

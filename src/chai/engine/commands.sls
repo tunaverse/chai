@@ -40,14 +40,8 @@
 
   (define (create! engine session folder settings environment)
     (unless (stored-session-exists? (from engine) session)
-      (let* ([folder (plain-path folder)] [registry (registry-at engine folder)])
-        (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
-        (save! (engine-store engine) session 0
-          (append
-            (list
-              (draft "created"
-                (object (field "folder" folder) (field "environment" (without-keys registry environment)))))
-            (if (null? settings) '() (list (draft "settings" (chosen (settings-to-save registry settings #f))))))))
+      (save! (engine-store engine) session 0
+        (map (lambda (record) (draft (car record) (cdr record))) (session-beginning engine folder settings environment)))
       (void)))
 
   ;; A turn that has ended can still have its last hooks to run.
