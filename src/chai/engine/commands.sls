@@ -309,6 +309,8 @@
         (lambda (said hook value next)
           (if (eq? (verdict-kind said) 'deny) (refuse 'refused (verdict-text said)) (next value)))
         (lambda (trouble hook value next) (refuse 'refused trouble))))
+    (define (said-meanwhile?)
+      (let ([said (assoc id (state-answers (state-of engine session)))]) (and said (equal? (json-ref (cdr said) "value") (get "value")))))
     (define (check-answers)
       (for-each
         (lambda (question)
@@ -326,16 +328,19 @@
        (when (and stop? (not (asked-call asked))) (wrong "there is no turn to stop"))
        (check-scope)])
     (hear-hooks)
-    (save-one! engine session "answer"
-      (object (field "request" id) (optional "value" (get "value")) (optional "scope" (get "scope"))
-        (optional "words" (get "words")) (optional "answers" (get "answers"))
-        (if (equal? (get "scope") "session")
-            (field "allowed"
-              (filter (lambda (f) (member (car f) '("action" "resources" "patterns"))) body))
-            '())
-        (if stop? (field "messages" (ids-of (state-pending state))) '())
-        (field "origin" origin))
-      request))
+    ;; A plugin that hears this answer can give the same to all that ask the
+    ;; same, and so to this question before it is saved here.
+    (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'out-of-date) (get "value") (said-meanwhile?)) #f])
+      (save-one! engine session "answer"
+        (object (field "request" id) (optional "value" (get "value")) (optional "scope" (get "scope"))
+          (optional "words" (get "words")) (optional "answers" (get "answers"))
+          (if (equal? (get "scope") "session")
+              (field "allowed"
+                (filter (lambda (f) (member (car f) '("action" "resources" "patterns"))) body))
+              '())
+          (if stop? (field "messages" (ids-of (state-pending state))) '())
+          (field "origin" origin))
+        request)))
 
   ;; Of a user, or of the agent whose work it is: ORIGIN says. A question that
   ;; the work has for that agent is answered with it.

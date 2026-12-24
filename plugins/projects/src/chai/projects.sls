@@ -143,7 +143,9 @@
     (let loop ([n 1])
       (let ([asked (ask! session question (list (cons 'kind 'trust) (cons 'holds #t) (cons 'request (format "~a ~a" name n))))])
         (cond
-          [(not (needed?)) (settle! #f)]
+          ;; It can be on no list any more: what settled the others took it from
+          ;; there before it was asked.
+          [(not (needed?)) (answer-asked! id folder (if (eq? (decided folder) 'yes) 'allow 'deny) #f)]
           [(answer-to session asked) (loop (+ n 1))]))))
 
   ;; Those of the sessions that wait for what was said by now, but for the one
@@ -163,16 +165,19 @@
     (for-each
       (lambda (s)
         (define-values (value q) (values (car s) (cdr s)))
-        ;; It can have gone, or have its answer.
-        (guard (c [#t (void)])
-          (let ([session (session-named (json-ref q "session"))])
-            (vector-for-each
-              (lambda (r)
-                (when (and (equal? (json-ref r "kind") "trust") (not (equal? (json-ref r "id") answered))
-                           (equal? (vector-ref (json-ref r "resources") 0) (json-ref q "folder")))
-                  (answer-approval! session (json-ref r "id") value)))
-              (json-ref (session-status session) "requests")))))
+        (answer-asked! (json-ref q "session") (json-ref q "folder") value answered))
       settled))
+  ;; What a session asks of FOLDER, but for the question with the id ANSWERED.
+  (define (answer-asked! session-id folder value answered)
+    ;; It can have gone, or have its answer.
+    (guard (c [#t (void)])
+      (let ([session (session-named session-id)])
+        (vector-for-each
+          (lambda (r)
+            (when (and (equal? (json-ref r "kind") "trust") (not (equal? (json-ref r "id") answered))
+                       (equal? (vector-ref (json-ref r "resources") 0) folder))
+              (answer-approval! session (json-ref r "id") value)))
+          (json-ref (session-status session) "requests")))))
 
   ;; Only the user can say yes, or this plugin, which passes on what he said in
   ;; another session: one that answers all that waits would have code run that

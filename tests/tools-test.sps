@@ -350,6 +350,17 @@
       (pause! 1200)
       (check (not went-on)))))
 
+(test "an answer that a plugin gives first, as it heard of it, is no failure of the user's, unless it is another"
+  (with-script (script engine s) '()
+    ((hook 'answer "first"
+       (lambda (session request answer)
+         (when (equal? (get answer "origin" "kind") "user") (answer-approval! session (get request "id") 'allow))
+         #f)))
+    (let ([ask-now! (lambda () (ask! (view engine s) (ask "May I?")))])
+      (answer! engine s (ask-now!) 'allow)
+      (check-equal? 1 (count-of "answer" engine s))
+      (check-equal? 'out-of-date (let ([id (ask-now!)]) (call-refused (lambda () (answer! engine s id 'deny))))))))
+
 (test "what was left behind and then fails by itself ends quietly, whenever it is looked at"
   (define mutex (make-mutex))
   (define left? #f)
