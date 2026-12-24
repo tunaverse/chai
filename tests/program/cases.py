@@ -1629,23 +1629,25 @@ def signing_in(a):
 
 @case
 def signing_in_from_a_project_and_by_command(a):
+    # As the system names the folder that a command runs in: on macOS /var is a link.
+    work = os.path.realpath(a.work)
     a.init(ACCOUNT % (("here",) * 4))
-    os.makedirs(a.work + "/.chai")
-    open(a.work + "/.chai/init.ss", "w").write(ACCOUNT % (("theirs",) * 4))
+    os.makedirs(work + "/.chai")
+    open(work + "/.chai/init.ss", "w").write(ACCOUNT % (("theirs",) * 4))
     a.serve()
     c = a.client()
-    c.call("trust", folder=a.work, trusted=True)
-    c.call("create", session="s", folder=a.work)
+    c.call("trust", folder=work, trusted=True)
+    c.call("create", session="s", folder=work)
     names = lambda **k: [x["name"] for x in c.call("accounts", **k)["accounts"]]
-    assert names() == ["here"] and set(names(folder=a.work)) == set(names(session="s")) == {"here", "theirs"}
+    assert names() == ["here"] and set(names(folder=work)) == set(names(session="s")) == {"here", "theirs"}
     refused(-32602, c, "sign-in", id="1", name="theirs")
-    c.call("sign-in", id="1", name="theirs", folder=a.work)
+    c.call("sign-in", id="1", name="theirs", folder=work)
     assert as_browser(note_of(c, "sign-in-shown", "1")["address"], code="x") == 200
     assert note_of(c, "signed-in", "1")["account"] == "me"
     refused(8, c, "sign-out", name="theirs")
-    assert c.call("sign-out", name="theirs", folder=a.work) == {"account": "me"}
+    assert c.call("sign-out", name="theirs", folder=work) == {"account": "me"}
 
-    def command(*arguments, cwd=a.work, give=None):
+    def command(*arguments, cwd=work, give=None):
         """GIVE gets the address that is shown, and gives what to type."""
         p = subprocess.Popen([PROGRAM, *arguments], env=a.environment, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         out = ""
