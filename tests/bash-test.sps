@@ -113,7 +113,8 @@
   (with-background '(("go" ((call "bash" ("command" . "echo on; sleep 48.23"))) "went on")) '((command-time . 0.6))
     (lambda (engine s)
       (send! engine s "go")
-      (eventually "it runs" (lambda () (alive? "48.23")))
+      ;; Not when ps shows it, which can take as long as the command may.
+      (eventually "it runs" (lambda () (pair? (bodies engine s "tool-started"))))
       (send-to-background! engine s (get (last-body engine s "tool-started") "call"))
       (wait engine s)
       (pause! 900)
