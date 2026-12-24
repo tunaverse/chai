@@ -3,7 +3,8 @@
 (library (program)
   (export program-plugins with-projects ran forget-ran! put! home-of-test settings-of allowed-file)
   (import (chezscheme) (support) (scripted) (chai plugin) (only (chai engine system) path-join ensure-folder!)
-    (chai rules) (chai agents) (chai projects) (chai instructions) (chai tools files) (chai tools search) (chai tools conversing))
+    (chai rules) (chai agents) (chai projects) (chai prompt) (chai skills) (chai context-files) (chai tools files) (chai tools search) (chai tools ask) (chai tools subagent)
+    (only (chai engine registry) run-plugin!))
 
   (define (put! path text)
     (ensure-folder! (path-parent path))
@@ -40,4 +41,5 @@
   ;; To be called by ADD, for a folder that is in none with a project of its
   ;; own.
   (define (with-projects folder)
-    (register-prompt-section! "skills" (skills-list '() (add-projects! (home-of-test folder))))))
+    (run-plugin! "projects" #f #t (lambda () (add-projects! (home-of-test folder))))
+    (add-skills! '() trusted-projects)))

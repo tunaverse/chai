@@ -1,15 +1,14 @@
 (library (chai main)
   (export main)
   (import (chezscheme) (json) (ai) (chai engine) (chai plugin) (chai engine json)
-    (chai engine apart)
-    (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file! random-id)
-    (only (chai engine fetched) update-plugins!) (only (chai engine rpc) program-version)
-    (only (chai engine registry) make-registry call-with-registry registry-problem)
+    (chai engine apart) (process)
+    (only (chai engine system) path-join ensure-folder! pause! monotonic-milliseconds lock-file! random-id remove-tree!)
+    (only (chai manager) update-plugins! plugin-store plugin-trial) (only (chai engine rpc) program-version)
+    (only (chai engine registry) make-registry call-with-registry run-plugin! check-defaults! failed-plugins plugin-name plugin-from plugin-problem)
     (only (chai engine opening) start-engine!)
     (only (chai engine store) open-store close-store! storage)
     (only (chai engine storage) storage-trouble? stored-session-exists? stored-session-list stored-records)
-    (only (chai engine tree) record->json) (chai places) (chai tools bash) (chai tools files) (chai tools search)
-    (chai tools conversing) (chai tools work) (chai rules) (chai agents) (chai projects) (chai instructions) (chai launch) (prefix (chai client) engine:))
+    (only (chai engine tree) record->json) (chai places) (chai launch) (prefix (chai client) engine:))
 
   (define usage
     "usage: chai start          connect to Chai, or start it, and print its socket
@@ -26,29 +25,29 @@
     (display text (console-error-port))
     (newline (console-error-port)))
 
+  ;; A plugin imports only libraries of those before it, and the prompt's
+  ;; sections come in this order. Without rules, or the question whether a
+  ;; project is trusted, what the user has forbidden could run.
   (define (add-own!)
-    (register-provider! "anthropic" (anthropic (key-from-variable "ANTHROPIC_API_KEY")))
-    (register-provider! "openai" (openai (key-from-variable "OPENAI_API_KEY")))
-    (for-each register-tool!
-      (list bash-tool read-tool edit-tool write-tool grep-tool find-tool ls-tool ask-tool subagent-tool work-tool))
-    (add-rules! (path-join (settings-folder) "allowed.rules") (home))
-    (register-prompt-section! "identity" identity)
-    (register-prompt-section! "environment" surroundings)
-    (register-prompt-section! "context-files" (context-files (settings-folder)))
-    (add-agents! (path-join (settings-folder) "agents"))
-    (let ([projects (add-projects! (home))])
-      (register-prompt-section! "skills" (skills-list (skills-folders) projects))
-      (add-skills-method! (skills-folders) projects))
-    (register-hook! 'request "provider" no-model-chosen)
-    (set-default-settings! '((agent . "chai") (mode . "allow"))))
+    (define-syntax plugin
+      (syntax-rules (required)
+        [(_ name [required] body ...) (run-plugin! name #f #t (lambda () body ...))]
+        [(_ name body ...) (run-plugin! name #f #f (lambda () body ...))]))
+    (plugin "keys" (include "plugins/keys/plugin.ss"))
+    (plugin "bash" (include "plugins/bash/plugin.ss"))
+    (plugin "files" (include "plugins/files/plugin.ss"))
+    (plugin "rules" [required] (include "plugins/rules/plugin.ss"))
+    (plugin "search" (include "plugins/search/plugin.ss"))
+    (plugin "ask" (include "plugins/ask/plugin.ss"))
+    (plugin "prompt" (include "plugins/prompt/plugin.ss"))
+    (plugin "context-files" (include "plugins/context-files/plugin.ss"))
+    (plugin "agents" (include "plugins/agents/plugin.ss"))
+    (plugin "subagents" (include "plugins/subagents/plugin.ss"))
+    (plugin "projects" [required] (include "plugins/projects/plugin.ss"))
+    (plugin "skills" (include "plugins/skills/plugin.ss"))
+    (plugin "compaction" (include "plugins/compaction/plugin.ss")))
 
-  (define (no-model-chosen session)
-    (and (not (and (session-setting session 'provider) (session-setting session 'model)))
-         (deny
-           (format "No ~a is chosen. Choose one in ~a, such as with (set-default-settings! '((provider . \"anthropic\") (model . \"claude-opus-5-6\"))), and then chai restart."
-             (if (session-setting session 'provider) "model" "provider") (path-join (settings-folder) "init.ss")))))
-
-  ;; The engine's own come first, so that init.ss can replace one. Whatever it
+  ;; The engine's own come first, so that init.ss can turn one off. Whatever it
   ;; does, clients must be able to see what is wrong with it.
   (define (load-plugins! registry)
     (define init (path-join (settings-folder) "init.ss"))
@@ -59,13 +58,15 @@
             (lambda ()
               (add-own!)
               (when (file-exists? init)
-                (parameterize ([source-directories (list (settings-folder))]) (load-plugin init))))))))
+                (parameterize ([source-directories (list (settings-folder))]) (load-code init))))))))
     (cond
       [(eq? (ending-how result) 'raised)
        (string-append "init.ss did not load: " (condition-text (ending-value result)))]
-      [(registry-problem registry)
+      [(check-defaults! registry)
        => (lambda (problem) (string-append "in the settings of init.ss, " problem))]
       [else #f]))
+  (define (say-failed! failed)
+    (for-each (lambda (p) (say (format "the plugin ~a did not load, and is left out: ~a" (car p) (cdr p)))) failed))
 
   (define idle-limit 600000)
 
@@ -82,6 +83,7 @@
              (lambda ()
                (let ([problem (load-plugins! registry)])
                  (when problem (say problem))
+                 (say-failed! (map (lambda (p) (cons (plugin-name p) (plugin-problem p))) (failed-plugins registry)))
                  problem)))]
           [(answered?) #f]
           ;; Another one ends, or reads the sessions for its user.
@@ -95,6 +97,9 @@
                         #f])
                (list (open)))])
         (cond [result (car result)] [else (pause! 1000) (opened #t)])))
+    ;; The program holds its own libraries, and a plugin is not to find one
+    ;; where Chai happens to have been started.
+    (library-directories '())
     (let ([engine (opened #f)])
       (cond
         [(not engine) 3]
@@ -134,6 +139,7 @@
   (define (start-and-tell program)
     (let ([connection (start program)])
       (when (engine:engine-problem connection) (say (engine:engine-problem connection)))
+      (say-failed! (engine:failed-plugins connection))
       (engine:hang-up! connection)
       (printf "~a\n" (socket-path))))
 
@@ -228,21 +234,54 @@
       (engine:hang-up! connection)
       (printf "~a\n" id)))
 
-  (define (update)
-    (define all (update-plugins! (data-folder)))
+  ;; (FROM . WHY) of each plugin that does not load when the one at URL is at
+  ;; COMMIT. It is tried in a process of its own, as what is loaded stays.
+  (define (try program url commit)
+    (define result (run-process program (list "try" url commit) #f (process-options [stdin 'null])))
+    (define out (utf8->string (process-result-stdout result)))
+    (unless (exit-status-success? (process-result-status result))
+      (error 'chai (string-append "it could not be tried: " (utf8->string (process-result-stderr result)))))
+    (map (lambda (f) (cons (json-ref f "from") (json-ref f "problem"))) (items (json-ref (string->json (last-line out)) "failed"))))
+  (define (last-line text)
+    (let loop ([in (open-input-string text)] [last ""])
+      (let ([line (get-line in)])
+        (if (eof-object? line) last (loop in line)))))
+
+  ;; The engine is one of its own, as another can have the sessions.
+  (define (try-plugin url commit)
+    (define folder (path-join (data-folder) (string-append "trial-" (random-id))))
+    (define registry (make-registry))
+    (define failed '())
+    (define (note! from why) (set! failed (cons (object (field "from" from) (field "problem" why)) failed)))
+    (dynamic-wind
+      void
+      (lambda ()
+        (parameterize ([library-directories '()] [plugin-store (data-folder)] [plugin-trial (cons url commit)])
+          (close-engine
+            (start-engine! folder registry
+              (lambda ()
+                (let ([problem (load-plugins! registry)])
+                  (when problem (note! "init.ss" problem))
+                  (for-each (lambda (p) (note! (or (plugin-from p) (plugin-name p)) (plugin-problem p))) (failed-plugins registry))
+                  problem)))
+            0)))
+      (lambda () (remove-tree! folder)))
+    (printf "\n~a\n" (json->string (object (field "failed" (list->vector (reverse failed)))))))
+
+  (define (update program)
+    (define all (update-plugins! (data-folder) (lambda (url commit) (try program url commit))))
     (define (short commit) (substring commit 0 10))
-    (define news (filter (lambda (p) (and (string? (caddr p)) (not (string=? (cadr p) (caddr p))))) all))
     (for-each
       (lambda (p)
-        (define-values (url before now) (apply values p))
+        (define-values (url before now why) (apply values p))
         (cond
-          [(condition? now) (say (condition-text now))]
+          [why (say (format "~a: ~a" url why))]
           [(string=? before now) (printf "~a has nothing new\n" url)]
           [else (printf "~a: ~a, before ~a\n" url (short now) (short before))]))
       all)
-    (when (null? all) (printf "init.ss uses no plugins of others.\n"))
-    (when (pair? news) (printf "chai restart begins to use them, but for those that init.ss holds at a commit.\n"))
-    (when (exists (lambda (p) (condition? (caddr p))) all) (exit 1)))
+    (when (null? all) (printf "init.ss uses no plugins of others without naming a commit.\n"))
+    (when (exists (lambda (p) (not (string=? (cadr p) (caddr p)))) all) (printf "chai restart begins to use them.\n"))
+    (when (exists cadddr all) (exit 1)))
 
   (define (run program arguments)
     (define (is? . words) (equal? arguments words))
@@ -255,7 +294,8 @@
       [(is? "list") (show-sessions)]
       [(and (= (length arguments) 2) (string=? (car arguments) "export")) (export-session (cadr arguments))]
       [(and (= (length arguments) 2) (string=? (car arguments) "import")) (import-session program (cadr arguments))]
-      [(is? "update") (update)]
+      [(is? "update") (update program)]
+      [(and (= (length arguments) 3) (string=? (car arguments) "try")) (try-plugin (cadr arguments) (caddr arguments))]
       [(is? "serve") (exit (serve))]
       [(or (is? "version") (is? "--version")) (printf "chai ~a\n" program-version)]
       [(or (is? "help") (is? "--help")) (display usage)]

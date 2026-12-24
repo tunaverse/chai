@@ -61,7 +61,7 @@
     (define (may? agent)
       (and (not (member (json-ref agent "hidden") '("models" "both"))) (not (json-ref agent "problem"))
            (or (not names)
-               (exists (lambda (pattern) (matches? pattern (json-ref agent "name"))) (vector->list names)))))
+               (exists (lambda (pattern) (matches? pattern (json-ref agent "name"))) (names-in names)))))
     (if (and (not names) (session-parent session)) '() (filter may? (session-agents session))))
 
   (define (subagents-told session)
@@ -78,7 +78,7 @@
 
   (define (fitting-tools session offered)
     (define chosen (session-setting session 'tools))
-    (define (asked-for? name) (and chosen (member name (vector->list chosen))))
+    (define (asked-for? name) (and chosen (member name (names-in chosen))))
     (define limited? (or (session-parent session) (json-ref (session-agent session) "subagents")))
     (define starts-none? (and limited? (null? (startable session))))
     (remp
@@ -90,6 +90,7 @@
 
   (define (add-agents! folder)
     (define files (agents-in folder folder #f))
+    (register-setting! 'subagents '(agent) names?)
     (define-agent "chai" [description "Does what it is asked, with every tool."])
     (define-agent "plan"
       [description "Looks into a task and says how to do it. Changes nothing."]
@@ -102,4 +103,5 @@
       [text "Find what you are asked about and answer with it, and with where it is: the file and the line. Search widely first, then read only what matters. Say what you did not find."])
     (register-source! "agents" (lambda (session-folder) (list (files))))
     (register-prompt-section! "agents" subagents-told)
-    (register-hook! 'tools "agents" fitting-tools)))
+    (register-hook! 'tools "agents" fitting-tools)
+    (set-default-settings! '((agent . "chai")))))

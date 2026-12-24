@@ -2,7 +2,7 @@
   (export
     register-provider! register-tool! register-agent! change-agent! define-agent change-agent register-mode!
     register-rules! register-environment! register-source! registrations register-prompt-section! register-hook!
-    register-listener! register-method! set-default-settings! load-plugin use-plugin
+    register-listener! register-method! register-setting! set-default-settings! load-plugin load-code use-plugin without-plugin
 
     make-agent-tool
     call-id call-name call-arguments call-argument call-session call-folder call-environment
@@ -21,9 +21,9 @@
     session-rules session-answers session-parent session-status session-records session-last-reply
     session-named session-children start-session! child-session create-child-session! send-message! cancel-session!
     wait-for-session change-session-settings!
-    session-works work-output message-work! stop-work! wait-for-work
+    start-work! session-works work-output message-work! stop-work! wait-for-work plain-path
     save-branch-data! branch-data save-session-data! session-data save-shared-data! shared-data
     ask! answer-to answer-approval! ask-model show-notice! tell-clients! keep-running!
     json-ref matches? condition-text)
-  (import (chai engine registry) (chai engine sessions) (chai engine works) (chai engine services) (chai engine fetched)
-    (only (chai engine system) boot-id) (only (chai engine json) json-ref) (chai engine patterns) (only (chai engine errors) condition-text)))
+  (import (chai engine registry) (chai engine sessions) (chai engine works) (chai engine services) (only (chai manager) load-plugin use-plugin)
+    (only (chai engine system) boot-id plain-path) (only (chai engine json) json-ref) (chai engine patterns) (only (chai engine errors) condition-text)))

@@ -1,7 +1,7 @@
 ;;; Of YAML, what people write at the head of a Markdown file: names with
 ;;; plain or quoted values, lists and maps, on one line or over indented ones.
 (library (chai front-matter)
-  (export split-front-matter named-entries entry-text entry-value file-text trimmed)
+  (export split-front-matter named-entries entry-text entry-value file-text trimmed names? names-in)
   (import (chezscheme))
 
   (define (file-text path)
@@ -20,6 +20,12 @@
         (let loop ([found '()])
           (let ([line (get-line in)])
             (if (eof-object? line) (reverse found) (loop (cons (without-return line) found))))))))
+
+  ;; For register-setting!, of one that is a list of names or patterns.
+  (define (names? value)
+    (or (null? value) (and (vector? value) (for-all (lambda (n) (and (string? n) (not (string=? n "")))) (vector->list value)))))
+  ;; One that is empty in Scheme is no vector.
+  (define (names-in value) (if (vector? value) (vector->list value) '()))
 
   (define (trimmed text)
     (let* ([n (string-length text)]

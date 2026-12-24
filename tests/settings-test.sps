@@ -3,7 +3,7 @@
 (import (chezscheme) (test) (support) (scripted) (json) (ai) (chai engine) (chai plugin)
   (only (ai format) request-messages request-system request-tools request-cache)
   (only (chai engine system) path-join)
-  (chai engine settings))
+  (chai engine settings) (only (chai engine errors) condition-text))
 
 (define-syntax with-script
   (syntax-rules ()
@@ -273,7 +273,7 @@
     (settings->json '((rules (edit deny) (bash "git push*" ask)) (tools) (metadata ("a" . 1)))))
   (for-each
     (lambda (settings what)
-      (check (contains? (settings-problem (settings->json settings) values values values) what)))
+      (check (contains? (settings-problem (settings->json settings) (known-settings 'session '()) values values values) what)))
     '(((colour . "red")) ((steps . 0)) ((rules (edit maybe))) ((compaction-share . 2)) ((agent . ((text . "x")))))
     '("no setting named \"colour\"" "not a value for steps" "not a value for rules" "for compaction-share" "for agent")))
 
@@ -314,3 +314,66 @@
     (check-equal? 3 (length (told script)))
     (check (contains? (cadr (caddr (told script))) "no longer holds"))
     (check-equal? 1 (count-of "context-opened" engine s))))
+
+;;; ---------------------------------------------------------------- those of plugins
+
+(define (number-below n) (lambda (x) (and (number? x) (< x n))))
+
+(test "a plugin's setting is known where it says, checked there, and read like Chai's own"
+  (let ([seen '()])
+    (with-script (script engine s) '()
+      ((lambda () (register-setting! 'distance '(session agent message) (number-below 10)) (register-setting! "place" '(agent) string?)
+         (register-hook! 'request "looks" (lambda (session) (set! seen (cons (session-setting session 'distance) seen)) #f))
+         (set-default-settings! '((distance . 1))))
+       (agent "a" '(distance . 3) '(place . "x")))
+      (define (now) (say engine s "x") (car seen))
+      (check-equal? 1 (now))
+      (change-settings! engine s '((distance . 2)))
+      (check-equal? 2 (now))
+      (change-settings! engine s '((agent . "a")))
+      (check-equal? 3 (now))
+      (change-settings! engine s '((distance . 4)))
+      (check-equal? 4 (now))
+      (send-with engine s "y" '((distance . 5)))
+      (wait engine s)
+      (check-equal? '(5 4) (list (car seen) (now)))
+      (for-each
+        (lambda (settings what) (check (contains? (guard (c [#t (condition-text c)]) (change-settings! engine s settings) "it did") what)))
+        '(((distance . 12)) ((place . "y")) ((agent . ((name . "b") (distance . 12)))))
+        '("12 is not a value for distance" "no setting named \"place\"" "is not a value for agent"))
+      (check-raises assertion-violation? (send! engine s "x" 'steer #f '((distance . 1)))))))
+
+(test "an empty list is a list for a plugin's setting too"
+  (let ([seen #f])
+    (with-script (script engine s) '()
+      ((lambda () (register-setting! 'protected '(session agent) vector?) (set-default-settings! '((protected))))
+       (agent "a" '(protected))
+       (hook 'request "looks" (lambda (session) (set! seen (session-setting session 'protected)) #f)))
+      (say engine s "x")
+      (check-equal? '#() seen)
+      (change-settings! engine s '((protected "a")))
+      (change-settings! engine s '((agent . "a")))
+      (say engine s "x")
+      (check-equal? '#() seen))))
+
+(test "a setting that no message can have is refused in one, and Chai's own names are taken"
+  (with-script (script engine s) '()
+    ((lambda () (register-setting! 'lasting '(session) boolean?)))
+    (change-settings! engine s '((lasting . #t)))
+    (check (contains? (guard (c [#t (condition-text c)]) (send-with engine s "x" '((lasting . #t))) "it did") "lasting is not a setting of one message")))
+  (for-each
+    (lambda (name) (check-raises error? (with-script (script engine s) '() ((lambda () (register-setting! name '(session) values))) (void))))
+    '("model" "agent" "description")))
+
+(test "what is of an agent alone does not go on to the agents that it starts"
+  (let ([kept #f])
+    (with-script (script engine s) '(("go" ((call "starts")) "end"))
+      ((lambda () (register-setting! 'place '(agent) string?) (register-setting! 'pace '(session agent) string?)) (agent "a" '(place . "x") '(pace . "slow"))
+       (tool "starts"
+         (lambda (call)
+           (let ([child (create-child-session! call)])
+             (set! kept (list (session-setting child 'place) (session-setting child 'pace)))
+             (done "x")))))
+      (change-settings! engine s '((agent . "a")))
+      (say engine s "go")
+      (check-equal? '(#f "slow") kept))))

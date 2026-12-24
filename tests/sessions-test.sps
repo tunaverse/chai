@@ -137,7 +137,7 @@
     (close-engine (open-engine folder void))
     (remove-folder folder)))
 
-(test "plugins in files have names of their own, and replace what came before"
+(test "what plugins in files define is their own"
   (let ([folder (new-folder)] [script (make-script '(("go" ((call "one") (call "two")) "end")))])
     (define (write-plugin name text)
       (let ([path (path-join folder (string-append name ".ss"))])
@@ -148,7 +148,7 @@
         path))
     (let ([one (write-plugin "one" "1")] [two (write-plugin "two" "2")])
       (call-with-engine folder
-        (scripted-plugins script (tool "one" (lambda (call) (done "0"))) (lambda () (load-plugin one) (load-plugin two)))
+        (scripted-plugins script (lambda () (load-plugin one) (load-plugin two)))
         (lambda (engine)
           (let ([s (create-session! engine folder)])
             (say engine s "go")
@@ -334,12 +334,71 @@
           (vector-for-each (lambda (r) (answer! engine "i" (get r "id") 'allow)) (get (session-state engine "i") "requests"))
           (check-equal? 'idle (wait engine "i"))
           (check-equal? '("done" "done" "done") (outcomes engine "i"))
+          ;; Calls that were asked about twice do not stand in the way of a
+          ;; copy, or of going back to a place after them.
+          (let-values ([(id messages) (fork-session! engine "i")])
+            (check-equal? "ok more" (begin (say engine id "more") (last-reply engine id))))
+          (say engine "i" "more")
+          (move! engine "i" (said-id engine "i" "more"))
+          (check-equal? 'idle (wait engine "i"))
           ;; One at rest forgets them too, and need not be told to go on.
           (let ([rested (records engine "i")])
             (import-session! engine "j" (append rested (list (imported (+ 1 (length rested)) "late" (get (session-state engine "i") "end") "request" '(("kind" . "trust") ("text" . "Fine?") ("holds" . #t))))))
             (check-equal? 'idle (wait engine "j"))
             (say engine "j" "x")
             (check-equal? "ok x" (last-reply engine "j"))))))))
+
+(test "an import runs nothing that had begun, and asks no tool about it, whatever its records say"
+  (let ([folder (new-folder)] [touched '()])
+    (define (act name)
+      (tool name (lambda (call) (set! touched (cons 'ran touched)) (done "x"))
+        (lambda (call data) (set! touched (cons 'asked touched)) 'not-started)
+        (lambda (call data) (set! touched (cons 'told touched)))))
+    (define (use) ((scripted-plugins (make-script '()) (act "act") (act "maker"))))
+    (define (begun n work call origin)
+      (imported n work #f "work-begun"
+        `(("work" . ,work) ("call" . ,call) ("tool" . "act") ("arguments" . (("text" . "a"))) ("origin" . (("kind" . ,origin))) ("end" . "starts-turn"))))
+    (define (described name) `(("name" . ,name) ("description" . "") ("parameters" . (("type" . "object")))))
+    (define (asked id name) `(("type" . "tool-call") ("id" . ,id) ("name" . ,name) ("arguments" . "{}")))
+    (define records
+      (list
+        (imported 1 "a" #f "created" '(("folder" . "/tmp")))
+        (begun 2 "act-1" "w1" "user") (begun 3 "act-2" "w2" "plugin")
+        (imported 4 "s2" #f "work-started" '(("work" . "act-2") ("data" . (("x" . 1))) ("locks" . #("/tmp/f"))))
+        (imported 5 "u" #f "user-message" '(("parts" . #((("type" . "text") ("text" . "go")))) ("mode" . "follow-up")))
+        (imported 6 "o" "a" "context-opened" `(("why" . "start") ("sections" . #()) ("tools" . ,(vector (described "act") (described "maker")))))
+        (imported 7 "m" "o" "model-started" '(("purpose" . "reply") ("takes" . #("u")) ("attempt" . 1) ("provider" . "scripted") ("model" . "m1")))
+        (imported 8 "r" "m" "message"
+          `(("asked" . "m")
+            ("reply" . (("role" . "assistant") ("format" . "x") ("vendor" . "scripted") ("account" . "x") ("model" . "m1") ("served-model" . "m1")
+              ("stop" . "tool-calls") ("parts" . ,(vector (asked "1" "act") (asked "2" "maker") (asked "3" "act")))))))
+        (imported 9 "t1" "r" "tool-started" '(("call" . "cm_1") ("data" . (("x" . 1))) ("locks" . #())))
+        (imported 10 "g1" "t1" "tool-result" '(("call" . "cm_1") ("name" . "act") ("outcome" . "running") ("parts" . #((("type" . "text") ("text" . "It goes on.")))) ("work" . "act-3")))
+        (imported 11 "t2" "g1" "tool-started" '(("call" . "cm_2") ("data" . (("x" . 1))) ("locks" . #())))
+        (imported 12 "t3" "t2" "tool-started" '(("call" . "cm_2.1") ("by" . "cm_2") ("name" . "act") ("arguments" . (("text" . "a"))) ("data" . 1) ("locks" . #())))
+        (imported 13 "t4" "t3" "request" '(("call" . "cm_2.2") ("by" . "cm_2") ("name" . "act") ("arguments" . (("text" . "a"))) ("kind" . "approval") ("text" . "May it?")))
+        (imported 14 "t5" "t4" "tool-started" '(("call" . "cm_3") ("data" . (("x" . 1))) ("locks" . #())))))
+    (define (look engine)
+      (check-equal? 'waiting (wait engine "i"))
+      (check-equal? '() touched)
+      (check-equal? '(("act-1" "cancelled") ("act-2" "unknown") ("act-3" "unknown"))
+        (map (lambda (b) (list (get b "work") (get b "outcome"))) (bodies engine "i" "work-ended")))
+      (check-equal? '(("cm_1" "running") ("cm_2.1" "unknown") ("cm_2.2" "not-run") ("cm_2" "unknown") ("cm_3" "unknown"))
+        (map (lambda (b) (list (get b "call") (get b "outcome"))) (bodies engine "i" "tool-result"))))
+    (call-with-engine folder use
+      (lambda (engine)
+        (import-session! engine "i" records)
+        (check (contains? (get (session-state engine "i") "reason") "imported"))
+        (look engine)))
+    (call-with-engine folder use
+      (lambda (engine)
+        (look engine)
+        (continue! engine "i")
+        (check-equal? 'waiting (wait engine "i"))
+        (continue! engine "i")
+        (check-equal? 'idle (wait engine "i"))
+        (check-equal? '() touched)))
+    (remove-folder folder)))
 
 (test "a copy of a subagent's session belongs to nobody, and stays when the original's parent is deleted"
   (with-script (script engine s) '(("go" ((call "helper" ("task" . "dig"))) "end") ("dig" "found")) ((helper))

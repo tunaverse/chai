@@ -28,6 +28,7 @@
       [("tool-result")
        (tell 'call-ended)
        (when (equal? (json-ref body "outcome") "running") (tell 'work-begun))]
+      [("work-begun") (tell 'work-begun)]
       [("work-ended") (tell 'work-ended)]
       [else (void)])
     (when (and child? after (done? after) (not (done? before))) (tell 'subagent-ended)))

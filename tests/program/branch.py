@@ -4,9 +4,9 @@ import json
 
 
 IN_TREE = {"created", "context-opened", "model-started", "message", "message-abandoned", "tool-started", "tool-result", "instruction", "tools-changed", "effort-changed",
-           "request", "answer", "moved", "forked", "vendor-data-cut", "turn-ended", "plugin-data", "work-told", "user-command", "hidden", "later-in-the-tree"}
-OF_SESSION = {"settings", "tools-offered", "label", "user-message", "taken-back", "cancel", "continue", "resumed", "context-asked", "summary-asked", "work-ended",
-              "work-asked", "notice", "usage", "later"}
+           "request", "answer", "moved", "forked", "vendor-data-cut", "turn-ended", "plugin-data", "work-told", "hidden", "later-in-the-tree"}
+OF_SESSION = {"settings", "tools-offered", "label", "user-message", "taken-back", "cancel", "continue", "resumed", "context-asked", "summary-asked", "work-begun", "work-started",
+              "work-ended", "work-asked", "notice", "usage", "later"}
 
 
 def text_of(parts):
@@ -148,6 +148,8 @@ class Tree:
     def problems(self):
         """What is wrong with the list as a tree."""
         bad, end, seen = [], None, {}
+        forked = max([r["n"] for r in self.records if r["type"] == "forked"] or [0])
+        copied = lambda r: r["n"] < forked
         for r in self.records:
             t, b, parent = r["type"], r["body"], r.get("parent")
             if r["id"] in seen:
@@ -174,7 +176,7 @@ class Tree:
             on = {p["id"]: p for p in self.path(r["id"])} if t in IN_TREE else {}
             if "asked" in b and b["asked"] not in on and t != "moved":
                 bad.append("%s %d answers a request of another branch" % (t, r["n"]))
-            if "call" in b and not any(b["call"] in self.calls(p) for p in on.values()):
+            if "call" in b and t != "work-begun" and not any(b["call"] in self.calls(p) for p in on.values()):
                 bad.append("%s %d is of a call of another branch" % (t, r["n"]))
             if t == "answer" and b["request"] not in on:
                 bad.append("answer %d is to a request of another branch" % r["n"])
@@ -183,10 +185,16 @@ class Tree:
             for m in b.get("takes", []) + b.get("messages", []):
                 if m not in seen or seen[m]["type"] != "user-message":
                     bad.append("%s %d takes what is not a message" % (t, r["n"]))
-            if t in ("work-ended", "work-asked") and not any(p["body"].get("work") == b["work"] for p in seen.values() if p["type"] == "tool-result"):
+            begun = {p["body"]["work"]: p["body"] for p in seen.values() if p["type"] == "work-begun"}
+            if t in ("work-started", "work-ended", "work-asked") and b["work"] not in begun and \
+                    not any(p["body"].get("work") == b["work"] for p in seen.values() if p["type"] == "tool-result"):
                 bad.append("%s %d is of work that nobody began" % (t, r["n"]))
-            if t == "work-told" and b["work"] not in {p["body"].get("work") for p in on.values() if p["type"] == "tool-result"}:
-                bad.append("work-told %d is of work that this branch does not show" % r["n"])
+            # A copy has what its branch was told, and not the work that was begun beside it.
+            if t == "work-told" and b["work"] not in {p["body"].get("work") for p in on.values() if p["type"] == "tool-result"} and not copied(r):
+                if b["work"] not in begun:
+                    bad.append("work-told %d is of work that this branch does not show" % r["n"])
+                elif begun[b["work"]]["end"] == "shown":
+                    bad.append("work-told %d is of work that is only for the user" % r["n"])
             if t == "label" and b["on"] not in seen:
                 bad.append("label %d is on nothing" % r["n"])
         return bad

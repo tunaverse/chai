@@ -3,7 +3,7 @@
     cancel-session!
     wait-for-session session-last-reply
     save-branch-data! branch-data save-session-data! session-data
-    post-message! child-id children-of-call spent->json last-words turn-ending finished?)
+    post-message! origin-from child-id children-of-call spent->json last-words turn-ending finished? work-session)
   (import (chezscheme) (ai) (chai engine json) (chai engine errors) (chai engine files)
     (chai engine settings) (chai engine state) (chai engine next-step) (chai engine storage)
     (chai engine store) (chai engine tree) (chai engine registry) (chai engine core))
@@ -63,6 +63,13 @@
     (append (if (stored-session-exists? from one) (list one) '())
       (filter (lambda (s) (and (> (string-length s) n) (string=? (substring s 0 n) named))) (stored-children from session))))
 
+  ;; The session that does all of the work W, or #f.
+  (define (work-session engine session w)
+    (or (work-child w)
+        (and (work-begun w)
+             (let ([id (child-id session (work-call w))])
+               (and (stored-session-exists? (storage (engine-store engine)) id) id)))))
+
   (define (session-present? session)
     (check-session 'session-present? session)
     (stored-session-exists? (storage (store-of session)) (session-id session)))
@@ -112,7 +119,8 @@
                   ;; What its parent runs with, over which its own agent goes.
                   [inherited
                    (layer "configured"
-                     (without-fields (merge-settings (state-settings parent) (turn-settings parent)) not-inherited))])
+                     (session-settings-only registry
+                       (without-fields (merge-settings (state-settings parent) (turn-settings parent)) not-inherited)))])
              (if (equal? (json-ref chosen "agent" "context") "parent")
                  (copy-session-patiently! (engine-store engine) (session-id (call-session call)) (state-asked parent)
                    (session-id child)
@@ -162,11 +170,23 @@
         (wake-session! engine session)
         (car saved))))
 
-  (define message-options '(request mode label settings waits))
+  ;; For whom something is done, as a record says it. GIVEN is one of KINDS, or
+  ;; an alist of kind and name; without it, it is for the plugin that asks.
+  (define (origin-from who given kinds)
+    (define kind (if (pair? given) (cond [(assq 'kind given) => cdr] [else #f]) given))
+    (define name (and (pair? given) (cond [(assq 'name given) => cdr] [else #f])))
+    (cond
+      [(not given) (object (field "kind" "plugin") (optional "name" (plugin-name-here)))]
+      [(and (memq kind kinds) (or (not name) (string? name)) (or name (not (eq? kind 'session)))
+            (or (symbol? given) (for-all (lambda (e) (memq (car e) '(kind name))) given)))
+       (object (field "kind" (symbol->string kind)) (optional "name" name))]
+      [else (assertion-violationf who "~s is not an origin: one of ~s, with a name, which a session needs" given kinds)]))
+
+  (define message-options '(request mode label settings waits origin))
 
   ;; OPTIONS are a list of them with their values. With the request of an
   ;; earlier message nothing is sent, so a call that is run again can send
-  ;; again.
+  ;; again. ORIGIN is session or schedule, as origin-from takes it.
   (define send-message!
     (case-lambda
       [(session content) (send-message! session content '())]
@@ -181,10 +201,9 @@
          (unless (memq mode '(steer follow-up)) (assertion-violationf who "~s is not steer or follow-up" mode))
          (unless settings (assertion-violationf who "~s is not a list of settings" (option 'settings)))
          (let ([problem
-                (or (wrong-settings (registry-of engine (state-of-session session)) settings)
-                    (message-settings-problem (symbol->string mode) settings))])
+                (wrong-message-settings (registry-of engine (state-of-session session)) (symbol->string mode) settings)])
            (when problem (assertion-violation who problem)))
-         (post-message! save-patiently! engine (session-id session) content (object (field "kind" "plugin"))
+         (post-message! save-patiently! engine (session-id session) content (origin-from who (option 'origin) '(session schedule))
            (object (field "mode" (symbol->string mode)) (optional "label" (option 'label))
              (if (null? settings) '() (field "settings" settings))
              (if (option 'waits) (field "waits" #t) '()))

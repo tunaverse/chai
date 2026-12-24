@@ -251,7 +251,7 @@ class Chai:
         [(boot,)] = found
         earlier = "%s%012x" % (boot[:-12], random.getrandbits(48))
         db.execute("UPDATE meta SET value = ? WHERE key = 'boot'", (earlier,))
-        db.execute("UPDATE record SET body = replace(body, ?, ?) WHERE type = 'tool-started'", (boot, earlier))
+        db.execute("UPDATE record SET body = replace(body, ?, ?) WHERE type IN ('tool-started', 'work-started')", (boot, earlier))
         db.close()
         return boot, earlier
 

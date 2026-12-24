@@ -56,16 +56,20 @@
       (with-mutex mutex (set! result r) (condition-broadcast ended)))
     (fork-thread
       (lambda ()
+        (define (run)
+          (refuse-to-leave!)
+          ;; A thread begins with the parameters of the one that made it.
+          (whole? #f)
+          (timer-interrupt-handler look)
+          (set-timer ticks-between-looks)
+          (make-ending 'returned (thunk)))
         (finish!
+          ;; The look can come when the thunk has just ended, and what it then
+          ;; raises would find no handler. It comes no more once it has raised.
           (guard (c [#t (make-ending 'raised c)])
-            (refuse-to-leave!)
-            ;; A thread begins with the parameters of the one that made it.
-            (whole? #f)
-            (timer-interrupt-handler look)
-            (set-timer ticks-between-looks)
-            (let ([value (thunk)])
+            (let ([ending (guard (c [#t (make-ending 'raised c)]) (run))])
               (set-timer 0)
-              (make-ending 'returned value))))))
+              ending)))))
     (let loop ()
       (cond
         [(with-mutex mutex

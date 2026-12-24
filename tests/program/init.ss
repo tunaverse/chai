@@ -74,3 +74,13 @@
       (if (member (cdr (assoc "entry" data)) (ledger-lines (cdr (assoc "path" data))))
           (done "The line is in the ledger.")
           'not-started))))
+
+;; Work that no model called.
+(register-method! "test/begin"
+  (lambda (params)
+    (define (option name) (let ([value (json-ref params (symbol->string name))]) (if value (list (cons name value)) '())))
+    (list
+      (cons "work"
+        (start-work! (session-named (json-ref params "session")) (json-ref params "tool") (json-ref params "arguments")
+          (append (option 'request) (if (json-ref params "user") '((origin . user)) '())
+            (let ([end (json-ref params "end")]) (if end (list (cons 'end (string->symbol end))) '()))))))))

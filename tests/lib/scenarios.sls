@@ -138,6 +138,9 @@
         [("ended")
          (call-with-output-file (path-join folder "die-at-end") (lambda (out) (display "x" out)))
          (send! engine "s" "x")]
+        [("begun-before" "begun-intended" "begun-ran")
+         (start-work! (view engine "s") "act" (list (cons "text" "a") (cons "die" (substring name 6 (string-length name))))
+           '((origin . user) (end . starts-turn)))]
         [("held")
          (send! engine "s" "reply")]
         [else (send! engine "s" name)]))

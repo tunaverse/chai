@@ -94,10 +94,11 @@
     (through-hooks engine registry point stop? #f (lambda (value) arguments) valid?
       (lambda (said hook value next) (use said hook))
       (lambda (trouble hook value next)
-        (engine-save! engine session #f
-          (draft "notice"
-            (object (field "text" trouble) (field "level" "warning") (field "from" (hook-name hook)))))
+        (tell-of-hook! engine session hook trouble)
         (next #f))))
+  (define (tell-of-hook! engine session hook trouble)
+    (engine-save! engine session #f
+      (draft "notice" (object (field "text" trouble) (field "level" "warning") (field "from" (plugin-name (hook-home hook)))))))
   (define (cancelled-now? engine session) (lambda () (state-cancelled? (state-of engine session))))
 
   ;; (HOOK . WORDS) of the first that wants the turn to go on, or #f.
@@ -115,9 +116,10 @@
             (draft "user-message"
               (object (field "parts" (vector (object (field "type" "text") (field "text" (cdr going-on)))))
                 (field "mode" "steer")
-                (field "origin" (object (field "kind" "plugin") (field "name" (hook-name (car going-on)))))))
+                (field "origin" (object (field "kind" "plugin") (field "name" (plugin-name (hook-home (car going-on))))))))
             (draft "turn-ended"
               (object (field "turn" (state-turn now)) (field "reason" reason) (optional "message" message)
+                (optional "purpose" (and (state-moving now) "branch-summary"))
                 (field "waiting" (ids-of (state-pending now))) (field "running" (running-names now))))))))
 
   (define (running-names state) (list->vector (map work-name (state-works state))))
@@ -311,7 +313,7 @@
     (define wait (if advised (cdr (assq 'wait advised)) (answer-retry-in answer)))
     (engine-save! engine session #f
       (draft "message-abandoned"
-        (object (field "asked" asked)
+        (object (field "asked" asked) (field "purpose" (state-asking (state-of engine session)))
           (optional "reply"
             (and reply (or (pair? (reply-parts reply)) (reply-usage reply)) (message->json reply)))
           (field "failure" failure)
@@ -429,7 +431,7 @@
           (failed-answer "hook" trouble)
           (answer-from-model engine run s asked (setting s "model") (context-system context)
             (map json->tool (context-tools context)) (context-effort context)
-            (conversation (engine-folder engine) now #f #f) options)))
+            (conversation (engine-folder engine) now) options)))
     (cond
       [(cut-by-leaving? engine answer) (void)]
       [(answer-failure answer) (abandon! engine session asked answer)]
@@ -439,20 +441,39 @@
            (object (field "asked" asked) (field "reply" (message->json (answer-reply answer))))))
        (forget-live! engine session asked)]))
 
-  ;; What a hook says of a summary that is wanted: a text to take in its
-  ;; place, a refusal, or #f.
-  (define (summary-verdict engine session state purpose text)
-    (first-said engine session (registry-of engine state) 'summary (cancelled-now? engine session)
-      (list (view-of engine session state) (if (string=? purpose "summary") 'compaction 'branch) text)
-      (lambda (said) (or (string? said) (denial? said))) (lambda (said hook) said)))
+  ;; What the hooks want done for the summary that ASKED is about: a refusal, #f
+  ;; when none has a say, or an alist of ask, the system's words and the user's
+  ;; for a model, or text, the summary itself; and for a compaction of kept,
+  ;; one of PLACES, which is #f for a branch. Of several the last counts.
+  (define (summary-by-hooks engine session state asked places)
+    (define (words? x) (and (string? x) (not (blank? x))))
+    (define (summary? x)
+      (and (list? x) (for-all (lambda (e) (and (pair? e) (memq (car e) '(ask text kept)))) x)
+           (let ([ask (assq 'ask x)] [text (assq 'text x)] [kept (assq 'kept x)])
+             (and (if text (and (not ask) (words? (cdr text))) (and ask (list? ask) (= (length ask) 3) (for-all words? (cdr ask))))
+                  (if places (and kept (member (cdr kept) places)) (not kept))))))
+    (through-hooks engine (registry-of engine state) 'summary (cancelled-now? engine session) #f
+      (lambda (so-far) (list (view-of engine session state) asked)) (lambda (said) (or (denial? said) (summary? said)))
+      (lambda (said hook so-far next) (if (denial? said) said (next said)))
+      (lambda (trouble hook so-far next)
+        (tell-of-hook! engine session hook trouble)
+        (next so-far))))
 
-  ;; USE! gets the id of the request, or #f when a hook gave the summary, and
-  ;; the fields that a record says it with.
-  (define (ask-for-summary! engine run state purpose words text use!)
+  ;; PURPOSE is that of the request. FROM is the number after which the records
+  ;; are to be summarised, or #f for all, and WORDS are what the user wants of
+  ;; it, or #f. USE! gets the id of the request, or #f when a hook gave the
+  ;; summary, and the fields that a record says it with.
+  (define (ask-for-summary! engine run state purpose from words use!)
     (define session (run-session run))
-    (define model
-      (or (and (string=? purpose "summary") (setting state "compaction-model")) (setting state "model")))
-    (define given (summary-verdict engine session state purpose text))
+    (define compaction? (string=? purpose "summary"))
+    (define model (or (and compaction? (setting state "compaction-model")) (setting state "model")))
+    (define given
+      (let-values ([(earlier items) (to-summarise (engine-folder engine) state from)])
+        (summary-by-hooks engine session state
+          (list (cons 'why (if compaction? 'compaction 'branch)) (cons 'words words) (cons 'earlier earlier) (cons 'items items))
+          (and compaction? (places-to-keep-from state)))))
+    (define (part name) (and (pair? given) (let ([entry (assq name given)]) (and entry (cdr entry)))))
+    (define (use-with-kept! asked fields) (use! asked (object fields (optional "kept" (part 'kept)))))
     (define (judged-summary answer)
       (define reply (answer-reply answer))
       (if (and (not (answer-failure answer)) (not (eq? (reply-stop reply) 'end)))
@@ -464,8 +485,8 @@
                     "the model called a tool instead of writing a summary")))
             #f)
           answer))
-    (if (string? given)
-        (use! #f (field "summary" given))
+    (if (part 'text)
+        (use-with-kept! #f (field "summary" (part 'text)))
         ;; A hook that was passed over has left a record since STATE.
         (let* ([now (state-of engine session)]
                [saved
@@ -475,16 +496,18 @@
           (when saved
             (let* ([asked (cdar saved)]
                    [answer
-                    (if given
-                        (failed-answer "hook" (verdict-text given))
-                        (judged-summary
-                          (answer-from-model engine run state asked model (list summary-system) '()
-                            (setting state "effort") (list (user-message (paragraphs words text))) '())))])
+                    (cond
+                      [(denial? given) (failed-answer "hook" (verdict-text given))]
+                      [(not given) (failed-answer "hook" "no plugin says how to summarise")]
+                      [else
+                       (judged-summary
+                         (answer-from-model engine run state asked model (list (car (part 'ask))) '()
+                           (setting state "effort") (list (user-message (cadr (part 'ask)))) '()))])])
               (cond
                 [(cut-by-leaving? engine answer) (void)]
                 [(answer-failure answer) (abandon! engine session asked answer)]
                 [else
-                 (use! asked (summary-fields asked (answer-reply answer)))
+                 (use-with-kept! asked (summary-fields asked (answer-reply answer)))
                  (forget-live! engine session asked)]))))))
 
   (define (summary-fields asked reply)
@@ -492,36 +515,22 @@
       (object (field "summary" (reply-text reply)) (field "asked" asked)
         (optional "usage" (json-ref json "usage")) (optional "cost" (json-ref json "cost")))))
 
-  (define (paragraphs . texts)
-    (let loop ([rest (filter values texts)])
-      (cond
-        [(null? rest) ""]
-        [(null? (cdr rest)) (car rest)]
-        [else (string-append (car rest) "\n\n" (loop (cdr rest)))])))
-
   (define (summarize! engine run state)
     (define session (run-session run))
-    (define point (compaction-point state))
-    (ask-for-summary! engine run state "summary"
-      (paragraphs summary-request (or (state-words state) (setting state "compaction-instructions")))
-      (transcript (conversation (engine-folder engine) state #f (item-n point)))
+    (ask-for-summary! engine run state "summary" #f (or (state-words state) (setting state "compaction-instructions"))
       (lambda (asked fields)
-        (define added (object fields (field "kept" (item-id point))))
         (let loop ()
           (let ([s (state-of engine session)])
-            (unless (open-context! engine session s "compaction" added) (loop)))))))
+            (unless (open-context! engine session s "compaction" fields) (loop)))))))
 
   (define (summarize-branch! engine run state)
     (define session (run-session run))
     (define store (engine-store engine))
     (define to (json-ref (state-moving state) "to"))
     (define since (left-since store session (state-end state) to))
-    (ask-for-summary! engine run state "branch-summary"
-      (paragraphs branch-summary-request (json-ref (state-moving state) "instructions"))
-      (transcript (conversation (engine-folder engine) state since #f))
+    (ask-for-summary! engine run state "branch-summary" since (json-ref (state-moving state) "instructions")
       (lambda (asked fields)
         (define there (branch-at store session to))
-        (define told (told-at store session there (json-ref fields "summary")))
         (unless
           (or
             (save-when-patiently! store session
@@ -529,7 +538,10 @@
                 (and (state-moving s) (not (state-cancelled? s))
                      (list
                        (draft "moved"
-                         (object (field "from" (state-end s)) (field "told" told)
+                         ;; Asked anew when a record came first, as work that
+                         ;; no call began can be saved at any time.
+                         (object (field "from" (state-end s))
+                           (field "told" (told-at store session there (json-ref fields "summary")))
                            (field "waiting" (ids-of (state-pending s))) (field "running" (running-names s)) fields)))))
               there)
             (not asked))

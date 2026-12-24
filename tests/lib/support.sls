@@ -2,9 +2,9 @@
   (export new-folder remove-folder call-with-test-engine call-with-engine wait-for-folder work-folder-of
     scripted-plugins say wait records types bodies last-body record-of said-id get
     contains? eventually call-refused results outcomes count-of
-    define-gate tool hook listener sections-of question-of tiny-png)
-  (import (chezscheme) (json) (ai) (chai engine) (only (chai plugin) make-agent-tool) (chai engine json) (chai engine system) (scripted)
-    (only (chai engine core) engine-store) (only (chai engine store) storage)
+    view define-gate tool hook listener sections-of question-of tiny-png)
+  (import (chezscheme) (json) (ai) (chai engine) (only (chai plugin) make-agent-tool) (chai engine json) (chai engine system) (chai compaction) (scripted)
+    (only (chai engine core) engine-store state-of view-of) (only (chai engine store) storage)
     (only (chai engine storage) stored-records) (only (chai engine tree) record->json))
 
   (define (new-folder)
@@ -17,6 +17,7 @@
 
   (define (scripted-plugins script . more)
     (lambda ()
+      (add-compaction!)
       (register-provider! "scripted" (script-provider script))
       (set-default-settings! '((provider . "scripted") (model . "m1")))
       (for-each (lambda (add) (add)) more)))
@@ -102,6 +103,9 @@
   (define (call-refused thunk)
     (guard (c [(session-error? c) (session-error-kind c)]) (thunk)))
   (define (outcomes engine session) (map cadr (results engine session)))
+
+  ;; The session as a plugin has it.
+  (define (view engine session) (view-of engine session (state-of engine session)))
 
   ;; A gate that a test opens, and that a tool waits at.
   (define-syntax define-gate

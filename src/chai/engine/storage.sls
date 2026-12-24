@@ -295,8 +295,8 @@
   (define (stored-session-facts from session to)
     (rows from
       "SELECT n, id, parent, type, version, time,
-         CASE WHEN type IN ('tool-started', 'instruction', 'tools-changed', 'effort-changed', 'work-told',
-                            'user-command', 'hidden', 'vendor-data-cut', 'plugin-data') THEN '{}'
+         CASE WHEN type IN ('tool-started', 'instruction', 'tools-changed', 'effort-changed',
+                            'hidden', 'vendor-data-cut', 'plugin-data') THEN '{}'
               WHEN NOT json_valid(body) THEN body
               WHEN type IN ('message', 'message-abandoned')
                 THEN json_object('reply', json_object('usage', json_extract(body, '$.reply.usage'),
@@ -308,6 +308,8 @@
                                  'outcome', json_extract(body, '$.outcome'),
                                  'work', json_extract(body, '$.work'), 'child', json_extract(body, '$.child'),
                                  'spent', json_extract(body, '$.spent'))
+              WHEN type = 'work-told'
+                THEN json_object('work', json_extract(body, '$.work'), 'news', json_extract(body, '$.news'))
               WHEN type = 'work-ended'
                 THEN json_object('work', json_extract(body, '$.work'), 'outcome', json_extract(body, '$.outcome'),
                                  'spent', json_extract(body, '$.spent'))
@@ -407,7 +409,7 @@
            "SELECT 1 FROM record
             WHERE session = ?1
               AND n > coalesce((SELECT n FROM record WHERE session = ?1 AND id = ?2), 0)
-              AND (type = 'tool-started'
+              AND (type IN ('tool-started', 'work-begun')
                 OR (type IN ('moved', 'forked') AND json_extract(body, '$.told') IS NOT NULL
                   AND n <= (SELECT max(n) FROM record WHERE session = ?1 AND type = 'forked')))
             LIMIT 1"
@@ -417,7 +419,8 @@
   ;; Each #(ID PARENT TYPE TIME TEXT MORE) of the first THROUGH records. TEXT
   ;; and MORE are, by type: what was said; what was said and the tools called;
   ;; the messages taken; the tool and the outcome; why it was opened; the
-  ;; summary; the record and its label; else a name or a text of it.
+  ;; summary; the record and its label; else a name or a text of it, and what
+  ;; the request or the turn was for.
   (define (tree-rows from session through)
     (rows from
       "SELECT id, parent, type, time,
@@ -438,7 +441,6 @@
            WHEN 'context-opened' THEN json_extract(body, '$.why')
            WHEN 'moved' THEN substr(json_extract(body, '$.summary'), 1, 200)
            WHEN 'label' THEN json_extract(body, '$.on')
-           WHEN 'user-command' THEN substr(json_extract(body, '$.command'), 1, 200)
            WHEN 'instruction' THEN substr(json_extract(body, '$.text'), 1, 200)
            WHEN 'effort-changed' THEN json_extract(body, '$.effort')
            WHEN 'turn-ended' THEN json_extract(body, '$.reason')
@@ -453,7 +455,8 @@
                                                  'arguments', substr(json_extract(value, '$.arguments'), 1, 200)))
              FROM json_each(body, '$.reply.parts') WHERE json_extract(value, '$.type') = 'tool-call')
            WHEN 'tool-result' THEN json_extract(body, '$.outcome')
-           WHEN 'label' THEN json_extract(body, '$.text') END
+           WHEN 'label' THEN json_extract(body, '$.text')
+           ELSE json_extract(body, '$.purpose') END
        FROM record
        WHERE session = ? AND n <= ? AND (parent IS NOT NULL OR type IN ('user-message', 'settings', 'label'))
        ORDER BY n"

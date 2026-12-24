@@ -1,7 +1,7 @@
 (library (chai paths)
   (export home-of path-for expanded-path plain-path real-path folders-to in-folder within? make-folder! file-stamp file-bytes
     hash-of)
-  (import (chezscheme) (digest) (host) (chai plugin) (only (chai engine system) plain-path))
+  (import (chezscheme) (digest) (host) (chai plugin))
 
   ;; As the session's commands would find it.
   (define (home-of environment)

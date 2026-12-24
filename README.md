@@ -33,6 +33,10 @@ The mode `ask` asks before each change and each command. Without it an agent run
 
 The key comes from the variable `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, as it is when Chai starts.
 
+## Plugins
+
+Chai's tools, rules, agents, skills and summaries are plugins, in [plugins](plugins), and yours are made the same way: [Writing plugins](docs/plugins.md).
+
 ## Commands
 
 | Command | What it does |
@@ -43,7 +47,7 @@ The key comes from the variable `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, as it i
 | `chai list` | the sessions, the last active first |
 | `chai export SESSION` | a session's records, one JSON object on a line |
 | `chai import FILE` | makes a session of what `export` wrote, and prints its id |
-| `chai update` | fetches what is new of the plugins that `init.ss` takes from Git |
+| `chai update` | fetches what is new of the plugins that `init.ss` takes from Git without naming a commit, and keeps the old one of any that does not load |
 | `chai version` | its version |
 
 Sessions are in `~/.local/share/chai`. Chai ends by itself after ten minutes with nothing to do.

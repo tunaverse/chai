@@ -165,7 +165,7 @@
   (exists
     (lambda (r)
       (and (string=? (type r) "hidden")
-           (let ([last (find (lambda (x) (memq (car x) '(user command news result reply))) (reverse (sent (saved-id r))))])
+           (let ([last (find (lambda (x) (memq (car x) '(user news result reply))) (reverse (sent (saved-id r))))])
              (or (not last) (eq? (car last) 'reply)))))
     since))
 
@@ -259,9 +259,7 @@
                  (reverse (if kept (memp (lambda (x) (equal? (cadr x) kept)) left) left))))]
              [("model-started")
               (if (equal? (get r "purpose") "reply")
-                  (with-sources
-                    (append (map (lambda (c) (cons 'command (saved-id c))) (reverse (commands-before r)))
-                      (map (lambda (m) (cons 'user m)) (items (get r "takes")))))
+                  (with-sources (map (lambda (m) (cons 'user m)) (items (get r "takes"))))
                   (with))]
              [("work-told") (with 'news)]
              [("hidden") (loop (cdr rest) (without (items (get r "records")) found))]
@@ -274,15 +272,6 @@
             [("moved" "forked")
              (cond [(not (get r "told")) (with)] [(get r "summary") (with 'left)] [else (with 'told)])]
             [else (with)])))))
-
-;; The user's own commands on the way to the request R since the one before.
-(define (commands-before r)
-  (let loop ([rest (cdr (path-from (saved-id r)))])
-    (cond
-      [(null? rest) '()]
-      [(and (string=? (type (car rest)) "model-started") (equal? (get (car rest) "purpose") "reply")) '()]
-      [(and (string=? (type (car rest)) "user-command") (get (car rest) "shown")) (cons (car rest) (loop (cdr rest)))]
-      [else (loop (cdr rest))])))
 
 ;; What is left of pieces without the records IDS.
 (define (without ids pieces)
@@ -327,10 +316,13 @@
     (if (or (null? rest) (reopens? (car rest)))
         cost
         (loop (cdr rest)
-          (if (and (member (type (car rest)) '("tool-result" "work-ended")) (as-of (before (car rest)) (open?)))
+          (if (and (member (type (car rest)) '("tool-result" "work-ended")) (as-of (before (car rest)) (open?))
+                 (not (and (string=? (type (car rest)) "work-ended") (begun-by-none (get (car rest) "work")))))
               (+ cost (apply + (map (lambda (e) (or (json-ref e "cost") 0)) (items (get (car rest) "spent")))))
               cost)))))
 
+;; The record of work that no call began, or #f.
+(define (begun-by-none w) (find (lambda (r) (equal? (get r "work") w)) (all "work-begun")))
 (define (result-with-work w) (find (lambda (r) (equal? (get r "work") w)) (all "tool-result")))
 
 ;; Work: what goes on, what has become of it that this branch was not told,
@@ -340,20 +332,29 @@
   (as-of (since-the-fork)
     (let ([ended (map (lambda (r) (get r "work")) (all "work-ended"))])
       (remp (lambda (w) (member w ended))
-        (map (lambda (r) (get r "work")) (filter (lambda (r) (get r "work")) (reverse (all "tool-result"))))))))
+        (map (lambda (r) (get r "work")) (filter (lambda (r) (get r "work")) (reverse (all "tool-result" "work-begun"))))))))
 (define (untold-news)
   (define path-now (path))
   (define (on-this-path? type name value)
     (exists (lambda (r) (and (string=? (saved-type r) type) (equal? (get r name) value))) path-now))
   (define ended (as-of (since-the-fork) (map (lambda (r) (get r "work")) (all "work-ended"))))
+  ;; What no call began is told once, on whatever branch.
+  (define (to-tell? r begun)
+    (and (not (equal? (get begun "end") "shown")) (not (exists (lambda (t) (equal? (get t "news") (saved-id r))) (all "work-told")))))
   (filter
     (lambda (r)
-      (and (on-this-path? "tool-result" "work" (get r "work")) (not (on-this-path? "work-told" "news" (saved-id r)))
-           (or (string=? (type r) "work-ended") (not (member (get r "work") ended)))))
+      (define begun (as-of (since-the-fork) (begun-by-none (get r "work"))))
+      (if begun
+          (to-tell? r begun)
+          (and (on-this-path? "tool-result" "work" (get r "work")) (not (on-this-path? "work-told" "news" (saved-id r)))
+               (or (string=? (type r) "work-ended") (not (member (get r "work") ended))))))
     (reverse (as-of (since-the-fork) (all "work-ended" "work-asked")))))
 (define (news-wakes?)
   ;; What the user stopped, or has to look into, waits for him.
-  (define (any?) (exists (lambda (r) (not (member (get r "outcome") '("cancelled" "unknown")))) (untold-news)))
+  (define (starts-a-turn? r)
+    (let ([begun (as-of (since-the-fork) (begun-by-none (get r "work")))]) (or (not begun) (equal? (get begun "end") "starts-turn"))))
+  (define (any?)
+    (exists (lambda (r) (and (not (member (get r "outcome") '("cancelled" "unknown"))) (starts-a-turn? r))) (untold-news)))
   (let loop ([rest records])
     (if (null? rest)
         (any?)
@@ -418,7 +419,11 @@
   (must 'wakes (eq? (news-wakes?) (and (waking-news? state) #t)))
   (must 'deadline (equal? (deadline) (state-deadline state)))
   (must 'children
-    (equal? (map (lambda (w) (get (result-with-work w) "child")) (running)) (map work-child (state-works state))))
+    (equal? (map (lambda (w) (if (begun-by-none w) (let ([r (started-work w)]) (and r (get r "child"))) (get (result-with-work w) "child"))) (running))
+      (map work-child (state-works state))))
+  (must 'work-that-was-started
+    (equal? (map (lambda (w) (and (started-work w) #t)) (filter begun-by-none (running)))
+      (map (lambda (w) (eq? (call-state-status (begun-call (work-begun w))) 'started)) (filter work-begun (state-works state)))))
   (must 'questions
     (equal? (map asked-id (state-questions state))
       (map saved-id (unanswered-questions))))
@@ -621,14 +626,18 @@
        [else
         (case (random 4)
           [(0) (add! "plugin-data" `(("name" . "p") ("value" . ,serial)))]
-          [(1) (add! "user-command" `(("command" . "ls") ("parts" . ,parts) ("status" . 0) ,@(pick '(() (("shown" . #t))))))]
+          [(1)
+           (add! "work-begun"
+             `(("work" . ,(format "bash-~a" serial)) ("call" . ,(format "w~a" serial)) ("tool" . "bash") ("arguments" . (("command" . "ls")))
+               ("origin" . (("kind" . "user"))) ("end" . ,(pick '("starts-turn" "joins-next" "shown")))))
+           (when (chance 2) (start-work!))]
           [(2) (add-at! "from-later" '(("x" . 1)) (pick (list #f (end))))]
           [else (add! "request" `(("kind" . "trust") ("text" . "?") ,@(if (chance 2) '(("holds" . #t)) '())))])])]
     [(7) (when (chance 3) (try! "context-asked" `(("how" . ,(pick '("summary" "reload"))))))]
     [(8)
      (case (random 5)
        [(0) (add! "resumed" `(("after" . ,(pick '("crash" "crash" "stop" "reboot" "import")))))]
-       [(1) (ask-parent!)]
+       [(1) (if (chance 2) (ask-parent!) (start-work!))]
        [else (end-work!)])]
     [(9)
      ;; What is in the tree and shown: a message by its own id.
@@ -639,9 +648,14 @@
              (try! "hidden" `(("records" . ,(vector (item-source i)))))))))]
     [else (void)]))
 
+(define (started-work w) (find (lambda (r) (equal? (get r "work") w)) (all "work-started")))
+(define (start-work!)
+  (let ([works (filter begun-by-none (running))])
+    (when (pair? works)
+      (add! "work-started" `(("work" . ,(pick works)) ("data" . (("x" . ,serial))) ("locks" . #("f")) ,@(pick '(() (("child" . "c")))))))))
 (define (ask-parent!)
-  (when (pair? (running))
-    (add! "work-asked" `(("work" . ,(pick (running))) ("request" . "q") ("questions" . #())))))
+  (let ([works (remp begun-by-none (running))])
+    (when (pair? works) (add! "work-asked" `(("work" . ,(pick works)) ("request" . "q") ("questions" . #()))))))
 (define (end-work!)
   (when (pair? (running))
     (add! "work-ended"
@@ -730,7 +744,6 @@
 
 (define (ask! purpose takes news)
   (define reply? (string=? purpose "reply"))
-  (define point (compaction-point state))
   (when (and reply? (chance 4)) (add! "instruction" '(("text" . "told"))))
   (when (and reply? (chance 6)) (add! "effort-changed" '(("effort" . "high"))))
   (when (and reply? (chance 6))
@@ -763,7 +776,7 @@
          [(string=? purpose "summary")
           (add! "context-opened"
             `(("why" . "compaction") ("sections" . #()) ("tools" . ,tools) ("summary" . "s")
-              ("usage" . (("output" . 7))) ("kept" . ,(item-id point))))]
+              ("usage" . (("output" . 7))) ("kept" . ,(pick (places-to-keep-from state)))))]
          [else
           (let ([to (json-ref (state-moving state) "to")])
             (if (state-cancelled? state)
@@ -825,14 +838,14 @@
         [else (add! "continue" `(("turn" . ,(state-turn state)))) (loop (+ k 1))]))))
 
 (define (facts s)
-  (list (state-cost s) (state-allowed s) (state-parent s) (state-deadline s) (map work-child (state-works s)) (state-borrowed? s) (map work-name (state-works s)) (map news-id (untold s)) (waking-news? s) (state-chosen-facts s) (map entry-of-command (state-commands s))
+  (list (state-cost s) (state-allowed s) (state-parent s) (state-deadline s) (map work-child (state-works s)) (state-borrowed? s) (map work-name (state-works s)) (map news-id (untold s)) (waking-news? s) (state-chosen-facts s)
+    (map (lambda (w) (and (work-begun w) (list (begun-end (work-begun w)) (call-state-status (begun-call (work-begun w))) (call-state-data (begun-call (work-begun w)))))) (state-works s))
     (map asked-id (state-questions s))
     (map car (next-step s)) (state-n s) (state-end s) (state-turn s) (state-settings s) (state-labels s)
     (state-offered s) (state-spent s) (state-data s) (state-tools s) (state-changes s) (state-cut s)
     (state-usage s) (state-effort s) (state-owed-here? s) (state-held s) (state-halted s) (map item-id (state-items s))))
 
 (define (state-chosen-facts s) (list (state-agent-mark s) (turn-settings s) (state-stale s) (state-work-number s)))
-(define (entry-of-command e) (entry-n e))
 
 (define checks 0)
 (define seen (make-eq-hashtable))
@@ -876,7 +889,7 @@
     '(idle open-context ask summarize summarize-branch cut-vendor-data check start settle cancel finish
       end-turn))
   (for-each (lambda (type) (check (>= (hashtable-ref added type 0) (div rounds 20))))
-    '("work-ended" "work-asked" "work-told" "hidden" "user-command" "from-later" "answer" "context-opened"))
+    '("work-ended" "work-asked" "work-told" "hidden" "work-begun" "work-started" "from-later" "answer" "context-opened"))
   (check (> moves (div rounds 2)))
   (check (> forks (div rounds 5)))
   (when (getenv "ROUNDS")

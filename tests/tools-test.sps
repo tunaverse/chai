@@ -349,3 +349,35 @@
       (eventually "the change is whole" (lambda () changed))
       (pause! 1200)
       (check (not went-on)))))
+
+(test "an answer that a plugin gives first, as it heard of it, is no failure of the user's, unless it is another"
+  (with-script (script engine s) '()
+    ((hook 'answer "first"
+       (lambda (session request answer)
+         (when (equal? (get answer "origin" "kind") "user") (answer-approval! session (get request "id") 'allow))
+         #f)))
+    (let ([ask-now! (lambda () (ask! (view engine s) (ask "May I?")))])
+      (answer! engine s (ask-now!) 'allow)
+      (check-equal? 1 (count-of "answer" engine s))
+      (check-equal? 'out-of-date (let ([id (ask-now!)]) (call-refused (lambda () (answer! engine s id 'deny))))))))
+
+(test "what was left behind and then fails by itself ends quietly, whenever it is looked at"
+  (define mutex (make-mutex))
+  (define left? #f)
+  (define failed 0)
+  (define lost '())
+  (define (fail-after ticks)
+    (lambda ()
+      (base-exception-handler
+        (lambda (c) (with-mutex mutex (set! lost (cons ticks lost))) (let wait () (pause! 1000) (wait))))
+      (set-timer 0)
+      (let wait () (unless left? (pause! 1) (wait)))
+      (with-mutex mutex (set! failed (+ failed 1)))
+      (set-timer ticks)
+      (error 'fail-after "it failed")))
+  (do ([ticks 1 (+ ticks 1)]) ((> ticks 300))
+    (check-equal? 'left (ending-how (run-apart 60000 (lambda () #t) (fail-after ticks)))))
+  (set! left? #t)
+  (eventually "all have failed" (lambda () (= failed 300)))
+  (pause! 50)
+  (check-equal? '() lost))

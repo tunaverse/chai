@@ -1,5 +1,5 @@
 (library (chai engine calls)
-  (export start-call! cancel-call! finish-call! offered-tools go-on-with-work! tell-work-to-end!)
+  (export start-call! left-call? cancel-call! finish-call! offered-tools begin-new-work! go-on-with-work! tell-work-to-end!)
   (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine apart) (chai engine live) (chai engine files) (chai engine storage)
     (chai engine state) (chai engine next-step) (chai engine store) (chai engine registry)
@@ -101,6 +101,11 @@
   (define (attempt-in engine session state c)
     (new-attempt engine session state c (tool-named (call-state-name c) (state-tools state))))
 
+  ;; While a plugin has failed, a tool that is not there can be its, and then
+  ;; only that tool could tell what became of what it began.
+  (define (tool-can-return? a state)
+    (and (not (attempt-tool a)) (some-failed? (registry-of (attempt-engine a) state))))
+
   (define (call-for a state services)
     (define c (attempt-call a))
     (define engine (attempt-engine a))
@@ -170,7 +175,7 @@
     (define child (attempt-session a))
     (define session (car parent))
     (define (work-name-of s)
-      (find (lambda (w) (equal? (work-child w) child)) (state-works s)))
+      (find (lambda (w) (and (equal? (work-child w) child) (not (work-begun w)))) (state-works s)))
     (define (question-of name)
       (draft "work-asked"
         (object (field "work" name) (field "request" request) (field "questions" questions)) request))
@@ -216,14 +221,18 @@
   (define (save-intent! a data child)
     (define c (attempt-call a))
     (define spent (if child (spent->json (state-of (attempt-engine a) child)) '#()))
+    (define intent
+      (object (field "data" data) (field "locks" (list->vector (attempt-locks a))) (optional "child" child)
+        (if (equal? spent '#()) '() (field "child-spent" spent))))
     (unless
       (save-when-patiently! (attempt-store a) (attempt-session a)
         (lambda (s)
-          (and (open-in s c) (not (state-cancelled? s))
-               (list (draft "tool-started"
-                       (object (field "call" (attempt-id a)) (field "data" data)
-                         (field "locks" (list->vector (attempt-locks a))) (optional "child" child)
-                         (if (equal? spent '#()) '() (field "child-spent" spent)) (said-first s a)))))))
+          (define work (and (begun-call? c) (work-of s a)))
+          (cond
+            [work (list (draft "work-started" (object (field "work" (work-name work)) intent)))]
+            [(and (open-in s c) (not (state-cancelled? s)))
+             (list (draft "tool-started" (object (field "call" (attempt-id a)) intent (said-first s a))))]
+            [else #f])))
       (end-here))
     (when child (attempt-child-set! a (cons child spent)))
     (attempt-intent-set! a (list data)))
@@ -287,7 +296,7 @@
 
   ;; What a tool registers while it runs goes where the tool itself is.
   (define (at-home tool thunk)
-    (if (agent-tool-home tool) (call-with-registry (agent-tool-home tool) thunk) (thunk)))
+    (if (agent-tool-home tool) (call-as-plugin (agent-tool-home tool) thunk) (thunk)))
 
   (define (checked a result)
     (unless (or (outcome? result) (eq? result 'not-started))
@@ -318,7 +327,8 @@
     (let ([outcome (settle a call)])
       (cond
         [(outcome? outcome) outcome]
-        [(work-of (attempt-state a) a) (unknown "Nothing is left of this work, and it is not known what became of it.")]
+        [(and (work-of (attempt-state a) a) (not (begun-call? (attempt-call a))))
+         (unknown "Nothing is left of this work, and it is not known what became of it.")]
         [(attempt-cancelled? a) (failed "This did not run.")]
         [else (start a call)])))
 
@@ -372,6 +382,11 @@
       (let ([outcome
              (cond
                [(eq? how 'settle) (settle-or-start a call)]
+               [(begun-call? c)
+                (cond
+                  [(not (attempt-tool a)) (not-run (format "There is no tool named ~s." name))]
+                  [(not (file-directory? (state-folder state))) (not-run (missing-folder state))]
+                  [else (start a call)])]
                [(and told (json-ref told "client") (not (member told (offered))))
                 (not-run "This tool changed after you were last told about it. Read its new description first.")]
                [(not (attempt-tool a)) (not-run (format "There is no tool named ~s." name))]
@@ -382,11 +397,13 @@
                   (format "You may not use ~a here. You may use: ~{~a~^, ~}." name
                     (map (lambda (t) (json-ref t "name")) (offered))))]
                [(not (file-directory? (state-folder state)))
-                (not-run (format "The session's folder ~a is not there." (state-folder state)))]
+                (not-run (missing-folder state))]
                [(eq? how 'start) (start a call)]
                [else (check-then-start a registry call (state-setting state "unattended"))])])
         (note-heard! a)
         (and outcome (after-hooks engine registry call outcome)))))
+
+  (define (missing-folder state) (format "The session's folder ~a is not there." (state-folder state)))
 
   (define (note-heard! a)
     (define child (child-of a))
@@ -404,14 +421,19 @@
           (wait-store! store (lambda () (not (= version (session-version store child)))) 1000)
           (loop)))))
 
-  ;; A cancel can come before its tool has said what to end.
+  ;; A cancel can come before its tool has said what to end. Of work that no
+  ;; call began the state knows it first.
   (define (tell-tool-to-end a)
     (define state (attempt-state a))
-    (when (and (attempt-tool a) (agent-tool-cancel (attempt-tool a)) (attempt-intent a))
+    (define begun (let ([w (work-of state a)]) (and w (work-begun w))))
+    (define intent
+      (or (attempt-intent a)
+          (and begun (eq? (call-state-status (begun-call begun)) 'started) (list (call-state-data (begun-call begun))))))
+    (when (and (attempt-tool a) (agent-tool-cancel (attempt-tool a)) intent)
       (at-home (attempt-tool a)
         (lambda ()
           ((agent-tool-cancel (attempt-tool a)) (call-for a state (services-to-end (lambda () (own-folder a))))
-           (car (attempt-intent a)))))))
+           (car intent))))))
 
   (define (trouble? c) (and c (not (session-gone? c))))
 
@@ -420,10 +442,14 @@
     (make-under-way
       (lambda ()
         (attempt-stopped?-set! a #t)
-        (tell-tool-to-end a)
-        (when (work-of (attempt-state a) a) (start-thread (lambda () (give-up-work! a)) (lambda (c) (tell-trouble a c)))))
+        ;; Of what has not begun there is no tool to tell, and a stop must hold
+        ;; though Chai dies now.
+        (unless (and (begun-call? (attempt-call a)) (end-work! a (make-outcome 'cancelled "This was stopped before it began.") not-started?))
+          (tell-tool-to-end a)
+          (when (work-of (attempt-state a) a) (start-thread (lambda () (give-up-work! a)) (lambda (c) (tell-trouble a c))))))
       (lambda (why more) (to-background! a why more))
       (lambda () (attempt-stopped? a))))
+  (define (not-started? w) (eq? (call-state-status (begun-call (work-begun w))) 'allowed))
   (define (tell-trouble a c) (when (trouble? c) (report (attempt-id a) c)))
 
   (define not-ended "This was stopped. It did not end when it was told to, and may still be running.")
@@ -435,7 +461,8 @@
   ;; It can have gone to the background just before. False as finish-work!
   ;; says.
   (define (finish! a outcome)
-    (or (finish-call! (attempt-engine a) (attempt-session a) (attempt-call a) outcome (first-said a))
+    (or (and (not (begun-call? (attempt-call a)))
+             (finish-call! (attempt-engine a) (attempt-session a) (attempt-call a) outcome (first-said a)))
         (finish-work! a outcome)))
 
   ;; All of it is on a thread of its own.
@@ -461,33 +488,124 @@
             [else (report id x)]))
         (end-call! engine session id))))
 
+  ;; Whether nothing is done about the call for now, as its tool can return.
+  (define (left-call? engine session state c)
+    (and (eq? (call-state-status c) 'started) (not (state-cancelled? state))
+         (tool-can-return? (attempt-in engine session state c) state)))
+
   ;; Unless a thread is at it already. That one may have ended since STATE was
   ;; read, and the call's locks be another's by now.
   (define (start-call! engine session state c how)
     (define a (attempt-in engine session state c))
-    (when (begin-call! engine session (call-state-id c) (handle a))
+    (when (and (not (left-call? engine session state c)) (begin-call! engine session (call-state-id c) (handle a)))
       (if (as-it-was? engine session c)
           (run-attempt! a how)
           (end-call! engine session (call-state-id c)))))
 
-  ;; Of work that goes on and that no thread looks after yet.
+  ;; Of work that goes on and that no thread looks after yet. False when it is
+  ;; left as it is, since its tool can return.
   (define (go-on-with-work! engine session w)
+    (define state (state-of engine session))
+    (define a (attempt-at-work engine session state w))
+    (define (hold-locks!)
+      (for-each (lambda (key) (hold-lock! engine session (work-call w) key)) (attempt-locks a)))
+    (cond
+      [(tool-can-return? a state) (hold-locks!) #f]
+      [else
+       (when (begin-work! engine session (work-call w) (handle a))
+         (cond
+           [(work-of (attempt-state a) a)
+            (hold-locks!)
+            (run-attempt! a (if (and (work-begun w) (not-started? w)) 'start 'settle))]
+           ;; It came to its end since W was read.
+           [else (end-call! engine session (work-call w))]))
+       #t]))
+  (define (attempt-at-work engine session state w)
     (define store (engine-store engine))
-    (define there
-      (branch-at store session (stored-parent (result-of-call (storage store) session (work-call w) 0))))
-    (define c (find-call there (work-call w)))
-    ;; What a branch says is not all of a session's state.
-    (define a (new-attempt engine session (state-of engine session) c (tool-named (call-state-name c) (state-tools there))))
-    (for-each (lambda (key) (hold-lock! engine session (work-call w) key)) (attempt-locks a))
-    (when (begin-work! engine session (work-call w) (handle a)) (run-attempt! a 'settle)))
+    (define (of-a-call)
+      (let* ([there (branch-at store session (stored-parent (result-of-call (storage store) session (work-call w) 0)))]
+             [c (find-call there (work-call w))])
+        ;; What a branch says is not all of a session's state.
+        (new-attempt engine session state c (tool-named (call-state-name c) (state-tools there)))))
+    (define (of-none begun)
+      (let ([tool (find-tool (registry-of engine state) (work-tool w))])
+        (new-attempt engine session state (begun-call begun) (and tool (tool->json tool)))))
+    (cond [(work-begun w) => of-none] [else (of-a-call)]))
+
+  ;; Work that no call began: the TOOL is run with ARGUMENTS, and nobody waits
+  ;; for it. ORIGIN is as a record says it, and END is what the end does. What
+  ;; the user begins is his own doing; what a plugin begins is judged as a call
+  ;; would be. Gives its name; with the REQUEST of an earlier one, the name of
+  ;; that.
+  (define (begin-new-work! engine session tool arguments origin end request)
+    (define store (engine-store engine))
+    (define state (state-of engine session))
+    (define registry (registry-of engine state))
+    (define id (string-append "w" (random-id)))
+    (define found (find-tool registry tool))
+    (define (judged)
+      (define a (new-attempt engine session state (new-begun-call id tool arguments) (tool->json found)))
+      (define given (call-for a state (services-for a)))
+      (define (stopped?) #f)
+      (define changed (changed-by-hooks engine registry given stopped?))
+      (define verdict
+        (if (verdict? changed)
+            changed
+            (verdict-of engine registry (if changed (call-with-arguments given changed) given) stopped?)))
+      (case (verdict-kind verdict)
+        [(allow) (or changed arguments)]
+        [(deny) (refuse 'refused (verdict-text verdict))]
+        [else
+         (let ([why
+                (string-append (verdict-text verdict)
+                  (if (json-ref (verdict-details verdict) "rule") "" (format "\nThe session's mode is ~a." (state-setting (configured-state engine state) "mode"))))])
+           (engine-save! engine session #f
+             (draft "notice"
+               (object (field "level" "warning") (optional "from" (plugin-name-here))
+                 (field "text" (string-append "This was not begun, as it needs your approval and is no call that could wait for it: " why)))))
+           (refuse 'refused (string-append "this needs the user's approval: " why)))]))
+    (when (engine-problem engine) (refuse 'refused (engine-problem engine)))
+    (let* ([earlier (and request (stored-request (storage store) session request))]
+           [saved
+            (or earlier
+                (let ([arguments
+                       (cond
+                         [(not found) (refuse 'refused (format "there is no tool named ~s" tool))]
+                         [(equal? (json-ref origin "kind") "user") arguments]
+                         [else (judged)])])
+                  (stored-record (storage store) session
+                    (cdar
+                      (save-when-patiently! store session
+                        (lambda (s)
+                          (list
+                            (draft "work-begun"
+                              (object (field "work" (new-work-name s tool)) (field "call" id) (field "tool" tool) (field "arguments" arguments)
+                                (field "origin" origin) (field "end" end))
+                              request))))))))]
+           [name
+            (if (string=? (stored-type saved) "work-begun")
+                (json-ref (string->json (stored-body saved)) "work")
+                (refuse 'refused "this request was made for something else, and not for work" request))]
+           [w (find-work (state-of engine session) name)])
+      ;; The next engine goes on with it when this one is about to end.
+      (when (and w (eq? (engine-stage engine) 'running) (not (find-under-way engine session (work-call w))))
+        (go-on-with-work! engine session w))
+      name))
 
   ;; Has the work W end. Its tool is told before this returns, as a stop that
-  ;; was promised must outlive the engine.
+  ;; was promised must outlive the engine. False when it is left as it is, as
+  ;; nothing could tell its tool.
   (define (tell-work-to-end! engine session w)
-    (unless (find-under-way engine session (work-call w)) (go-on-with-work! engine session w))
-    (let ([entry (find-under-way engine session (work-call w))])
-      (when entry ((under-way-stop! entry)))
-      (touch! (engine-store engine) session)))
+    (cond
+      [(or (find-under-way engine session (work-call w)) (go-on-with-work! engine session w))
+       (let ([entry (find-under-way engine session (work-call w))])
+         (when entry ((under-way-stop! entry)))
+         (touch! (engine-store engine) session)
+         #t)]
+      [(and (work-begun w) (not-started? w))
+       ((under-way-stop! (handle (attempt-at-work engine session (state-of engine session) w))))
+       #t]
+      [else #f]))
 
   (define (saved-outcome engine session id)
     (let ([body (string->json (stored-body (result-of-call (storage (engine-store engine)) session id 0)))])
@@ -519,7 +637,7 @@
          (let ([b
                 (new-attempt engine session s c
                   (or (tool-named name (state-tools s)) (tool-named name (offered-tools engine session s))))])
-           (if (begin-call! engine session id (handle b))
+           (if (and (not (left-call? engine session s c)) (begin-call! engine session id (handle b)))
                (dynamic-wind
                  void
                  (lambda ()
@@ -645,7 +763,9 @@
   ;; The user is told what the model may not be told where it is now, and what
   ;; only he can look into. False when the session that did the work has gone on
   ;; since its tool ended: a message had come that is to be answered too.
-  (define (finish-work! a outcome)
+  (define (finish-work! a outcome) (end-work! a outcome (lambda (w) #t)))
+  ;; #f also when it is not work that is TO-END? any more.
+  (define (end-work! a outcome to-end?)
     (define engine (attempt-engine a))
     (define session (attempt-session a))
     (define id (attempt-id a))
@@ -670,7 +790,7 @@
           (cond
             [(eq? kind 'unknown)
              (list (work-notice name "warning" (format "It is not known what became of ~a." name) #f))]
-            [(not (member name (state-shown s)))
+            [(and (not (work-begun w)) (not (member name (state-shown s))))
              (list (work-notice name "info"
                      (format "~a, which was started on another branch, has ended: ~a." name kind) #f))]
             [else '()])))
@@ -678,6 +798,7 @@
         (let* ([s (state-of engine session)] [w (work-of-call s id)])
           (cond
             [(not w) #t]
+            [(not (to-end? w)) #f]
             [(save-while-patiently! (engine-store engine) session (state-n s) (drafts s w) heard-all?)
              (let-go! engine session id)
              (wake-session! engine session)

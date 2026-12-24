@@ -7,7 +7,7 @@
   (import (chezscheme) (json) (chai engine json) (chai engine errors) (chai engine system)
     (chai engine files) (chai engine state) (chai engine next-step) (chai engine storage)
     (chai engine store) (chai engine tree) (chai engine registry) (chai engine core)
-    (only (chai engine sessions) turn-ending post-message! finished?) (chai engine works) (chai engine status))
+    (only (chai engine sessions) turn-ending post-message! finished? work-session) (chai engine works) (chai engine status))
 
   ;; REQUEST is a client's id for what it asks, or #f. What is asked again
   ;; with the same one is not done again, and is answered as it was.
@@ -40,14 +40,8 @@
 
   (define (create! engine session folder settings environment)
     (unless (stored-session-exists? (from engine) session)
-      (let* ([folder (plain-path folder)] [registry (registry-at engine folder)])
-        (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
-        (save! (engine-store engine) session 0
-          (append
-            (list
-              (draft "created"
-                (object (field "folder" folder) (field "environment" (without-keys registry environment)))))
-            (if (null? settings) '() (list (draft "settings" (chosen (settings-to-save registry settings #f))))))))
+      (save! (engine-store engine) session 0
+        (map (lambda (record) (draft (car record) (cdr record))) (session-beginning engine folder settings environment)))
       (void)))
 
   ;; A turn that has ended can still have its last hooks to run.
@@ -155,6 +149,39 @@
           (with "body" (with "settings" (changed settings mode) (json-ref r "body")) r)))
     (map change-record records))
 
+  ;; What ends the work of imported records, and the calls that had begun there.
+  ;; Work that no call began would else run with nobody asked. No tool is asked
+  ;; what became of the rest, as it acts on what it saved, and that was written
+  ;; on another machine and perhaps by somebody else.
+  (define (ends-of-what-began state)
+    (define lost "This was imported, and it is not known what became of it.")
+    (define (parts text) (field "parts" (vector (object (field "type" "text") (field "text" text)))))
+    (define (ended c outcome text)
+      (draft "tool-result"
+        (object (field "call" (call-state-id c)) (field "name" (call-state-name c)) (field "outcome" outcome) (parts text))))
+    ;; What a call made ends before it does.
+    (define (ends-of c)
+      (append (apply append (map ends-of (nested-calls state (call-state-id c))))
+        (list
+          (if (eq? (call-state-status c) 'started)
+              (ended c "unknown" lost)
+              (ended c "not-run" "This was imported, and the call that made it has ended.")))))
+    (define (ends-within c)
+      (if (eq? (call-state-status c) 'started)
+          (ends-of c)
+          (apply append (map ends-within (nested-calls state (call-state-id c))))))
+    (define (ends-of-work w)
+      (define begun (work-begun w))
+      (define (end outcome text) (draft "work-ended" (object (field "work" (work-name w)) (field "outcome" outcome) (parts text))))
+      (if (and begun (not (eq? (call-state-status (begun-call begun)) 'started)))
+          (list (end "cancelled" "This had not begun when it was exported, and does not begin here."))
+          (list (end "unknown" lost)
+            (draft "notice"
+              (object (field "text" (format "It is not known what became of ~a." (work-name w))) (field "level" "warning")
+                (field "work" (work-name w)))))))
+    (append (apply append (map ends-within (remp call-state-by (open-calls state))))
+      (apply append (map ends-of-work (state-works state)))))
+
   ;; As export gives them. A turn that they leave open waits for the user. A
   ;; parent must come first, as whoever follows them back would never end.
   (define (import! engine session records)
@@ -178,8 +205,9 @@
       (and (idle? state) (null? (state-allowed state)) (null? (state-questions state)) (not (state-parent state))))
     (unless (and (pair? records) (for-all record? records) (in-order?)) (refuse 'refused "these are not the records of a session"))
     (import-session! (engine-store engine) session (without-permissions engine records)
-      (lambda (state) (if (as-it-was? state) '() (list (draft "resumed" (object (field "after" "import")))))))
-    (go-on-with-works! engine session)
+      (lambda (state)
+        (append (ends-of-what-began state)
+          (if (as-it-was? state) '() (list (draft "resumed" (object (field "after" "import"))))))))
     (wake-session! engine session))
 
   (define (fork! engine session at to)
@@ -265,6 +293,7 @@
           (wrong "nothing to answer" id)))
     (define body (asked-body asked))
     (define stop? (equal? (get "value") "stop"))
+    (define origin (or (get "origin") user-origin))
     (define (check-scope)
       (case (or (get "scope") "once")
         [("once") (void)]
@@ -274,11 +303,14 @@
     ;; Before it is saved, as one that cannot be acted on was not given.
     (define (hear-hooks)
       (define question (object (field "id" id) body))
+      (define answer (replace-fields given (field "origin" origin)))
       (through-hooks engine (registry-of engine state) 'answer (lambda () #f) #f
-        (lambda (value) (list (view-of engine session state) question given)) verdict?
+        (lambda (value) (list (view-of engine session state) question answer)) verdict?
         (lambda (said hook value next)
           (if (eq? (verdict-kind said) 'deny) (refuse 'refused (verdict-text said)) (next value)))
         (lambda (trouble hook value next) (refuse 'refused trouble))))
+    (define (said-meanwhile?)
+      (let ([said (assoc id (state-answers (state-of engine session)))]) (and said (equal? (json-ref (cdr said) "value") (get "value")))))
     (define (check-answers)
       (for-each
         (lambda (question)
@@ -296,16 +328,19 @@
        (when (and stop? (not (asked-call asked))) (wrong "there is no turn to stop"))
        (check-scope)])
     (hear-hooks)
-    (save-one! engine session "answer"
-      (object (field "request" id) (optional "value" (get "value")) (optional "scope" (get "scope"))
-        (optional "words" (get "words")) (optional "answers" (get "answers"))
-        (if (equal? (get "scope") "session")
-            (field "allowed"
-              (filter (lambda (f) (member (car f) '("action" "resources" "patterns"))) body))
-            '())
-        (if stop? (field "messages" (ids-of (state-pending state))) '())
-        (field "origin" (or (get "origin") user-origin)))
-      request))
+    ;; A plugin that hears this answer can give the same to all that ask the
+    ;; same, and so to this question before it is saved here.
+    (guard (c [(and (session-error? c) (eq? (session-error-kind c) 'out-of-date) (get "value") (said-meanwhile?)) #f])
+      (save-one! engine session "answer"
+        (object (field "request" id) (optional "value" (get "value")) (optional "scope" (get "scope"))
+          (optional "words" (get "words")) (optional "answers" (get "answers"))
+          (if (equal? (get "scope") "session")
+              (field "allowed"
+                (filter (lambda (f) (member (car f) '("action" "resources" "patterns"))) body))
+              '())
+          (if stop? (field "messages" (ids-of (state-pending state))) '())
+          (field "origin" origin))
+        request)))
 
   ;; Of a user, or of the agent whose work it is: ORIGIN says. A question that
   ;; the work has for that agent is answered with it.
@@ -315,7 +350,7 @@
     (once engine sent-to request (lambda () (message-now! engine session name text origin request))))
   (define (message-now! engine session name text origin request)
     (define w (or (find-work (state-of engine session) name) (no-such-work name)))
-    (define child (or (work-child w) (refuse 'out-of-date "this work takes no messages" name)))
+    (define child (or (work-session engine session w) (refuse 'out-of-date "this work takes no messages" name)))
     (define question
       (find (lambda (r) (equal? (json-ref (asked-body r) "to") "parent")) (state-requests (state-of engine child))))
     (if question
@@ -371,7 +406,7 @@
       (let ([since (left-since store session (state-end s) (place-id place))])
         (exists
           (lambda (i)
-            (and (> (item-n i) since) (memq (item-kind i) '(user command news reply result left))))
+            (and (> (item-n i) since) (memq (item-kind i) '(user news reply result left))))
           (state-items s))))
     (define (moved s)
       (draft "moved"

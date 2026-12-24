@@ -3,8 +3,11 @@
   (export work-tool)
   (import (chezscheme) (chai plugin))
 
+  ;; What only the user is shown is not the model's to know of.
+  (define (of-user? w) (equal? (json-ref w "end") "shown"))
+
   (define (listed session)
-    (let ([works (session-works session)])
+    (let ([works (remp of-user? (session-works session))])
       (if (null? works)
           "Nothing goes on."
           (apply string-append "These go on:"
@@ -36,6 +39,8 @@
     (define from (or (call-argument call "from") 0))
     (cond
       [(not (or (not name) (string? name))) (failed "work must be a name")]
+      [(exists (lambda (w) (and (of-user? w) (equal? (json-ref w "work") name))) (session-works session))
+       (failed (format "~a is not yours." name))]
       [(equal? action "list") (done (listed session))]
       [(equal? action "wait")
        (if (or (not seconds) (and (real? seconds) (> seconds 0)))

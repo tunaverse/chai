@@ -1,7 +1,7 @@
 ;;; What a plugin can change, hear of and have done.
 (import (chezscheme) (test) (support) (scripted) (json) (ai) (chai engine) (chai plugin)
   (only (ai format) request-messages request-max-output) (only (chai engine system) pause! path-join)
-  (only (chai engine core) engine-registry) (only (chai engine registry) registered-tools agent-tool-name))
+  (only (chai engine core) engine-registry) (only (chai engine registry) registered-tools agent-tool-name run-plugin!))
 
 (define-syntax with-script
   (syntax-rules ()
@@ -110,11 +110,16 @@
     (check-equal? "{\"colour\":\"something else\",\"days\":[\"Mon\",\"Tue\"]}" (caddr (car (results engine s))))))
 
 (define long (make-string 3000 #\a))
+(define (get-symbol alist name) (cdr (assq name alist)))
+(define (last-id asked) (get-symbol (car (reverse (get-symbol asked 'items))) 'id))
 (test "a hook gives a summary itself, or refuses it"
   (for-each
     (lambda (said reason shown)
       (with-script (script engine s) `(("one" ,long) ("two" ,long) ("three" "third"))
-        ((hook 'summary "own" (lambda (session kind text) (check-equal? 'compaction kind) said)))
+        ((hook 'summary "own"
+           (lambda (session asked)
+             (check-equal? 'compaction (get-symbol asked 'why))
+             (if (string? said) (list (cons 'kept (last-id asked)) (cons 'text said)) said))))
         (say engine s "one" "two" "three")
         (forget-requests! script)
         (compact! engine s)
@@ -127,11 +132,56 @@
     '("Summary of the conversation so far:\nIn short." "one")))
 
 (test "a hook gives the summary of a branch that is left"
-  (with-script (script engine s) '() ((hook 'summary "own" (lambda (session kind text) (format "~a!" kind))))
+  (with-script (script engine s) '() ((hook 'summary "own" (lambda (session asked) `((text . ,(format "~a!" (get-symbol asked 'why)))))))
     (say engine s "one" "two")
     (move! engine s (said-id engine s "two") '((summary . #t)))
     (wait engine s)
     (check-equal? "branch!" (get (last-body engine s "moved") "summary"))))
+
+(test "a hook of summaries gets what is to be summarised, and says what to ask and what to keep"
+  (let ([got '()])
+    (with-script (script engine s) `(("one" ,long) ("two" ,long) ("three" "third"))
+      ((hook 'summary "own"
+         (lambda (session asked)
+           (set! got (cons asked got))
+           (list (cons 'kept (last-id asked)) (list 'ask "You summarise." "What was it?")))))
+      (say engine s "one" "two" "three")
+      (forget-requests! script)
+      (compact! engine s "Names.")
+      (wait engine s)
+      (check-equal? '("What was it?") (shown (car (script-requests script))))
+      (let ([asked (car got)])
+        (check-equal? '("Names." #f) (map (lambda (name) (get-symbol asked name)) '(words earlier)))
+        (check-equal? '(user reply user reply user reply) (map (lambda (i) (get-symbol i 'kind)) (get-symbol asked 'items)))
+        (check-equal? '("one" "two" "three") (filter string? (map (lambda (i) (shown-item (get-symbol i 'message))) (get-symbol asked 'items)))))
+      (say engine s "four")
+      (check-equal? '("Summary of the conversation so far:\nSUMMARY" (reply "third") "four") (last-shown script))
+      (compact! engine s)
+      (wait engine s)
+      (check-equal? "SUMMARY" (get-symbol (car got) 'earlier)))))
+
+(test "of the hooks of a summary the last that has a say counts, and one that says nonsense is told of and passed over"
+  (define (says text) (lambda (session asked) (list (cons 'kept (last-id asked)) (cons 'text text))))
+  (for-each
+    (lambda (later expected)
+      (with-script (script engine s) `(("one" ,long) ("two" ,long) ("three" "third")) ((hook 'summary "first" (says "First.")) (hook 'summary "later" later))
+        (say engine s "one" "two" "three")
+        (compact! engine s)
+        (wait engine s)
+        (check-equal? (list expected (if (string=? expected "First.") 1 0)) (list (get (last-body engine s "context-opened") "summary") (length (notices engine s))))))
+    (list (says "Later.") (lambda (session asked) `((kept . "none") (text . "x"))) (lambda (session asked) '((text . "nothing kept")))
+      (lambda (session asked) `((kept . ,(get-symbol (car (get-symbol asked 'items)) 'id)) (text . "all kept"))))
+    '("Later." "First." "First." "First.")))
+
+(test "without a plugin that summarises, what asks for a summary fails and says so"
+  (let ([script (make-script `(("one" ,long) ("two" ,long)))])
+    (call-with-test-engine (lambda () (register-provider! "scripted" (script-provider script)) (set-default-settings! '((provider . "scripted") (model . "m1"))))
+      (lambda (engine s)
+        (say engine s "one" "two")
+        (compact! engine s)
+        (wait engine s)
+        (check-equal? '("failed" "no plugin says how to summarise")
+          (map (lambda (name) (get (last-body engine s "turn-ended") name)) '("reason" "message")))))))
 
 (test "a hook has a turn go on"
   (let ([left 2])
@@ -140,7 +190,21 @@
       (say engine s "a")
       (check-equal? '("a" (reply "ok a") "Look again." (reply "ok Look again.") "Look again.") (last-shown script))
       (check-equal? 1 (count-of "turn-ended" engine s))
-      (check-equal? "plugin" (get (last-body engine s "user-message") "origin" "kind")))))
+      (check-equal? '(("kind" . "plugin") ("name" . "init.ss")) (get (last-body engine s "user-message") "origin")))))
+
+(test "a plugin's message says which plugin sent it, or the session or the schedule that it is for"
+  (define (sends name . options)
+    (lambda ()
+      (run-plugin! name #f #f (lambda () (register-tool! (make-agent-tool name "" '() (lambda (call) (send-message! (call-session call) "x" options) (done "x"))))))))
+  (with-script (script engine s) '(("go" ((call "plain") (call "timed") (call "nightly") (call "other") (call "nameless") (call "false"))) ("x" "ok"))
+    ((sends "plain") (sends "timed" '(origin . schedule)) (sends "nightly" '(origin (kind . schedule) (name . "nightly")))
+     (sends "other" '(origin (kind . session) (name . "t"))) (sends "nameless" '(origin . session)) (sends "false" '(origin . user)))
+    (say engine s "go")
+    (check-equal? '("done" "done" "done" "done" "failed" "failed") (sort string<? (outcomes engine s)))
+    (check-equal? '("plugin plain" "schedule #f" "schedule nightly" "session t")
+      (sort string<?
+        (map (lambda (b) (format "~a ~a" (get b "origin" "kind") (get b "origin" "name")))
+          (filter (lambda (b) (not (equal? (get b "origin" "kind") "user"))) (bodies engine s "user-message")))))))
 
 (test "a hook has a failed request tried again, on another model for the rest of the turn"
   (with-script (script engine s) '(("go" ((tries ((fail quota "no money" #f)) ((call "echo")))) "end"))

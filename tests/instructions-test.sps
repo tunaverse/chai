@@ -1,5 +1,5 @@
 (import (chezscheme) (test) (support) (scripted) (chai engine) (only (chai engine system) path-join ensure-folder!)
-  (chai instructions))
+  (chai prompt) (chai skills) (chai context-files))
 
 (define (put! path text)
   (ensure-folder! (path-parent path))
@@ -12,9 +12,9 @@
     (scripted-plugins (make-script '())
       (lambda () (register-prompt-section! "identity" identity))
       (lambda () (register-prompt-section! "environment" surroundings))
-      (lambda () (register-prompt-section! "context-files" (context-files settings)))
+      (lambda () (add-context-files! settings))
       (lambda ()
-        (register-prompt-section! "skills" (skills-list (list (path-join settings "skills")) (lambda (folder) (list folder))))))
+        (add-skills! (list (path-join settings "skills")) (lambda (folder) (list folder)))))
     (lambda (engine)
       (let ([s (create-session! engine project (if (null? agent) '() `((agent . ((name . "a") ,@agent)))))])
         (say engine s "x")

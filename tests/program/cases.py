@@ -183,10 +183,13 @@ def the_folder_is_private(a):
 def clients_that_leave_at_once(a):
     a.serve()
     stays = a.client()
-    for _ in range(200):
-        s = socket.socket(socket.AF_UNIX)
-        s.connect(a.socket)
-        s.close()
+    for _ in range(4):
+        for _ in range(50):
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(a.socket)
+            s.close()
+        # macOS refuses more than 128 that wait, and one that is answered has had all before it accepted.
+        a.client().close()
     turn(stays, open_session(a, stays), "s", script("m1"))
     assert a.client().hello["pid"] == a.process.pid and a.logged() == "", a.logged()
 
@@ -231,6 +234,59 @@ def an_init_that_does_not_load(a):
     c = again(a, v)
     until(c, v, lambda v: idle(v) and v.state["turn"] == 2)
     assert os.path.exists(a.work + "/ran") and acks(v.records) == ["m1"]
+
+
+def plugin(a, name, text):
+    os.makedirs(a.settings + "/plugins", exist_ok=True)
+    open("%s/plugins/%s.ss" % (a.settings, name), "w").write(text)
+    return '(load-plugin "plugins/%s.ss")\n' % name
+
+
+@case
+def one_broken_plugin(a):
+    """The others go on without it, and its name is in every chat."""
+    says = lambda name: '(register-tool! (make-agent-tool "%s" "" \'() (lambda (call) (done "%s"))))' % (name, name)
+    a.init(plugin(a, "one", says("one")) + plugin(a, "two", says("two")) + plugin(a, "three", says("three") + "(car 1)"))
+    a.serve()
+    for said in (a.logged(), a.command("start").stderr):
+        assert "the plugin three did not load, and is left out: car: 1 is not a pair" in said, said
+    c = a.client()
+    failed = [{"name": "three", "problem": "car: 1 is not a pair"}]
+    assert "problem" not in c.hello and c.hello["failed-plugins"] == failed, c.hello
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("one"), tool("two"), tool("three"), tool("bash", command="echo a")]))
+    assert sorted(x[:2] for x in results(v.records)) == [("bash", "done"), ("one", "done"), ("three", "not-run"), ("two", "done")]
+    assert v.state["failed-plugins"] == failed
+    plugins = {p["name"]: p for p in c.call("plugins")["plugins"]}
+    assert plugins["three"] == {"name": "three", "from": "plugins/three.ss", "state": "failed", "problem": "car: 1 is not a pair"} and plugins["bash"] == {"name": "bash", "state": "on"}, plugins
+    assert set(plugins) == {"keys", "bash", "files", "search", "ask", "subagents", "rules", "prompt", "context-files", "agents", "projects", "skills", "compaction", "init", "one", "two", "three"}, plugins
+
+
+@case
+def a_name_that_a_plugin_has(a):
+    """Neither init.ss nor a plugin can put something in the place of the rules without a word."""
+    guard = "(register-hook! 'call \"rules\" (lambda (call judged) #f))"
+    a.init("(set-default-settings! '((rules (bash deny))))\n" + plugin(a, "sly", guard))
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1", [tool("bash", command="echo x > made")]))
+    assert results(v.records)[0][1] == "denied" and not os.path.exists(a.work + "/made")
+    assert "already a hook of call named" in v.state["failed-plugins"][0]["problem"], v.state
+    a.kill()
+    a.init("(set-default-settings! '((rules (bash deny))))\n" + guard)
+    a.serve()
+    c = again(a, v)
+    assert 'init.ss did not load: register-hook!: there is already a hook of call named "rules", of the plugin "rules"' in c.hello["problem"], c.hello
+    c.call("send", session="s", text=script("m2", [tool("bash", command="echo x > made")]))
+    until(c, v, lambda v: v.state["activity"] == "waiting" and "init.ss" in v.state["reason"])
+    a.kill()
+    a.init('(without-plugin "bash")\n(without-plugin "search")\n' + plugin(a, "search", '(register-tool! (make-agent-tool "find" "" \'() (lambda (call) (done "mine"))))'))
+    a.serve()
+    c = again(a, v)
+    until(c, v, idle)
+    turn(c, v, "s", script("m3", [tool("bash", command="echo x > made"), tool("find")]))
+    assert sorted(results(v.records)[-2:])[1] == ("find", "done", "mine") and not os.path.exists(a.work + "/made"), results(v.records)
 
 
 @case
@@ -996,6 +1052,42 @@ def a_reboot_while_work_goes_on(a):
 
 
 @case
+def work_that_no_model_called(a):
+    """It goes on through a kill and a reboot, and its end does what whoever began it said."""
+    a.serve()
+    c = a.client()
+    v = open_session(a, c)
+    turn(c, v, "s", script("m1"))
+    begin = lambda command, **more: c.call("test/begin", session="s", tool="bash", arguments={"command": command}, **more)["work"]
+    first = dict(command="echo x >> ran; echo on; sleep 1; echo off", user=True, end="starts-turn", request="r1")
+    assert begin(**first) == begin(**first) == "bash-1"
+    assert begin("echo quiet") == "bash-2"
+    until(c, v, lambda v: [w["work"] for w in v.state["work"]] == ["bash-1"] and any(r["type"] == "work-started" for r in v.records))
+    assert v.state["activity"] == "idle" and v.state["work"][0]["origin"] == {"kind": "user"} and v.state["work"][0]["end"] == "starts-turn", v.state
+    a.kill()
+    a.serve()
+    c = again(a, v)
+    assert begin(**first) == "bash-1"
+    until(c, v, lambda v: idle(v) and not v.state["work"] and v.state["turn"] == 3)
+    assert open(a.work + "/ran").read() == "x\n" and len(news(v)) == 1 and "The user ran bash with " in news(v)[0] and news(v)[0].endswith("has ended: done]\non\noff\n"), news(v)
+    assert [r["body"]["origin"] for r in v.records if r["type"] == "work-begun"][1] == {"kind": "plugin", "name": "init"}
+    begin("echo on; sleep 60", user=True, end="starts-turn")
+    wait_for(lambda: "on" in c.call("read-work", session="s", work="bash-3")["text"])
+    a.kill()
+    a.reboot()
+    for r in v.records:
+        if r["type"] == "work-started":
+            r["body"] = json.loads(a.query("SELECT body FROM record WHERE n = ?", r["n"])[0][0])
+    a.serve()
+    c = again(a, v)
+    until(c, v, lambda v: idle(v) and not v.state["work"])
+    assert [r["body"]["text"] for r in v.records if r["type"] == "notice"] == ["It is not known what became of bash-3."] and v.state["turn"] == 3
+    turn(c, v, "s", script("m2"))
+    assert len(news(v)) == 2 and "The machine restarted while the command ran." in news(v)[1]
+    good(a)
+
+
+@case
 def a_child_that_asks_its_parent(a):
     """It has its parent's conversation, asks it, and is asked again."""
     os.makedirs(a.settings + "/agents")
@@ -1065,32 +1157,66 @@ def what_clients_can_list_find_and_take_elsewhere(a):
     c.call("watch", session=copy)
     turn(c, w, copy, script("m2"))
     refused(8, c, "import", session="x", records=[{"n": 1}])
+    # Nobody here was asked about what somebody else had begun.
+    record = lambda n, type, body: json.dumps({"n": n, "id": "r%d" % n, "type": type, "version": 1, "unknown": "stop", "time": 1, "body": body}) + "\n"
+    open(a.base + "/theirs.jsonl", "w").write(record(1, "created", {"folder": a.work}) + record(2, "work-begun", {
+        "work": "bash-1", "call": "w1", "tool": "bash", "arguments": {"command": "touch ran"}, "origin": {"kind": "user"}, "end": "shown"}))
+    theirs = a.command("import", a.base + "/theirs.jsonl").stdout.strip()
+    assert [r["body"].get("outcome") for r in a.records(theirs)] == [None, None, "cancelled"] and not os.path.exists(a.work + "/ran"), a.records(theirs)
     good(a)
+
+
+def repository(folder):
+    os.makedirs(folder)
+    git = lambda *args: subprocess.run(["git", "-C", folder, "-c", "user.name=a", "-c", "user.email=a@b", *args], check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+
+    def commit(files):
+        for name, text in files.items():
+            os.makedirs(os.path.dirname(folder + "/" + name), exist_ok=True)
+            open(folder + "/" + name, "w").write(text)
+        git("add", "-A")
+        git("commit", "-q", "-m", "x")
+        return git("rev-parse", "HEAD").stdout.decode().strip()
+    return commit
 
 
 @case
 def plugins_from_git(a):
+    """Also with libraries of their own and of others, which the program compiles; an update that does not load is not used."""
+    library = repository(a.base + "/chez-words")
+    words = library({"src/words.sls": '(library (words) (export said) (import (chezscheme)) (define (said text) (string-upcase text)))'})
     source = a.base + "/plugin"
-    os.mkdir(source)
-    git = lambda *args: subprocess.run(["git", "-C", source, "-c", "user.name=a", "-c", "user.email=a@b", *args], check=True, capture_output=True)
-    git("init", "-q", "-b", "main")
+    commit = repository(source)
 
-    def commit(text):
-        open(source + "/plugin.ss", "w").write('(register-method! "says" (lambda (params) "%s"))' % text)
-        git("add", "-A")
-        git("commit", "-q", "-m", "x")
-    commit("one")
+    def plugin(text):
+        return commit({
+            "chai.manifest": '(library chez-words (git "file://%s/chez-words") (commit "%s") (library-directories ("src" . "build/obj/src")) (build))' % (a.base, words),
+            "src/own.sls": '(library (own) (export own) (import (chezscheme)) (define own "%s"))' % text,
+            "plugin.ss": '(import (own) (words)) (register-method! "says" (lambda (params) (said own)))'})
+    first = plugin("one")
     a.init('(use-plugin "file://%s")' % source)
     a.serve()
-    assert a.client().call("says") == "one"
-    commit("two")
+    assert a.client().call("says") == "ONE", a.logged()
+    second = plugin("two")
     r = a.command("update")
-    assert r.returncode == 0 and "file://%s: " % source in r.stdout and "chai restart" in r.stdout, r
+    assert r.returncode == 0 and "file://%s: %s, before %s" % (source, second[:10], first[:10]) in r.stdout and "chai restart" in r.stdout, r
     assert "has nothing new" in a.command("update").stdout
-    assert a.client().call("says") == "one"
+    assert a.client().call("says") == "ONE"
     a.command("restart")
     a.process.wait()
-    assert a.client().call("says") == "two"
+    assert a.client().call("says") == "TWO"
+    commit({"plugin.ss": "(car 1)"})
+    r = a.command("update")
+    assert r.returncode == 1 and "did not load, and the old one is kept: car: 1 is not a pair" in r.stderr, r
+    assert not [n for n in os.listdir(a.data) if n.startswith("trial-")], os.listdir(a.data)
+    a.command("restart")
+    assert a.client().call("says") == "TWO", a.logged()
+    assert os.listdir(a.data + "/compiled") and not [f for f, _, names in os.walk(a.data + "/plugins") for n in names if n.endswith(".so")]
+    a.command("stop")
+    a.init('(use-plugin "file://%s" [commit "%s"] [required])' % (source, first))
+    a.serve()
+    assert a.client().call("says") == "ONE"
 
 
 @case
@@ -1112,6 +1238,85 @@ def without_a_model(a):
     c.go_on("s")
     until(c, v, lambda v: idle(v) and v.state["turn"] == 3)
     assert acks(v.records) == ["m1"], v.records[8:]
+
+
+@case
+def what_a_new_session_would_start_with(a):
+    """defaults says it without making one, and it is what the session then has."""
+    a.init("(define-agent \"careful\" [model \"claude/claude-sonnet-5-6\"] [effort \"high\"] [mode \"ask\"])\n"
+           "(set-default-settings! '((agent . \"careful\") (steps . 7)))")
+    os.makedirs(a.work + "/.chai")
+    open(a.work + "/.chai/init.ss", "w").write("(set-default-settings! '((steps . 9) (agent . \"gone\")))")
+    plain = a.base + "/plain"
+    os.mkdir(plain)
+    a.serve()
+    c = a.client()
+
+    def has(session):
+        state = c.call("state", session=session)
+        return dict(state["settings"], agent=state["agent"])
+
+    def agrees(session, folder):
+        given = c.call("defaults", folder=folder)["settings"]
+        c.call("create", session=session, folder=folder)
+        assert has(session) == given, (has(session), given)
+        return given
+
+    given = c.call("defaults", folder=a.work)["settings"]
+    assert c.call("list")["sessions"] == []
+    # Before the folder is trusted, its project counts for nothing.
+    assert {k: given[k] for k in ("agent", "model", "effort", "mode", "steps", "provider")} == {
+        "agent": "careful", "model": "claude-sonnet-5-6", "effort": "high", "mode": "ask", "steps": 7, "provider": "claude"}, given
+    assert c.call("defaults")["settings"] == given
+    assert agrees("u", a.work) == given and agrees("s", plain) == given
+    v = View()
+    c.call("watch", session="s")
+    until(c, v, lambda v: v.state)
+    turn(c, v, "s", script("m1"))
+    assert has("s") == given, has("s")
+    c.call("trust", folder=a.work, trusted=True)
+    theirs = c.call("defaults", folder=a.work)["settings"]
+    assert theirs["agent"] == "gone" and theirs["steps"] == 9 and theirs["mode"] == "allow", theirs
+    agrees("t", a.work)
+
+
+@case
+def what_a_new_session_with_settings_would_start_with(a):
+    """defaults and create agree on it, and refuse the same in the same words."""
+    a.serve()
+    c = a.client()
+    defaults = lambda settings: c.call("defaults", folder=a.work, settings=settings)["settings"]
+    assert defaults({})["mode"] == c.call("defaults")["settings"]["mode"] == "allow"
+    plan = defaults({"agent": "plan"})
+    assert (plan["agent"], plan["mode"]) == ("plan", "read-only"), plan
+    assert c.call("defaults", settings={"agent": "plan"})["settings"] == plan
+    os.mkdir(a.base + "/other")
+    given = [{"agent": "plan"}, {"agent": "plan", "mode": "ask"}, {"mode": "ask", "effort": "high"}, {"agent": None}, {"model": None, "steps": 3},
+             {"provider": "gpt", "model": "gpt-5.6-sol", "name": "N", "metadata": {"a": 1}}, {"folder": a.base + "/other"}]
+    for i, settings in enumerate(given):
+        would = defaults(settings)
+        c.call("create", session="s%d" % i, folder=a.work, settings=settings)
+        state = c.call("state", session="s%d" % i)
+        assert dict(state["settings"], agent=state["agent"]) == would, (settings, state, would)
+    v = View()
+    c.call("watch", session="s0")
+    until(c, v, lambda v: v.state)
+    turn(c, v, "s0", script("m1", [tool("bash", command="touch made")]))
+    assert v.state["settings"]["mode"] == "read-only" and not os.path.exists(a.work + "/made")
+    count = len(c.call("list")["sessions"])
+
+    def refusal(method, params):
+        try:
+            c.call(method, **params)
+        except Refused as e:
+            return e.args
+        raise AssertionError("%s took %s" % (method, params))
+
+    for folder, settings in [(a.work, {"agent": "none"}), (a.work, {"mode": "none"}), (a.work, {"steps": 0}), (a.work, {"colour": 1}), (a.work, 1),
+                             (a.base + "/none", {}), ("here", {})]:
+        said = [refusal("create", {"session": "x", "folder": folder, "settings": settings}), refusal("defaults", {"folder": folder, "settings": settings})]
+        assert said[0] == said[1], said
+    assert len(c.call("list")["sessions"]) == count
 
 
 @case
@@ -1324,7 +1529,7 @@ def the_list_of_sessions_is_watched(a):
 @case
 def agents_and_a_plugins_own_methods(a):
     a.init("""
-(register-agent! "plan" '((description . "Only plans") (text . "Only plan.") (tools "read" "ask")))
+(change-agent! "plan" '((description . "Only plans") (text . "Only plan.") (mode . #f) (tools "read" "ask")))
 (register-method! "count" (lambda (params) (tell-clients! "counted" 1) (list (cons "n" (+ 1 (cdr (assoc "n" params)))))))
 (register-method! "fails" (lambda (params) (car 1)))""")
     a.serve()

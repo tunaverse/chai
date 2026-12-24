@@ -12,7 +12,7 @@
     lock-for! unlock-for! hold-lock!
 
     registry-at registry-of registry-to-show
-    settings-to-save session-environment command-environment view-of run-hook through-hooks hook-trouble
+    settings-to-save with-configuration configured-state session-beginning new-session-settings session-environment command-environment view-of run-hook through-hooks hook-trouble
     announce! events-left? next-event event-heard! engine-tell-clients engine-tell-clients-set! hold-open! release!
     held-open?)
   (import (chezscheme) (only (process) environment-variables) (ai) (chai engine json)
@@ -69,7 +69,7 @@
         (lambda ()
           (guard (c [(not (session-gone? c)) (refuse 'refused (condition-text c))])
             (apply append (map (lambda (source) (source (plain-path folder))) (reverse (registered-sources all))))))))
-    (if (null? found) all (make-registry #f #f (append found (list all)) engine)))
+    (if (null? found) all (make-registry #f #f (append found (list all)) #f engine)))
   (define (registry-of engine state) (registry-at engine (state-folder state)))
   ;; For what only shows a session, which must not fail with it.
   (define (registry-to-show engine folder)
@@ -285,6 +285,52 @@
                [else value])))
          settings))
 
+  ;; STATE as it will be once its first request has taken the configuration. A
+  ;; default can name an agent that is not there: the session is made all the
+  ;; same, and the name is what there is to show.
+  (define (with-configuration registry state)
+    (let* ([configured (default-settings registry)] [agent (json-ref configured "agent")])
+      (define record
+        (object (field "layer" "configured")
+          (field "settings"
+            (settings-to-save registry
+              (if (and (string? agent) (not (find-agent registry agent))) (without-fields configured '("agent")) configured)
+              #f))))
+      (advance state (make-entry (+ (state-n state) 1) "" #f "settings" record 0) #f)))
+
+  ;; For whoever looks before the first request: work can begin before that, and
+  ;; the mode that the user has set must hold for it.
+  (define (configured-state engine state)
+    (if (pair? (state-configured state)) state (with-configuration (registry-to-show engine (state-folder state)) state)))
+
+  ;; As clients are told them, with the agent by its name, as create takes it.
+  (define (effective-settings registry state)
+    (let* ([settings (without-fields (state-settings state) '("environment" "agent"))]
+           [agent (or (json-ref (or (state-agent state) '()) "name") (json-ref (default-settings registry) "agent"))])
+      (append settings (optional "agent" agent))))
+
+  ;; The type and the body of each record that a session made in FOLDER with
+  ;; SETTINGS begins with.
+  (define (session-beginning engine folder settings environment)
+    (let* ([folder (plain-path folder)] [registry (registry-at engine folder)])
+      (unless (file-directory? folder) (error 'create-session! "there is no such folder" folder))
+      (cons
+        (cons "created" (object (field "folder" folder) (field "environment" (without-keys registry environment))))
+        (if (null? settings)
+            '()
+            (list
+              (cons "settings"
+                (object (field "layer" "chosen") (field "settings" (settings-to-save registry settings #f)))))))))
+
+  ;; What such a session would start with, which is not made.
+  (define (new-session-settings engine folder settings)
+    (let ([state
+           (fold-left
+             (lambda (state record)
+               (advance state (make-entry (+ (state-n state) 1) "" #f (car record) (cdr record) 0) #f))
+             empty-state (session-beginning engine folder settings '()))])
+      (effective-settings (registry-to-show engine (state-folder state)) (configured-state engine state))))
+
   (define (session-environment state)
     (replace-fields (or (json-ref (state-created state) "environment") '())
       (or (session-setting state "environment") '())))
@@ -292,20 +338,20 @@
   ;; What a command prints is saved, and sent to a provider.
   (define (command-environment engine state)
     (without-keys (registry-of engine state)
-      (replace-fields (environment-variables) (session-environment state))))
+      (replace-fields (environment-variables) (session-environment (configured-state engine state)))))
 
   ;; What run-apart gives.
   (define (run-hook engine hook stop? . arguments)
-    (call-with-registry (hook-home hook)
+    (call-as-plugin (hook-home hook)
       (lambda ()
         (run-apart (hook-limit hook) stop? (lambda () (apply (hook-procedure hook) arguments))))))
 
   (define (hook-trouble hook result)
-    (define name (hook-name hook))
+    (define which (format "the hook ~s~@[ of the plugin ~s~]" (hook-name hook) (hook-owner hook)))
     (case (ending-how result)
-      [(raised) (format "the hook ~s raised: ~a" name (condition-text (ending-value result)))]
-      [(left) (format "the hook ~s took longer than ~a s" name (/ (hook-limit hook) 1000.0))]
-      [else (format "the hook ~s gave ~s" name (ending-value result))]))
+      [(raised) (format "~a raised: ~a" which (condition-text (ending-value result)))]
+      [(left) (format "~a took longer than ~a s" which (/ (hook-limit hook) 1000.0))]
+      [else (format "~a gave ~s" which (ending-value result))]))
 
   ;; Asks the hooks of POINT in turn, and gives what they make of VALUE.
   ;; ARGUMENTS gives what a hook gets, as a list, for the value so far. #f from

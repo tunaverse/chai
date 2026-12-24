@@ -1,7 +1,7 @@
 ;;; What a project brings for its own sessions, in .chai and .agents/skills: it
 ;;; is used once the user trusts the folder.
 (library (chai projects)
-  (export add-projects!)
+  (export add-projects! trusted-projects)
   (import (chezscheme) (chai plugin) (chai paths) (chai agents))
 
   (define (settings-in folder) (in-folder folder ".chai"))
@@ -143,7 +143,9 @@
     (let loop ([n 1])
       (let ([asked (ask! session question (list (cons 'kind 'trust) (cons 'holds #t) (cons 'request (format "~a ~a" name n))))])
         (cond
-          [(not (needed?)) (settle! #f)]
+          ;; It can be on no list any more: what settled the others took it from
+          ;; there before it was asked.
+          [(not (needed?)) (answer-asked! id folder (if (eq? (decided folder) 'yes) 'allow 'deny) #f)]
           [(answer-to session asked) (loop (+ n 1))]))))
 
   ;; Those of the sessions that wait for what was said by now, but for the one
@@ -163,27 +165,42 @@
     (for-each
       (lambda (s)
         (define-values (value q) (values (car s) (cdr s)))
-        ;; It can have gone, or have its answer.
-        (guard (c [#t (void)])
-          (let ([session (session-named (json-ref q "session"))])
-            (vector-for-each
-              (lambda (r)
-                (when (and (equal? (json-ref r "kind") "trust") (not (equal? (json-ref r "id") answered))
-                           (equal? (vector-ref (json-ref r "resources") 0) (json-ref q "folder")))
-                  (answer-approval! session (json-ref r "id") value)))
-              (json-ref (session-status session) "requests")))))
+        (answer-asked! (json-ref q "session") (json-ref q "folder") value answered))
       settled))
+  ;; What a session asks of FOLDER, but for the question with the id ANSWERED.
+  (define (answer-asked! session-id folder value answered)
+    ;; It can have gone, or have its answer.
+    (guard (c [#t (void)])
+      (let ([session (session-named session-id)])
+        (vector-for-each
+          (lambda (r)
+            (when (and (equal? (json-ref r "kind") "trust") (not (equal? (json-ref r "id") answered))
+                       (equal? (vector-ref (json-ref r "resources") 0) folder))
+              (answer-approval! session (json-ref r "id") value)))
+          (json-ref (session-status session) "requests")))))
+
+  ;; Only the user can say yes, or this plugin, which passes on what he said in
+  ;; another session: one that answers all that waits would have code run that
+  ;; he never saw.
+  (define (may-allow? origin)
+    (or (equal? (json-ref origin "kind") "user")
+        (and (equal? (json-ref origin "kind") "plugin") (equal? (json-ref origin "name") "projects"))))
 
   ;; A yes to what this did not ask is to nothing.
   (define (hear-answer session request answer)
-    (when (equal? (json-ref request "kind") "trust")
-      (let* ([folder (vector-ref (json-ref request "resources") 0)]
-             [asked (find (question-for? (session-id session) folder) (questions))])
-        (cond
-          [(not (equal? (json-ref answer "value") "allow")) (refuse! folder)]
-          [asked (allow! folder (or (json-ref asked "code") '()))])
-        (settle! (json-ref request "id"))))
-    #f)
+    (define allowed? (equal? (json-ref answer "value") "allow"))
+    (cond
+      [(not (equal? (json-ref request "kind") "trust")) #f]
+      [(and allowed? (not (may-allow? (json-ref answer "origin"))))
+       (deny "Only the user can say that a project is trusted.")]
+      [else
+       (let* ([folder (vector-ref (json-ref request "resources") 0)]
+              [asked (find (question-for? (session-id session) folder) (questions))])
+         (cond
+           [(not allowed?) (refuse! folder)]
+           [asked (allow! folder (or (json-ref asked "code") '()))])
+         (settle! (json-ref request "id"))
+         #f)]))
 
   ;;; ---------------------------------------------------------------- what it brings
 
@@ -205,10 +222,13 @@
     (guard (c [(condition? c) c] [#t (make-message-condition (condition-text c))])
       (registrations (init-in folder) folder
         (lambda ()
-          (parameterize ([source-directories (list (settings-in folder))]) (load-plugin (init-in folder) (check-code folder)))))))
+          (parameterize ([source-directories (list (settings-in folder))]) (load-code (init-in folder) (check-code folder)))))))
 
-  ;; Gives what gives the trusted projects that a folder is in, the nearest
-  ;; first.
+  ;; The trusted projects that a folder is in, the nearest first; none before
+  ;; add-projects!.
+  (define in-trusted (lambda (folder) '()))
+  (define (trusted-projects folder) (in-trusted folder))
+
   (define (add-projects! home)
     (define projects (make-hashtable string-hash string=?))
     (define loading (make-mutex))
@@ -297,4 +317,5 @@
     (register-hook! 'call "trust" judge)
     (register-hook! 'answer "trust" hear-answer)
     (register-method! "trust" trust-method)
+    (set! in-trusted trusted)
     trusted))

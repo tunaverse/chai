@@ -2,7 +2,7 @@
 ;;; the engine dies is tested with the program itself.
 (import (chezscheme) (test) (support) (scripted) (ai) (chai engine)
   (only (chai engine registry) make-call make-services make-session agent-tool-start agent-tool-cancel outcome-kind)
-  (only (chai engine system) path-join pause! monotonic-milliseconds) (chai tools bash) (chai tools conversing))
+  (only (chai engine system) path-join pause! monotonic-milliseconds) (chai tools bash) (chai tools ask) (chai tools subagent))
 
 (define (with-commands commands procedure)
   (let ([folder (new-folder)]
@@ -19,7 +19,7 @@
     (dynamic-wind
       void
       (lambda ()
-        (call-with-engine folder (scripted-plugins script (lambda () (register-tool! bash-tool)))
+        (call-with-engine folder (scripted-plugins script (lambda () (add-bash!)))
           (lambda (engine) (procedure engine (create-session! engine (work-folder-of folder) '() "s") folder))))
       (lambda () (remove-folder folder)))))
 
@@ -51,8 +51,10 @@
 (define (took thunk)
   (let ([start (monotonic-milliseconds)]) (thunk) (- (monotonic-milliseconds) start)))
 
+;; Not grep -q, which leaves at the first match: ps can still be writing then,
+;; and says so on standard error.
 (define (alive? marker)
-  (= 0 (system (format "ps -eo args | grep -q '^sleep ~a$'" marker))))
+  (= 0 (system (format "test $(ps -eo args | grep -c '^sleep ~a$') -gt 0" marker))))
 
 (test "a command that runs too long is stopped with all it started, and its output is kept"
   (let ([result (car (run '("echo before; sleep 47.11 & sleep 47.11" 0.3)))])
@@ -83,7 +85,7 @@
     (dynamic-wind
       void
       (lambda ()
-        (call-with-engine folder (scripted-plugins script (lambda () (for-each register-tool! (list bash-tool subagent-tool))))
+        (call-with-engine folder (scripted-plugins script (lambda () (add-bash!) (register-tool! subagent-tool)))
           (lambda (engine) (procedure engine (create-session! engine (work-folder-of folder) settings "s")))))
       (lambda () (remove-folder folder)))))
 (define (end-of engine s)
@@ -111,7 +113,9 @@
   (with-background '(("go" ((call "bash" ("command" . "echo on; sleep 48.23"))) "went on")) '((command-time . 0.6))
     (lambda (engine s)
       (send! engine s "go")
-      (eventually "it runs" (lambda () (alive? "48.23")))
+      ;; Not when ps shows it, which can take as long as the command may.
+      (eventually "it runs"
+        (lambda () (equal? '("started") (map (lambda (c) (get c "status")) (vector->list (get (session-state engine s) "calls"))))))
       (send-to-background! engine s (get (last-body engine s "tool-started") "call"))
       (wait engine s)
       (pause! 900)
@@ -165,7 +169,7 @@
         [script
          (make-script
            '(("go" ((call "bash" ("command" . "sleep 0.6; echo a")) (call "bash" ("command" . "sleep 0.6; echo b") ("timeout" . 5))) "end")))])
-    (call-with-engine folder (scripted-plugins script (lambda () (register-tool! bash-tool)))
+    (call-with-engine folder (scripted-plugins script (lambda () (add-bash!)))
       (lambda (engine)
         (create-session! engine folder '((command-time . 1/5)) "s")
         (say engine "s" "go")
@@ -178,7 +182,7 @@
         [script (make-script '(("go" ((call "bash" ("command" . "env; echo $OTHER"))) "end")))])
     (define (key-provider) (openai-compatible "x" "https://x.example/v1" (key-from-variable "CHAI_TEST_KEY")))
     (call-with-engine folder
-      (scripted-plugins script (lambda () (register-tool! bash-tool))
+      (scripted-plugins script (lambda () (add-bash!))
         (lambda () (register-provider! "x" (key-provider)))
         ;; What has its name now has its key from elsewhere.
         (lambda () (register-provider! "x" (openai-compatible "x" "https://x.example/v1" (fixed-key "k")))))
@@ -199,7 +203,7 @@
     (call-with-engine folder
       (scripted-plugins script
         (lambda ()
-          (register-tool! bash-tool)
+          (add-bash!)
           (register-environment! "greets" (lambda (call words) (cons* "env" "GREETING=hello" words)))))
       (lambda (engine)
         (create-session! engine folder '() "s")

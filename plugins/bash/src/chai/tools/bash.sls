@@ -2,7 +2,7 @@
 ;;; and leaves its output and its exit status in files, so that the engine that
 ;;; reads them need not be the one that started it.
 (library (chai tools bash)
-  (export bash-tool most-output)
+  (export add-bash! bash-tool most-output)
   (import (except (chezscheme) process) (host) (process) (chai plugin))
 
   ;; Making the claim folder is atomic, so exactly one of this shell and an
@@ -273,4 +273,8 @@
           ("timeout" ("type" . "number") ("description" . "Seconds after which to stop it"))
           ("background" ("type" . "boolean") ("description" . "Whether to go on while it runs, as for a server")))
         ("required" . #("command")))
-      start settle cancel '((touches (action . bash) (commands "command"))))))
+      start settle cancel '((touches (action . bash) (commands "command")))))
+
+  (define (add-bash!)
+    (register-setting! 'command-time '(session message) (lambda (seconds) (and (real? seconds) (> seconds 0))))
+    (register-tool! bash-tool)))

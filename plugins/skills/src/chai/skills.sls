@@ -1,41 +1,6 @@
-(library (chai instructions)
-  (export identity surroundings context-files skills-list read-skill add-skills-method!)
-  (import (chezscheme) (chai plugin) (chai front-matter) (chai paths))
-
-  ;; An agent's text can stand in the place of this, and of nothing else that
-  ;; the model is told.
-  (define (identity session)
-    (and (not (equal? (json-ref (session-agent session) "prompt") "replace"))
-         "You are an agent that works for a user on their computer, with the tools you are given. Do what is asked and nothing more. Read a file before you change it. Say plainly what you did and what did not work."))
-
-  (define (surroundings session)
-    (let ([now (current-date)])
-      (format
-        "The session's folder is ~a, and relative paths start there. When the session began it was ~4,'0d-~2,'0d-~2,'0d. The system is ~a.~a"
-        (session-folder session) (date-year now) (date-month now) (date-day now)
-        (if (memq (machine-type) '(ta6osx tarm64osx)) "macOS" "Linux")
-        (let ([folders (session-setting session 'folders)])
-          (if (and folders (> (vector-length folders) 0))
-              (format " These folders belong to the work too: ~{~a~^, ~}." (vector->list folders))
-              "")))))
-
-  (define (joined texts)
-    (and (pair? texts)
-         (fold-left (lambda (whole text) (string-append whole "\n\n" text)) (car texts) (cdr texts))))
-
-  ;; Whether the session's agent is to be told of TEXT. Without the FIELD it
-  ;; is told of all.
-  (define (told? session field text)
-    (let ([patterns (json-ref (session-agent session) field)])
-      (or (not patterns) (exists (lambda (pattern) (matches? pattern text)) (vector->list patterns)))))
-
-  (define (context-files settings-folder)
-    (lambda (session)
-      (joined
-        (map (lambda (path) (format "Instructions from ~a:\n\n~a" path (file-text path)))
-             (filter (lambda (path) (and (file-exists? path) (told? session "context-files" path)))
-               (map (lambda (folder) (in-folder folder "AGENTS.md"))
-                    (cons settings-folder (folders-to (session-folder session)))))))))
+(library (chai skills)
+  (export add-skills! read-skill)
+  (import (chezscheme) (chai plugin) (chai front-matter) (chai paths) (chai context-files))
 
   ;; (name . description), or #f for one that has no description, or that
   ;; only its user may begin.
@@ -83,9 +48,11 @@
                "Skills are instructions for particular work. When a task matches the description of one, read its file first. Paths in it start at its folder.\n\n"
                (joined (map (lambda (skill) (format "~a: ~a\n~a" (car skill) (cadr skill) (cddr skill))) skills)))))))
 
-  ;; For clients: those of a session, those that one in a folder would have,
-  ;; or the user's own.
-  (define (add-skills-method! folders projects)
+  (define (add-skills! folders projects)
+    (register-setting! 'skills '(agent) names?)
+    (register-prompt-section! "skills" (skills-list folders projects))
+    ;; For clients: those of a session, those that one in a folder would have,
+    ;; or the user's own.
     (register-method! "skills"
       (lambda (params)
         (define session (json-ref params "session"))
