@@ -160,6 +160,17 @@
       (check (contains? (left script) "[User]: p"))
       (check (not (contains? (left script) "[User]: m1"))))))
 
+;; What a client draws from: it must not take these for a reply and a turn of
+;; the agent's, also when the request before them is on another page.
+(define (check-told-as-a-summary engine s)
+  (define (purposes records) (map (lambda (r) (list (get r "type") (get r "purpose"))) records))
+  (define expected '(("message-abandoned" "branch-summary") ("turn-ended" "branch-summary")))
+  (define (last-two all) (list-tail all (- (length all) 2)))
+  (let-values ([(records before) (session-history engine s #f 2)])
+    (check-equal? expected (map (lambda (r) (list (get r "type") (get r "body" "purpose"))) records)))
+  (check-equal? expected (last-two (purposes (vector->list (get (session-tree engine s #t) "nodes")))))
+  (check-equal? "branch-summary" (get (session-state engine s) "last-turn" "purpose")))
+
 (define (check-moves-nothing how summary)
   (test (string-append "a summary that " how " moves nothing")
     (with-script (script engine s) ('() summary) ()
@@ -167,8 +178,10 @@
       (let ([here (end engine s)])
         (check-equal? 'after-summary (car (go engine s (said-id engine s "m1") '((summary . #t)))))
         (check-equal? "failed" (reason engine s))
+        (check-told-as-a-summary engine s)
         (check-equal? 0 (count-of "moved" engine s))
         (say engine s "m2")
+        (check-equal? #f (get (session-state engine s) "last-turn" "purpose"))
         (check-equal? '("m0" (reply "ok m0") "m1" (reply "ok m1") "m2") (sent script))))))
 (check-moves-nothing "fails" '((fail bad-request "no" #f)))
 (check-moves-nothing "is cut" '("half" (stop length)))
@@ -181,10 +194,12 @@
   (with-script (script engine s) ('() '((slowly 500 5))) ()
     (say engine s "m0" "m1")
     (move! engine s (said-id engine s "m1") '((summary . #t)))
-    (eventually "it moves" (lambda () (moving? engine s)))
+    (eventually "the summary is asked for"
+      (lambda () (equal? "branch-summary" (get (last-body engine s "model-started") "purpose"))))
     (cancel-turn! engine s)
     (wait engine s)
     (check-equal? "cancelled" (reason engine s))
+    (check-told-as-a-summary engine s)
     (check-equal? 0 (count-of "moved" engine s))))
 
 (test "nobody moves while the session works, or from an end that is no longer the end"

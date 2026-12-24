@@ -159,7 +159,7 @@
               [("message") (show! (field "text" (or text "")) (field "calls" (string->json more)))]
               [("tool-result") (show! (field "name" text) (field "outcome" more))]
               [("work-told") (show! (field "text" text))]
-              [("message-abandoned") (show-if! text (optional "text" text))]
+              [("message-abandoned") (show-if! text (optional "text" text) (optional "purpose" more))]
               [("context-opened") (show-if! (equal? text "compaction") (field "text" text))]
               [("moved") (show-if! text (optional "text" text))]
-              [else (show-if! #f (optional "text" text))]))))))
+              [else (show-if! #f (optional "text" text) (optional "purpose" more))]))))))

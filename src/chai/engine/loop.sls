@@ -119,6 +119,7 @@
                 (field "origin" (object (field "kind" "plugin") (field "name" (plugin-name (hook-home (car going-on))))))))
             (draft "turn-ended"
               (object (field "turn" (state-turn now)) (field "reason" reason) (optional "message" message)
+                (optional "purpose" (and (state-moving now) "branch-summary"))
                 (field "waiting" (ids-of (state-pending now))) (field "running" (running-names now))))))))
 
   (define (running-names state) (list->vector (map work-name (state-works state))))
@@ -312,7 +313,7 @@
     (define wait (if advised (cdr (assq 'wait advised)) (answer-retry-in answer)))
     (engine-save! engine session #f
       (draft "message-abandoned"
-        (object (field "asked" asked)
+        (object (field "asked" asked) (field "purpose" (state-asking (state-of engine session)))
           (optional "reply"
             (and reply (or (pair? (reply-parts reply)) (reply-usage reply)) (message->json reply)))
           (field "failure" failure)

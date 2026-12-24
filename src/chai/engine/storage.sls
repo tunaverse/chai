@@ -419,7 +419,8 @@
   ;; Each #(ID PARENT TYPE TIME TEXT MORE) of the first THROUGH records. TEXT
   ;; and MORE are, by type: what was said; what was said and the tools called;
   ;; the messages taken; the tool and the outcome; why it was opened; the
-  ;; summary; the record and its label; else a name or a text of it.
+  ;; summary; the record and its label; else a name or a text of it, and what
+  ;; the request or the turn was for.
   (define (tree-rows from session through)
     (rows from
       "SELECT id, parent, type, time,
@@ -454,7 +455,8 @@
                                                  'arguments', substr(json_extract(value, '$.arguments'), 1, 200)))
              FROM json_each(body, '$.reply.parts') WHERE json_extract(value, '$.type') = 'tool-call')
            WHEN 'tool-result' THEN json_extract(body, '$.outcome')
-           WHEN 'label' THEN json_extract(body, '$.text') END
+           WHEN 'label' THEN json_extract(body, '$.text')
+           ELSE json_extract(body, '$.purpose') END
        FROM record
        WHERE session = ? AND n <= ? AND (parent IS NOT NULL OR type IN ('user-message', 'settings', 'label'))
        ORDER BY n"
