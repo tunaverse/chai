@@ -116,7 +116,7 @@
     (let ([connection (engine:connect (socket-path))])
       (and connection
            (guard (c [(engine:other-protocol? c)
-                      (error 'chai
+                      (error #f
                         (string-append (engine:refused-message c)
                           ", which this program does not. chai restart puts this one in its place"))]
                      [(engine:ended? c) (engine:hang-up! connection) #f])
@@ -133,7 +133,7 @@
               [(not (launched?))
                ;; Another one may have come before it.
                (or (connected)
-                   (error 'chai (string-append "Chai did not start. Its log is " (log-path))))]
+                   (error #f (string-append "Chai did not start. Its log is " (log-path))))]
               [(and (not told?) (> (- (monotonic-milliseconds) began) 5000))
                (say (string-append "Waiting for Chai. Its log is " (log-path)))
                (loop #t)]
@@ -218,7 +218,7 @@
               [else (loop)]))))
       (lambda (storage)
         (unless (and storage (stored-session-exists? storage id))
-          (error 'chai "there is no such session" id))
+          (error #f "there is no such session" id))
         (for-each (lambda (row) (show-record (record->json row))) (stored-records storage id 0 all)))))
 
   (define (import-session program path)
@@ -248,6 +248,9 @@
       (procedure connection)
       (engine:hang-up! connection)))
 
+  ;; A trusted project's plugins count only for its folder.
+  (define (folder-here) (field "folder" (current-directory)))
+
   (define (show-accounts program)
     (define (show-account name)
       (lambda (a)
@@ -256,7 +259,7 @@
           (let ([problem (json-ref a "problem")]) (and problem (shown problem))))))
     (with-plugins program
       (lambda (connection)
-        (define all (items (json-ref (engine:call connection "accounts" (object)) "accounts")))
+        (define all (items (json-ref (engine:call connection "accounts" (folder-here)) "accounts")))
         (when (null? all) (printf "No plugin has anything to sign in to.\n"))
         (for-each
           (lambda (entry)
@@ -288,7 +291,7 @@
       (not code))
     (with-plugins program
       (lambda (connection)
-        (engine:call connection "sign-in" (object (field "id" id) (field "name" name) (optional "account" account)))
+        (engine:call connection "sign-in" (object (folder-here) (field "id" id) (field "name" name) (optional "account" account)))
         (let loop ([reading? #f])
           (let* ([news (engine:next-news connection)] [params (json-ref news "params")])
             (case (json-ref news "method")
@@ -299,7 +302,7 @@
                  (loop (or reading? pasted?)))]
               [("signed-in")
                (let ([problem (json-ref params "problem")])
-                 (when problem (error 'chai (string-append "not signed in: " (shown problem)))))
+                 (when problem (error #f (string-append "not signed in: " (shown problem)))))
                (printf "Signed in to ~a~@[ as ~a~].\n" name (let ([account (json-ref params "account")]) (and account (shown account))))]
               [else
                (when (json-ref news "error") (say (shown (json-ref news "error" "message"))))
@@ -308,7 +311,7 @@
   (define (sign-out program name account)
     (with-plugins program
       (lambda (connection)
-        (define result (engine:call connection "sign-out" (object (field "name" name) (optional "account" account))))
+        (define result (engine:call connection "sign-out" (object (folder-here) (field "name" name) (optional "account" account))))
         (printf "Signed out of ~a, account ~a.\n" name (shown (json-ref result "account"))))))
 
   ;; (FROM . WHY) of each plugin that does not load when the one at URL is at
@@ -317,7 +320,7 @@
     (define result (run-process program (list "try" url commit) #f (process-options [stdin 'null])))
     (define out (utf8->string (process-result-stdout result)))
     (unless (exit-status-success? (process-result-status result))
-      (error 'chai (string-append "it could not be tried: " (utf8->string (process-result-stderr result)))))
+      (error #f (string-append "it could not be tried: " (utf8->string (process-result-stderr result)))))
     (map (lambda (f) (cons (json-ref f "from") (json-ref f "problem"))) (items (json-ref (string->json (last-line out)) "failed"))))
   (define (last-line text)
     (let loop ([in (open-input-string text)] [last ""])

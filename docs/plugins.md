@@ -141,7 +141,7 @@ This one is for a vendor that has OAuth with a page on the user's machine:
 ```scheme login.ss
 (import (json) (libcurl))
 (define login "https://login.example.com")
-(define client (make-http-client))
+(define client (make-http-client (http-options [timeout 30000] [max-redirects 0])))
 (define changing (make-mutex))
 
 (define (form fields)
@@ -155,17 +155,18 @@ This one is for a vendor that has OAuth with a page on the user's machine:
                     (string->utf8 (form (cons '("client_id" . "chai") fields))))])
     (case (http-response-status response)
       [(200)
-       (let ([answer (string->json (utf8->string (http-response-body response)))])
-         (save-secret! "example" (json-ref answer "refresh_token"))
+       (let* ([answer (string->json (utf8->string (http-response-body response)))] [refresh (json-ref answer "refresh_token")])
+         (when refresh (save-secret! "example" refresh))
          answer)]
       [(400 401) (error 'example "The login has ended. Sign in again: chai sign-in example")]
       [else (error 'example "The login server is in trouble")])))
 
 (define (renew)
   (with-mutex changing
-    (let ([refresh (or (secret "example") (error 'example "Nobody is signed in: chai sign-in example"))])
-      (let ([answer (tokens '("grant_type" . "refresh_token") (cons "refresh_token" refresh))])
-        (values (json-ref answer "access_token") (* 900 (json-ref answer "expires_in")))))))
+    (let* ([refresh (or (secret "example") (error 'example "Nobody is signed in: chai sign-in example"))]
+           [answer (tokens '("grant_type" . "refresh_token") (cons "refresh_token" refresh))]
+           [seconds (json-ref answer "expires_in")])
+      (values (json-ref answer "access_token") (and seconds (* 900 seconds))))))
 
 (define (offer!)
   (register-provider! "example" (at-url (openai (renewed-credential renew)) "https://api.example.com/v1")
@@ -179,8 +180,10 @@ This one is for a vendor that has OAuth with a page on the user's machine:
               (cons "code_challenge" (sign-in-challenge s)) '("code_challenge_method" . "S256")))))
   (let ([code (json-ref (sign-in-answer s) "code")])
     (with-mutex changing
-      (tokens '("grant_type" . "authorization_code") (cons "code" code) (cons "redirect_uri" page)
-        (cons "code_verifier" (sign-in-verifier s)))))
+      (let ([answer (tokens '("grant_type" . "authorization_code") (cons "code" code) (cons "redirect_uri" page)
+                      (cons "code_verifier" (sign-in-verifier s)))])
+        (unless (json-ref answer "refresh_token")
+          (error 'example "The login server gave nothing to renew the login with")))))
   (offer!)
   "main")
 (define (sign-out account)
@@ -193,7 +196,9 @@ This one is for a vendor that has OAuth with a page on the user's machine:
 ```
 
 - `sign-in-answer` gives what came back to the page, or what the user pasted, whichever is first. Chai has checked the `state` of both. A code pasted alone has none, so send the challenge always.
-- Many servers give a new refresh token with each renewal, and take the old one no more. So `tokens` saves the new one before anybody uses the access token, and the mutex keeps two renewals, or a renewal and a sign-out, from crossing. `renewed-credential` already has requests that come together wait for one renewal.
+- Many servers give a new refresh token with each renewal, and take the old one no more. So `tokens` saves the new one before anybody uses the access token, and the mutex keeps two renewals, or a renewal and a sign-out, from crossing. `renewed-credential` already has requests that come together wait for one renewal. Other servers give none, and then the old one stays good.
+- Give the client a time limit. It has none by itself, and one request without an answer would hold the mutex, and every later turn, until Chai is restarted. `max-redirects` is 0 so that a redirect cannot send the login elsewhere.
+- Renew on a thread of its own, as `renewed-credential` does. A hook, a method and `accounts` are given up when they take too long, and a new token could then be lost before it is saved.
 - `offer!` runs again after each change, as a credential keeps the key that it has.
 - When something fails, the user is told the message of the condition, and never its irritants, as these can be secrets. Put none in the message.
 
@@ -201,38 +206,54 @@ Where the user types a code at the vendor's page, show both, and ask the vendor 
 
 ```scheme device.ss
 (import (json) (libcurl))
-(define client (make-http-client))
-(define (post path text)
-  (let ([response (http-request client "POST" (string-append "https://login.example.com" path)
-                    '(("content-type" . "application/x-www-form-urlencoded")) (string->utf8 text))])
-    (string->json (utf8->string (http-response-body response)))))
+(define client (make-http-client (http-options [timeout 30000] [max-redirects 0])))
+(define changing (make-mutex))
+
+;; What the server says, or #f when it is in trouble.
+(define (post path . fields)
+  (define (escaped text)
+    (apply string-append (map (lambda (byte) (format "%~2,'0x" byte)) (bytevector->u8-list (string->utf8 text)))))
+  (guard (c [(or (http-error? c) (json-error? c)) #f])
+    (let ([response (http-request client "POST" (string-append "https://login.example.com" path)
+                      '(("content-type" . "application/x-www-form-urlencoded"))
+                      (string->utf8 (apply string-append (map (lambda (f) (string-append (car f) "=" (escaped (cdr f)) "&")) fields))))])
+      (and (< (http-response-status response) 500)
+           (string->json (utf8->string (http-response-body response)))))))
 
 (define (sign-in s)
   (define account (or (sign-in-account s) "main"))
-  (define device (post "/device" "client_id=chai"))
+  (define device (post "/device" '("client_id" . "chai")))
+  (define code (or (json-ref device "device_code") (error 'device "The login server is in trouble")))
   (sign-in-show! s (json-ref device "verification_uri") (json-ref device "user_code"))
-  (let loop ()
-    (sign-in-pause! s (* 1000 (or (json-ref device "interval") 5)))
-    (let* ([answer (post "/token"
-                     (string-append "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=chai&device_code="
-                       (json-ref device "device_code")))]
-           [refresh (json-ref answer "refresh_token")] [trouble (json-ref answer "error")])
+  (let loop ([wait (* 1000 (or (json-ref device "interval") 5))])
+    (sign-in-pause! s wait)
+    (let* ([answer (post "/token" '("grant_type" . "urn:ietf:params:oauth:grant-type:device_code") '("client_id" . "chai")
+                     (cons "device_code" code))]
+           [refresh (json-ref answer "refresh_token")])
       (cond
         [refresh
-         (save-secret! (string-append "device/" account) refresh)
-         (save-shared-data! "device accounts"
-           (list->vector (cons account (remove account (accounts)))))
+         (with-mutex changing
+           (save-secret! (string-append "device/" account) refresh)
+           (save-accounts! (cons account (remove account (accounts)))))
          account]
-        [(member trouble '("authorization_pending" "slow_down")) (loop)]
-        [else (error 'device "The code was not taken in time")]))))
+        [(not answer) (loop (+ wait 5000))]
+        [else
+         (case (json-ref answer "error")
+           [("authorization_pending") (loop wait)]
+           [("slow_down") (loop (+ wait 5000))]
+           [("access_denied") (error 'device "It was refused at the vendor's page")]
+           [("expired_token") (error 'device "The code was not taken in time")]
+           [else (error 'device "The login server gave no login")])]))))
 (define (accounts) (vector->list (or (shared-data "device accounts") '#())))
+(define (save-accounts! accounts) (save-shared-data! "device accounts" (list->vector accounts)))
 (define (sign-out account)
-  (forget-secret! (string-append "device/" account))
-  (save-shared-data! "device accounts" (list->vector (remove account (accounts)))))
+  (with-mutex changing
+    (forget-secret! (string-append "device/" account))
+    (save-accounts! (remove account (accounts)))))
 (register-account! "device" sign-in sign-out accounts)
 ```
 
-Each `chai sign-in device NAME` adds an account here. `sign-in-pause!` raises when the user has given up, where a plain `sleep` would go on asking.
+Each `chai sign-in device NAME` adds an account here, and the mutex keeps two that end together from losing one. With `slow_down` the server asks for five seconds more before each later request, and a request that failed is no reason to give up, but to wait longer. `sign-in-pause!` raises when the user has given up, where a plain `sleep` would go on asking.
 
 ## Libraries of your own
 

@@ -47,7 +47,12 @@ Chai's tools, rules, agents, skills and summaries are plugins, in [plugins](plug
 | `chai list` | the sessions, the last active first |
 | `chai export SESSION` | a session's records, one JSON object on a line |
 | `chai import FILE` | makes a session of what `export` wrote, and prints its id |
+| `chai accounts` | what your plugins can sign in to, and the accounts that are signed in |
+| `chai sign-in NAME [ACCOUNT]` | shows the address to open in a browser, and waits until you have signed in there; `ACCOUNT` is your own name for it, where a plugin takes several |
+| `chai sign-out NAME [ACCOUNT]` | forgets a login |
 | `chai update` | fetches what is new of the plugins that `init.ss` takes from Git without naming a commit, and keeps the old one of any that does not load |
 | `chai version` | its version |
+
+`accounts`, `sign-in` and `sign-out` count the plugins of a trusted project when you run them in its folder.
 
 Sessions are in `~/.local/share/chai`. Chai ends by itself after ten minutes with nothing to do.

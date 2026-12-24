@@ -1,5 +1,5 @@
 """The program through its socket and its commands, killed at chosen moments among them. cases.py [--only TEXT]"""
-import base64, stat, traceback
+import base64, stat, traceback, urllib.error, urllib.parse, urllib.request
 from chai import *
 from branch import Tree, against_log, calls_of
 
@@ -1550,6 +1550,122 @@ def agents_and_a_plugins_own_methods(a):
     turn(c, v, "s", script("m3", [tool("bash", command="echo x > made")]))
     assert os.path.exists(a.work + "/made") and kinds(v.records).count("context-opened") == 1
     good(a)
+
+
+ACCOUNT = """
+(register-account! "%s"
+  (lambda (s)
+    (define page (sign-in-page! s "http://127.0.0.1/back"))
+    (sign-in-show! s (string-append "https://login.example.com/?state=" (sign-in-state s) "&page=" page))
+    (save-secret! "%s" (json-ref (sign-in-answer s) "code"))
+    (or (sign-in-account s) "me"))
+  (lambda (account) (forget-secret! "%s"))
+  (lambda () (if (secret "%s") '("me") '())))"""
+
+
+def as_browser(address, **fields):
+    """Goes where the vendor would send it: the status, or None where nobody answers."""
+    state, page = address.split("?state=")[1].split("&page=")
+    try:
+        return urllib.request.urlopen(page + "?" + urllib.parse.urlencode(dict({"state": state}, **fields)), timeout=10).status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except urllib.error.URLError:
+        return None
+
+
+def note_of(c, method, id, timeout=20):
+    while (m := c.note(timeout)).get("method") != method or m["params"]["id"] != id:
+        pass
+    return m["params"]
+
+
+@case
+def signing_in(a):
+    a.init(ACCOUNT % (("here",) * 4))
+    a.serve()
+    c, d = a.client(), a.client()
+    assert c.call("accounts") == {"accounts": [{"name": "here", "accounts": []}]}
+    refused(-32602, c, "sign-in", id="1", name="nothing")
+    assert c.call("sign-in", id="1", name="here") == {}
+    shown = note_of(c, "sign-in-shown", "1")
+    assert set(shown) == {"id", "address"}, shown
+    refused(-32602, c, "sign-in", id="1", name="here")
+    # It belongs to the client that began it.
+    refused(-32602, d, "answer-sign-in", id="1", text="x")
+    refused(-32602, d, "stop-sign-in", id="1")
+    assert as_browser(shown["address"], state="other", code="x") == 400
+    refused(-32602, c, "answer-sign-in", id="1", text="http://127.0.0.1/back?code=x&state=other")
+    assert c.call("answer-sign-in", id="1", text="s3cret") == {}
+    assert note_of(c, "signed-in", "1") == {"id": "1", "account": "me"}
+    assert c.call("accounts")["accounts"] == [{"name": "here", "accounts": [{"name": "me"}]}]
+    assert as_browser(shown["address"], code="y") is None
+    [secret] = os.listdir(a.data + "/secrets")
+    assert stat.S_IMODE(os.stat(a.data + "/secrets/" + secret).st_mode) == 0o600
+    refused(8, c, "sign-out", name="here", account="you")
+    assert c.call("sign-out", name="here") == {"account": "me"} and not os.listdir(a.data + "/secrets")
+    refused(8, c, "sign-out", name="here")
+    c.call("sign-in", id="2", name="here", account="work")
+    shown = note_of(c, "sign-in-shown", "2")
+    assert as_browser(shown["address"], code="s3cret") == 200
+    assert note_of(c, "signed-in", "2") == {"id": "2", "account": "work"}
+    c.call("sign-in", id="3", name="here")
+    shown = note_of(c, "sign-in-shown", "3")
+    c.call("stop-sign-in", id="3")
+    assert note_of(c, "signed-in", "3") == {"id": "3", "problem": "it was stopped"}
+    wait_for(lambda: as_browser(shown["address"], code="x") is None)
+    # A client that leaves takes with it what it began.
+    c.call("sign-in", id="4", name="here")
+    shown = note_of(c, "sign-in-shown", "4")
+    assert as_browser(shown["address"], state="other") == 400
+    c.close()
+    wait_for(lambda: as_browser(shown["address"], state="other") is None)
+    try:
+        raise AssertionError(d.note(0.2))
+    except TimeoutError:
+        pass
+    assert "s3cret" not in a.logged()
+
+
+@case
+def signing_in_from_a_project_and_by_command(a):
+    a.init(ACCOUNT % (("here",) * 4))
+    os.makedirs(a.work + "/.chai")
+    open(a.work + "/.chai/init.ss", "w").write(ACCOUNT % (("theirs",) * 4))
+    a.serve()
+    c = a.client()
+    c.call("trust", folder=a.work, trusted=True)
+    c.call("create", session="s", folder=a.work)
+    names = lambda **k: [x["name"] for x in c.call("accounts", **k)["accounts"]]
+    assert names() == ["here"] and set(names(folder=a.work)) == set(names(session="s")) == {"here", "theirs"}
+    refused(-32602, c, "sign-in", id="1", name="theirs")
+    c.call("sign-in", id="1", name="theirs", folder=a.work)
+    assert as_browser(note_of(c, "sign-in-shown", "1")["address"], code="x") == 200
+    assert note_of(c, "signed-in", "1")["account"] == "me"
+    refused(8, c, "sign-out", name="theirs")
+    assert c.call("sign-out", name="theirs", folder=a.work) == {"account": "me"}
+
+    def command(*arguments, cwd=a.work, give=None):
+        """GIVE gets the address that is shown, and gives what to type."""
+        p = subprocess.Popen([PROGRAM, *arguments], env=a.environment, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out = ""
+        while give and "https://" not in out:
+            out += p.stdout.readline()
+        rest, err = p.communicate(give(out.split()[-1]) if give else "", timeout=30)
+        return p.returncode, out + rest, err
+
+    assert command("accounts", cwd=a.home)[:2] == (0, "here        not signed in\n")
+    assert sorted(command("accounts")[1].splitlines()) == ["here        not signed in", "theirs      not signed in"]
+    code, out, err = command("sign-in", "theirs", "work", give=lambda address: str(as_browser(address, code="x"))[:0])
+    assert code == 0 and out.endswith("\nSigned in to theirs as work.\n") and err == "", (code, out, err)
+    assert "theirs      me\n" in command("accounts")[1]
+    code, out, err = command("sign-in", "here", give=lambda address: "http://127.0.0.1/back?code=x&state=other\nx\n")
+    assert code == 0 and out.endswith("\nSigned in to here as me.\n") and "does not belong to the sign-in" in err, (code, out, err)
+    code, out, err = command("sign-in", "here", give=lambda address: str(as_browser(address, error="access_denied"))[:0])
+    assert code == 2 and err == "chai: not signed in: it was refused: access_denied\n", (code, out, err)
+    assert command("sign-out", "theirs") == (0, "Signed out of theirs, account me.\n", "")
+    code, out, err = command("sign-out", "theirs", cwd=a.home)
+    assert code == 2 and "nothing named theirs can be signed in to" in err, (code, out, err)
 
 
 @case

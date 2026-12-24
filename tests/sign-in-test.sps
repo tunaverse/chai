@@ -1,4 +1,4 @@
-(import (chezscheme) (test) (support) (scripted) (login) (libcurl) (chai engine) (chai plugin) (chai engine sign-ins)
+(import (chezscheme) (test) (support) (scripted) (login) (libcurl) (net) (net tcp) (chai engine) (chai plugin) (chai engine sign-ins)
   (only (chai engine system) path-join ensure-folder!) (only (chai engine core) engine-registry)
   (only (chai engine registry) call-with-registry) (only (chai engine errors) condition-text) (only (host) host-path-owner-and-mode))
 
@@ -90,6 +90,62 @@
             (stop! second)
             (equal? "it was stopped" (get (how-ended second) "problem"))))))))
 
+(define (port-of listener) (let-values ([(host port) (tcp-socket-address listener)]) port))
+(define (free-port) (let* ([listener (tcp-listen "127.0.0.1" 0)] [port (port-of listener)]) (socket-close! listener) port))
+(define (listening host port) (guard (c [(socket-error? c) #f]) (tcp-listen host port)))
+
+;; Some machines have no ::1.
+(when (let ([listener (listening "::1" 0)]) (and listener (begin (socket-close! listener) #t)))
+  (test "a page at localhost answers at both of its addresses, or at none"
+    (with-accounts (engine s) ((account "any" (by-page "http://localhost/back")))
+      (let* ([a (begin! engine "any")] [path (after (page-of a) "localhost")])
+        (check-equal? 200 (status-of "http://[::1]" path "?code=x&state=" (state-of a)))
+        (check-equal? '(("account" . "x")) (how-ended a)))
+      (let* ([other (listening "::1" 0)] [port (port-of other)])
+        (as-plugin engine (account "one" (by-page (format "http://localhost:~a/back" port))))
+        (check (contains? (get (how-ended (begin! engine "one")) "problem") "another program has port"))
+        (let ([freed (listening "127.0.0.1" port)])
+          (check freed)
+          (when freed (socket-close! freed)))
+        (socket-close! other)))))
+
+;; The timer is what gives up a sign-in that nobody wants, so here that comes
+;; at each moment of taking the port in turn.
+(test "a sign-in that is given up while it takes its port does not keep that"
+  (define port (free-port))
+  (define-gate give-up! wait-until-given-up)
+  (define tried? #f)
+  (define (given-up-after ticks thunk)
+    (guard (c [#t (void)])
+      (guard (c [#t (void)]) (set-timer ticks) (thunk))
+      (set-timer 0)))
+  (with-accounts (engine s)
+    ((account "a"
+       (lambda (s)
+         (set-timer 0)
+         (wait-until-given-up)
+         (do ([ticks 1 (+ ticks 3)]) ((> ticks 3000))
+           (given-up-after ticks (lambda () (sign-in-page! s (format "http://127.0.0.1:~a/back" port)))))
+         (set! tried? #t))))
+    (let ([a (begin! engine "a")])
+      (stop! a)
+      (how-ended a)
+      (give-up!)
+      (eventually "all is tried" (lambda () tried?)))
+    (eventually "the port is free"
+      (lambda () (let ([listener (listening "127.0.0.1" port)]) (and listener (begin (socket-close! listener) #t)))))))
+
+(test "a page has only so many connections at once, and takes more when some have ended"
+  (with-accounts (engine s) ((account "a" (by-page "http://127.0.0.1/back")))
+    (let* ([a (begin! engine "a")] [port (string->number (let ([rest (after (page-of a) "127.0.0.1:")]) (substring rest 0 (- (string-length rest) 5))))])
+      (define silent (map (lambda (n) (tcp-connect "127.0.0.1" port)) (iota 16)))
+      (define one-more (tcp-connect "127.0.0.1" port))
+      (check (eof-object? (socket-receive one-more 1 5)))
+      (check-equal? 'open (guard (c [(socket-error? c) 'open]) (socket-receive (car silent) 1 0.1)))
+      (for-each socket-close! (cons one-more silent))
+      (eventually "it answers" (lambda () (guard (c [(http-error? c) #f]) (= 200 (status-of (page-of a) "?code=x&state=" (state-of a))))))
+      (check-equal? '(("account" . "x")) (how-ended a)))))
+
 (test "only an address that a browser opens on the web, or on this machine, is shown"
   (for-each
     (lambda (address good?)
@@ -118,12 +174,12 @@
         (("name" . "two") ("accounts" . #((("name" . "work") ("description" . "me@work")) (("name" . "home") ("problem" . "Sign in again")))))
         (("name" . "odd") ("accounts" . #()) ("problem" . "its plugin does not name them well"))
         (("name" . "fails") ("accounts" . #()) ("problem" . "It broke")))
-      (accounts-status engine))
-    (check-equal? '("me" "home") (list (sign-out! engine "one" #f) (sign-out! engine "two" "home")))
+      (accounts-status engine (engine-registry engine)))
+    (check-equal? '("me" "home") (list (sign-out! engine (engine-registry engine) "one" #f) (sign-out! engine (engine-registry engine) "two" "home")))
     (check-equal? '("home" "me") out)
     (check-equal?
       '("nobody is signed in to none" "say which account of two: work, home" "two has no account x" "nothing named x can be signed in to")
-      (map (lambda (name account) (guard (c [#t (condition-text c)]) (sign-out! engine name account))) '("none" "two" "two" "x") '(#f #f "x" #f)))
+      (map (lambda (name account) (guard (c [#t (condition-text c)]) (sign-out! engine (engine-registry engine) name account))) '("none" "two" "two" "x") '(#f #f "x" #f)))
     (check-equal? '("home" "me") out)))
 
 (define (mode path) (fxlogand (cdr (host-path-owner-and-mode path)) #o777))

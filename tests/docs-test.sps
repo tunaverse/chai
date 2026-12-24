@@ -1,6 +1,6 @@
 (import (chezscheme) (test) (support) (scripted) (login) (chai engine) (chai plugin) (only (ai) tool-name) (only (ai format) request-tools)
   (only (chai engine system) path-join ensure-folder! remove-tree! random-id)
-  (only (chai engine core) engine-registry) (only (chai engine errors) condition-text)
+  (only (chai engine core) engine-registry) (only (chai engine sign-ins) accounts-status sign-out!) (only (chai engine errors) condition-text)
   (only (chai engine registry) call-with-registry find-registered hook-procedure))
 
 ;; Outside every project, as this one could be in some.
@@ -64,8 +64,11 @@
   (chmod (at "curl") #o755)
   (start-login!)
   (write! (at "login.ss")
-    (replaced (replaced (example "login.ss") "https://login.example.com" (login-address)) "https://api.example.com" (login-address)))
-  (write! (at "device.ss") (replaced (example "device.ss") "https://login.example.com" (login-address)))
+    (replaced (replaced (replaced (example "login.ss") "https://login.example.com" (login-address)) "https://api.example.com" (login-address))
+      "timeout 30000" "timeout 1500"))
+  (write! (at "device.ss")
+    (replaced (replaced (replaced (example "device.ss") "https://login.example.com" (login-address)) "(+ wait 5000)" "(+ wait 500)")
+      "(+ wait 5000)" "(+ wait 500)"))
   (write! (at "notify.ss") (replaced (example "notify.ss") "\"curl\"" (format "~s" (at "curl"))))
   (let-values ([(url commit)
                 (repository! "chez-shouting"
@@ -198,14 +201,68 @@
         (ask! "d")
         (check (contains? (failure) "The login has ended. Sign in again: chai sign-in example")))))
 
-  (test "a login by a code that the user types at the vendor's page"
+  (test "a login with a server that gives no other refresh token, and does not say how long one lasts"
+    (with-examples '() (lambda () (load-example! "login.ss"))
+      (lambda (engine s script work)
+        (define (ask! text)
+          (send! engine s text 'follow-up #f '((provider . "example") (model . "gpt-5.6-sol")))
+          (wait engine s)
+          (get (last-body engine s "turn-ended") "reason"))
+        (define (tell-login! . words) (browse (apply string-append (login-address) words)))
+        (tell-login! "/keep")
+        (let ([a (begin! engine "example")])
+          (browse (get (told-to-user a) "address"))
+          (check-equal? '(("account" . "main")) (how-ended a)))
+        (check-equal? "done" (ask! "a"))
+        (for-each
+          (lambda (text)
+            (tell-login! "/expire")
+            (check-equal? "done" (ask! text)))
+          '("b" "c"))
+        ;; What goes wrong with one renewal is over with the next, and the login
+        ;; is sent nowhere else.
+        (for-each
+          (lambda (trouble)
+            (tell-login! "/expire")
+            (tell-login! "/next?answers=" trouble)
+            (check-equal? (list trouble "failed") (list trouble (ask! trouble)))
+            (check-equal? (list trouble "done") (list trouble (ask! "again"))))
+          '("hang" "502" "307"))
+        (check (not (exists (lambda (e) (equal? (get e "path") "/elsewhere")) (login-log))))
+        (tell-login! "/keep?off=1"))))
+
+  (test "a login by a code that the user types at the vendor's page, whatever the server says until then"
     (with-examples '() (lambda () (load-example! "device.ss"))
       (lambda (engine s script work)
-        (let ([a (begin! engine "device" "work")])
-          (check-equal? "https://login.example.com/device" (get (told-to-user a) "address"))
-          (check-equal? "This sign-in wants nothing back." (give! a "x"))
-          (browse (string-append (login-address) "/approve?code=" (get (told-to-user a) "code")))
-          (check-equal? '(("account" . "work")) (how-ended a))))))
+        (define (tell-login! . words) (browse (apply string-append (login-address) words)))
+        (define (at-the-page what a) (tell-login! "/" what "?code=" (get (told-to-user a) "code")))
+        (define (asked) (filter (lambda (e) (equal? (get e "refused") "authorization_pending")) (login-log)))
+        (let ([before (length (login-log))])
+          (tell-login! "/next?answers=502,slow_down")
+          (let ([a (begin! engine "device" "work")])
+            (check-equal? "https://login.example.com/device" (get (told-to-user a) "address"))
+            (check-equal? "This sign-in wants nothing back." (give! a "x"))
+            (eventually "it asks after the trouble" (lambda () (= 2 (length (asked)))))
+            (at-the-page "approve" a)
+            (check-equal? '(("account" . "work")) (how-ended a)))
+          ;; Both have it wait longer, and it does not forget that.
+          (let* ([times (map (lambda (e) (get e "at")) (list-tail (login-log) before))]
+                 [waits (map - (cdr times) (list-head times (- (length times) 1)))])
+            (check (> (car waits) 0.5))
+            (check (for-all (lambda (wait) (> wait 1.0)) (cdr waits)))))
+        (let ([both (map (lambda (name) (begin! engine "device" name)) '("home" "other"))])
+          (for-each (lambda (a) (at-the-page "approve" a)) both)
+          (for-each how-ended both)
+          (check-equal? '#((("name" . "home")) (("name" . "other")) (("name" . "work")))
+            (list->vector
+              (sort (lambda (a b) (string<? (get a "name") (get b "name")))
+                (vector->list (get (car (accounts-status engine (engine-registry engine))) "accounts"))))))
+        (let ([a (begin! engine "device" "no")])
+          (at-the-page "deny" a)
+          (check-equal? '(("problem" . "It was refused at the vendor's page")) (how-ended a)))
+        (let ([before (get (car (accounts-status engine (engine-registry engine))) "accounts")])
+          (sign-out! engine (engine-registry engine) "device" "home")
+          (check-equal? (- (vector-length before) 1) (vector-length (get (car (accounts-status engine (engine-registry engine))) "accounts")))))))
 
   (test "libraries of a plugin, imported by it and by one listed after it, in init.ss with the rest"
     (with-examples '(("go" ((call "shout" ("text" . "hi")) (call "weather" ("place" . "Rome"))) "end"))

@@ -37,6 +37,7 @@
     (undisturbed
       (with-mutex mutex
         (ensure-folder! (folder-of who))
+        (sync-folder! (path-parent (folder-of who)))
         (delete-if-there! new)
         (let ([port (or (host-open-new-file new #o600 (buffer-mode none)) (error who "another program writes there" new))])
           (dynamic-wind
@@ -50,7 +51,6 @@
         (sync-folder! (folder-of who))))
     (void))
 
-  ;; #f when there is none.
   (define (secret name)
     (define path (path-of 'secret name))
     (guard (c [(json-error? c) (error 'secret "this cannot be read, and must be made again" name)])

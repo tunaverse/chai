@@ -6,7 +6,6 @@
     (let loop ([i from])
       (cond [(= i (string-length text)) #f] [(char=? (string-ref text i) c) i] [else (loop (+ i 1))])))
   (define (from text i) (substring text i (string-length text)))
-  ;; What is before the first C, and what is after it, or #f.
   (define (parted text c)
     (let ([i (index-of text c 0)]) (if i (values (substring text 0 i) (from text (+ i 1))) (values text #f))))
 
@@ -41,7 +40,6 @@
   (define (split text c)
     (let-values ([(first rest) (parted text c)]) (cons first (if rest (split rest c) '()))))
 
-  ;; (NAME . VALUE) of each field of its query.
   (define (address-fields address)
     (let*-values ([(whole fragment) (parted address #\#)] [(path query) (parted whole #\?)])
       (map (lambda (field) (let-values ([(name value) (parted field #\=)]) (cons (decoded name) (decoded (or value "")))))
@@ -49,6 +47,7 @@
 
   (define longest-head 65536)
   (define head-patience 10)
+  (define most-connections 16)
 
   (define (whole-head? text)
     (let loop ([i 0])
@@ -82,13 +81,30 @@
   (define (open-loopback who address take)
     (define-values (host port path) (parts-of address))
     (define closing (make-socket-cancellation))
-    (define listener
+    ;; #f when another program has the port, and none when this machine has no
+    ;; such address, as some have no ::1.
+    (define (listen host port)
       (guard (c [(socket-error? c)
-                 (error who
-                   (if (eq? (socket-error-errno c) 'eaddrinuse)
-                       (format "another program has port ~a, which this sign-in needs" port)
-                       (text-without-values c)))])
-        (tcp-listen "127.0.0.1" port)))
+                 (case (socket-error-errno c)
+                   [(eaddrinuse) #f]
+                   [(eaddrnotavail eafnosupport) 'none]
+                   [else (error who (text-without-values c))])])
+        (tcp-listen host port)))
+    (define (port-of listener) (let-values ([(host port) (tcp-socket-address listener)]) port))
+    ;; A browser can take localhost for ::1 first, where another user of this
+    ;; machine could listen at the same port and be given what comes back.
+    (define (listen-at port)
+      (define first (listen "127.0.0.1" port))
+      (define second (if (and first (string=? host "localhost")) (listen "::1" (port-of first)) 'none))
+      (cond
+        [(not first) (taken port)]
+        [second (remq 'none (list first second))]
+        [(= port 0)
+         ;; Held meanwhile, or it could be given again.
+         (dynamic-wind void (lambda () (listen-at 0)) (lambda () (socket-close! first)))]
+        [else (socket-close! first) (taken port)]))
+    (define (taken port) (error who (format "another program has port ~a, which this sign-in needs" port)))
+    (define listeners (listen-at port))
     (define (serve socket)
       (let ([line (request-line socket)])
         (when line
@@ -99,18 +115,28 @@
                 [(not (string=? asked path)) (respond socket "404 Not Found" "There is nothing here.")]
                 [(take (address-fields target)) => (lambda (why) (respond socket "400 Bad Request" why))]
                 [else (respond socket "200 OK" "Chai has what it needs. You can close this page.")]))))))
+    (define mutex (make-mutex))
+    (define open 0)
+    (define (counted?) (with-mutex mutex (and (< open most-connections) (begin (set! open (+ open 1)) #t))))
+    (define (report-trouble c) (when (and c (not (socket-error? c))) (report 'sign-in (text-without-values c))))
     ;; Each on a thread of its own, as browsers also open connections on which
     ;; they send nothing.
-    (define (accept-all)
+    (define (serve-apart socket)
+      (if (counted?)
+          (start-thread (lambda () (serve socket))
+            (lambda (c)
+              (socket-close! socket)
+              (with-mutex mutex (set! open (- open 1)))
+              (report-trouble c)))
+          (socket-close! socket)))
+    (define (accept-all listener)
       (define socket
         (guard (c [(and (socket-error? c) (not (eq? (socket-error-errno c) 'ecanceled))) (pause! 100) #f])
           (socket-accept listener #f closing)))
-      (when socket
-        (start-thread
-          (lambda () (dynamic-wind void (lambda () (serve socket)) (lambda () (socket-close! socket))))
-          report-trouble))
-      (accept-all))
-    (define (report-trouble c) (when (and c (not (socket-error? c))) (report 'sign-in (text-without-values c))))
-    (start-thread (lambda () (dynamic-wind void accept-all (lambda () (socket-close! listener)))) report-trouble)
-    (let-values ([(local bound) (tcp-socket-address listener)])
-      (values (format "http://~a:~a~a" host bound path) (lambda () (socket-cancel! closing))))))
+      (when socket (serve-apart socket))
+      (accept-all listener))
+    (for-each
+      (lambda (listener)
+        (start-thread (lambda () (accept-all listener)) (lambda (c) (socket-close! listener) (report-trouble c))))
+      listeners)
+    (values (format "http://~a:~a~a" host (port-of (car listeners)) path) (lambda () (socket-cancel! closing)))))

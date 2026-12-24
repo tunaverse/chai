@@ -427,21 +427,21 @@
               [wanted? (return! (engine-presence engine) id (text params "call") outcome)])
          (when wanted? (wake-waiters! store))
          (object (field "wanted" wanted?)))]
-      [("accounts") (object (field "accounts" (list->vector (accounts-status engine))))]
-      [("sign-in") (sign-in! server client (text params "id") (text params "name") (optional-text params "account")) (object)]
+      [("accounts") (object (field "accounts" (list->vector (accounts-status engine (registry-asked)))))]
+      [("sign-in") (sign-in! server client (registry-asked) (text params "id") (text params "name") (optional-text params "account")) (object)]
       [("answer-sign-in")
        (cond [(give-to-sign-in! (sign-in-under-way server client params) (text params "text")) => wrong-param] [else (object)])]
       [("stop-sign-in") (stop-sign-in! (sign-in-under-way server client params)) (object)]
       [("sign-out")
-       (object (field "account" (sign-out! engine (text params "name") (optional-text params "account"))))]
+       (object (field "account" (sign-out! engine (registry-asked) (text params "name") (optional-text params "account"))))]
       [else (plugin-method engine method params)]))
 
   ;; It is this client's alone, and ends with it: whoever is shown the address
   ;; is also who gives back what it leads to.
-  (define (sign-in! server client id name account)
+  (define (sign-in! server client registry id name account)
     (define store (store-of server))
     (define engine (server-engine server))
-    (define registered (find-account (engine-registry engine) name))
+    (define registered (find-account registry name))
     (define (forget!)
       (with-store store
         (client-sign-ins-set! client (remp (lambda (entry) (string=? (car entry) id)) (client-sign-ins client)))))

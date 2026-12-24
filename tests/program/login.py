@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """A vendor with a login server on 127.0.0.1, which follows RFC 6749, 7636 and 8628 where they say what to refuse. Prints its
-port. /authorize stands for the page where the user agrees, at once, and /approve for the one where he types a code."""
+port. /authorize stands for the page where the user agrees, at once, and /approve and /deny for the one where he types a code.
+/next has the next requests for a token end as it says: with a status, with an error, or with no answer (hang). With /keep the
+server gives a refresh token only at the sign-in, which stays good, and does not say how long a token lasts."""
 import base64, hashlib, json, os, re, secrets, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 LASTS = float(os.environ.get("LOGIN_LASTS", "3600"))
 lock, log = threading.Lock(), []
-codes, devices, refresh, spent, access = {}, {}, set(), set(), {}
+codes, devices, refresh, spent, access, following = {}, {}, set(), set(), {}, []
+keeps = False
 
 
 class Refused(Exception):
@@ -19,10 +22,12 @@ def rule(error, ok):
         raise Refused(error)
 
 
-def new_tokens():
+def new_tokens(renewed=False):
     a, r = "access-" + secrets.token_hex(8), "refresh-" + secrets.token_hex(8)
-    refresh.add(r)
     access[a] = time.time() + LASTS
+    if keeps and renewed:
+        return {"access_token": a, "token_type": "Bearer"}
+    refresh.add(r)
     return {"access_token": a, "refresh_token": r, "token_type": "Bearer", "expires_in": LASTS}
 
 
@@ -40,11 +45,13 @@ def token(f):
             refresh.clear()
             access.clear()
         rule("invalid_grant", given in refresh)
-        refresh.remove(given)
-        spent.add(given)
-        return new_tokens()
+        if not keeps:
+            refresh.remove(given)
+            spent.add(given)
+        return new_tokens(renewed=True)
     if kind == "urn:ietf:params:oauth:grant-type:device_code":
         rule("expired_token", f.get("device_code") in devices)
+        rule("access_denied", devices[f["device_code"]]["approved"] is not False)
         rule("authorization_pending", devices[f["device_code"]]["approved"])
         del devices[f["device_code"]]
         return new_tokens()
@@ -81,9 +88,16 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             if path == "/authorize":
                 return self.answer(302, location=authorize(fields))
-            if path == "/approve":
+            if path in ("/approve", "/deny"):
                 [device] = [d for d in devices.values() if d["code"] == fields["code"]]
-                device["approved"] = True
+                device["approved"] = path == "/approve"
+                return self.answer(200, {})
+            if path == "/next":
+                following.extend(fields["answers"].split(","))
+                return self.answer(200, {})
+            if path == "/keep":
+                global keeps
+                keeps = "off" not in fields
                 return self.answer(200, {})
             if path == "/log":
                 return self.answer(200, log)
@@ -110,17 +124,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, "".join("data: %s\n\n" % json.dumps(e) for e in events).encode(), "text/event-stream")
         fields = {k: v[0] for k, v in parse_qs(body.decode()).items()}
         with lock:
+            now = following.pop(0) if following and path == "/token" else ""
+            if now == "hang" or now.isdigit() or path not in ("/device", "/token"):
+                log.append({"path": path, "at": time.time(), "answered": now})
+        if now == "hang":
+            time.sleep(20)
+        if now.isdigit():
+            return self.answer(int(now), b"<html>Bad gateway</html>", "text/html", location="/elsewhere")
+        with lock:
             if path == "/device":
-                device, code = secrets.token_hex(8), secrets.token_hex(4).upper()
-                devices[device] = {"code": code, "approved": False}
+                device, code = secrets.token_hex(8) + "+/=", secrets.token_hex(4).upper()
+                devices[device] = {"code": code, "approved": None}
                 return self.answer(200, {"device_code": device, "user_code": code, "verification_uri": "https://login.example.com/device", "interval": 0.05})
             try:
                 rule("not_found", path == "/token")
+                rule(now, not now)
                 given = token(fields)
-                log.append({"grant": fields["grant_type"], "given": given})
+                log.append({"grant": fields["grant_type"], "at": time.time(), "given": given})
                 self.answer(200, given)
             except Refused as e:
-                log.append({"grant": fields.get("grant_type"), "refused": e.args[0]})
+                log.append({"grant": fields.get("grant_type"), "at": time.time(), "refused": e.args[0]})
                 self.answer(400, {"error": e.args[0]})
 
 

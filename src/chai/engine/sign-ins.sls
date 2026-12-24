@@ -37,7 +37,7 @@
       ((sign-in-tell s) 'ended (object (optional "account" account) (optional "problem" problem))))
     (start-thread
       (lambda ()
-        (let ([result (run-hook engine (account-sign-in registered) stopped? s)] [stopped? (sign-in-over? s)])
+        (let* ([result (run-hook engine (account-sign-in registered) stopped? s)] [stopped? (sign-in-over? s)])
           (stop-sign-in! s)
           (case (ending-how result)
             [(returned) (ended #f (and (string? (ending-value result)) (ending-value result)))]
@@ -104,16 +104,15 @@
       [(raised) (values '() (text-without-values (ending-value result)))]
       [else (values '() "its plugin does not answer")]))
 
-  ;; Of all that can be signed in to.
-  (define (accounts-status engine)
+  (define (accounts-status engine registry)
     (map (lambda (entry)
            (let-values ([(accounts problem) (accounts-of engine (cdr entry))])
              (object (field "name" (car entry)) (field "accounts" (list->vector accounts)) (optional "problem" problem))))
-         (registered-accounts (engine-registry engine))))
+         (registered-accounts registry)))
 
   ;; ACCOUNT can be #f where there is only one. Gives its name.
-  (define (sign-out! engine name account)
-    (define found (find-account (engine-registry engine) name))
+  (define (sign-out! engine registry name account)
+    (define found (find-account registry name))
     (unless found (refuse 'refused (format "nothing named ~a can be signed in to" name)))
     (let-values ([(accounts problem) (accounts-of engine found)])
       (define names (map (lambda (a) (json-ref a "name")) accounts))
@@ -157,12 +156,14 @@
     (define who 'sign-in-page!)
     (check-sign-in who s)
     (check who "an http address of 127.0.0.1 or localhost" (and (string? address) (loopback-address? address)) address)
-    (let-values ([(whole close!) (open-loopback who address (lambda (fields) (take-fields! s fields)))])
-      (unless (with-sign-in s
-                (and (not (sign-in-over? s)) (begin (sign-in-closers-set! s (cons close! (sign-in-closers s))) #t)))
-        (close!)
-        (stopped))
-      whole))
+    ;; Given up in between, it would keep the port until Chai ends.
+    (undisturbed
+      (let-values ([(whole close!) (open-loopback who address (lambda (fields) (take-fields! s fields)))])
+        (unless (with-sign-in s
+                  (and (not (sign-in-over? s)) (begin (sign-in-closers-set! s (cons close! (sign-in-closers s))) #t)))
+          (close!)
+          (stopped))
+        whole)))
 
   (define (stopped) (error 'sign-in "it was stopped"))
 
