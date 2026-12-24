@@ -26,6 +26,9 @@
                 (let ([line (get-line in)]) (if (eof-object? line) (reverse lines) (loop (cons line lines)))))))
           '())))
 
+  ;; So that what is sent while a summary is made was sent when the engine dies.
+  (define-gate all-said! wait-until-all-said)
+
   ;; DIE! is kill-self! in the engine that dies, and void in the one after.
   (define (scenario-plugins folder die!)
     (define (kill-at place call) (when (equal? (call-argument call "die") place) (die!)))
@@ -79,7 +82,7 @@
           ("nested" ((call "maker")) "end")
           ("messages" ((call "helper")) ((call "work" ("action" . "message") ("work" . "helper-1") ("text" . "hi"))) "end")
           ("help" ((slowly 200 5))))
-        `("SUM" (do ,die!) "MARY"))
+        `("SUM" (do ,(lambda () (unless (eq? die! void) (wait-until-all-said)) (die!))) "MARY"))
       (tool "act" run settle)
       (tool "late" run settle)
       (tool "lost" run)
@@ -108,10 +111,12 @@
         [("branch-summary")
          (say engine "s" "m0" "m1")
          (move! engine "s" (said-id engine "s" "m1") '((summary . #t)))
-         (send! engine "s" "n")]
+         (send! engine "s" "n")
+         (all-said!)]
         [("compaction")
          (say engine "s" "m0" "m1" "m2")
-         (compact! engine "s")]
+         (compact! engine "s")
+         (all-said!)]
         [("asks")
          (send! engine "s" "asks")
          (eventually "it asks" (lambda () (busy? engine "s" "question")))

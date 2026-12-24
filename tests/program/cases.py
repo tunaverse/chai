@@ -1570,7 +1570,7 @@ def as_browser(address, **fields):
         return urllib.request.urlopen(page + "?" + urllib.parse.urlencode(dict({"state": state}, **fields)), timeout=10).status
     except urllib.error.HTTPError as e:
         return e.code
-    except urllib.error.URLError:
+    except OSError:
         return None
 
 
