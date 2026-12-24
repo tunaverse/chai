@@ -1,6 +1,6 @@
 (import (chezscheme) (test) (support) (scripted) (chai engine) (chai plugin) (only (ai) tool-name) (only (ai format) request-tools)
   (only (chai engine system) path-join ensure-folder! remove-tree! random-id)
-  (only (chai engine core) engine-registry)
+  (only (chai engine core) engine-registry) (only (chai engine errors) condition-text)
   (only (chai engine registry) call-with-registry find-registered hook-procedure))
 
 ;; Outside every project, as this one could be in some.
@@ -58,8 +58,11 @@
   (putenv "HOME" (at "home"))
   (putenv "XDG_CONFIG_HOME" (at "home/.config"))
   (for-each (lambda (name) (write! (at name) (example name)))
-    '("weather.ss" "guard.ss" "todo.ss" "checks.ss" "wording/src/wording.sls" "wording/plugin.ss" "cheer.ss" "shouting/plugin.ss"))
-  (for-each (lambda (name) (copy! (format "plugins/~a/plugin.ss" name) (at "own" name "plugin.ss"))) '("bash" "files" "search"))
+    '("weather.ss" "guard.ss" "todo.ss" "checks.ss" "allowed.ss" "wording/src/wording.sls" "wording/plugin.ss" "cheer.ss" "shouting/plugin.ss"))
+  (for-each (lambda (name) (copy! (format "plugins/~a/plugin.ss" name) (at "own" name "plugin.ss"))) '("bash" "files" "search" "rules"))
+  (write! (at "curl") "#!/bin/sh\necho \"$@\" >> \"$0.sent\"\nwhile [ ! -e \"$0.answers\" ]; do sleep 0.02; done\n")
+  (chmod (at "curl") #o755)
+  (write! (at "notify.ss") (replaced (example "notify.ss") "\"curl\"" (format "~s" (at "curl"))))
   (let-values ([(url commit)
                 (repository! "chez-shouting"
                   '(("src/shouting.sls" . "(library (shouting) (export very-loud) (import (chezscheme)) (define (very-loud text) (string-append (string-upcase text) \"!!!\")))")))])
@@ -93,13 +96,37 @@
         (say engine s "go")
         (check-equal? '("sunny in Oslo\n") (answers engine s)))))
 
-  (test "a hook and a setting keep a file from being written"
-    (with-examples '(("go" ((call "write" ("path" . "Makefile") ("content" . "x")) (call "write" ("path" . "other") ("content" . "x"))) "end"))
-      (lambda () (load-own! "files") (load-example! "guard.ss"))
+  (test "a tool that had begun when Chai ended does nothing twice, and has the user look"
+    (define (sent) (call-with-input-file (at "curl.sent") get-string-all))
+    (define session #f)
+    (with-examples '(("go" ((call "notify" ("text" . "hi"))) "end")) (lambda () (load-example! "notify.ss"))
       (lambda (engine s script work)
+        (set! session s)
+        (send! engine s "go")
+        (eventually "it is sent" (lambda () (file-exists? (at "curl.sent"))))))
+    (write! (at "curl.answers") "")
+    (wait-for-folder folder)
+    (with-examples '(("go" ((call "notify" ("text" . "hi"))) "end")) (lambda () (load-example! "notify.ss"))
+      (lambda (engine s script work)
+        (check-equal? 'waiting (wait engine session))
+        (check-equal? '(("notify" "unknown" "Chai stopped while this was sent. Look whether it arrived: hi")) (results engine session))
+        (check-equal? "-sS --fail --max-time 30 --data-raw hi https://example.com/hook\n" (sent))
         (say engine s "go")
-        (check-equal? '("denied" "done") (sort string<? (outcomes engine s)))
-        (check-equal? '(#f #t) (map (lambda (name) (file-exists? (path-join work name))) '("Makefile" "other"))))))
+        (check-equal? '("sent") (answers engine s)))))
+
+  (test "a hook and a setting keep a file from being written, however its path is written"
+    (define (writes . paths) `(("go" ,(map (lambda (path) `(call "write" ("path" . ,path) ("content" . "x"))) paths) "end")))
+    (define (try paths use! expected)
+      (with-examples (apply writes paths) use!
+        (lambda (engine s script work)
+          (say engine s "go")
+          (check-equal? expected (sort string<? (outcomes engine s)))
+          (check-equal? #f (file-exists? (path-join work "Makefile"))))))
+    (define (use!) (load-own! "files") (load-example! "guard.ss"))
+    (try '("Makefile" "./Makefile" "x/../Makefile" "other") use! '("denied" "denied" "denied" "done"))
+    ;; What the user sets stands though the plugin is loaded after it.
+    (try '("mine" "Makefile/../other") (lambda () (set-default-settings! '((protected . ("mine")))) (use!)) '("denied" "done"))
+    (try '("other") (lambda () (set-default-settings! '((protected . ()))) (use!)) '("done")))
 
   (test "a list kept with the session, about which the model is asked once more"
     (with-examples '(("go" ((call "todo" ("items" . #((("text" . "a") ("done" . #f)))))) "end") ("Your list" "end"))
@@ -110,12 +137,20 @@
         (check (exists (lambda (text) (contains? text "Your list still has 1 open items"))
                  (map (lambda (request) (format "~s" (shown request))) (script-requests script)))))))
 
-  (test "a method that begins work, whose end starts a turn"
-    (with-examples '() (lambda () (load-own! "bash") (load-example! "checks.ss"))
+  (test "a method that begins work, whose end starts a turn, once the user's settings allow it"
+    (define (run-checks engine s)
+      (call-with-registry (engine-registry engine)
+        (lambda () ((hook-procedure (find-registered (engine-registry engine) 'method "checks/run")) (list (cons "session" s))))))
+    (define (use!) (load-own! "bash" "rules") (load-example! "checks.ss"))
+    (with-examples '() (lambda () (use!) (set-default-settings! '((mode . "ask"))))
+      (lambda (engine s script work)
+        (check (contains? (guard (c [#t (condition-text c)]) (run-checks engine s) "it began") "this needs the user's approval"))
+        (check (contains? (get (last-body engine s "notice") "text") "This was not begun"))
+        (check-equal? 0 (count-of "work-begun" engine s))))
+    (with-examples '() (lambda () (use!) (parameterize ([source-directories (list folder)]) (load-code "allowed.ss")))
       (lambda (engine s script work)
         (write! (path-join work "Makefile") "test:\n\t@echo all is well\n")
-        (call-with-registry (engine-registry engine)
-          (lambda () ((hook-procedure (find-registered (engine-registry engine) 'method "checks/run")) (list (cons "session" s)))))
+        (run-checks engine s)
         (eventually "the turn after the work ends" (lambda () (pair? (bodies engine s "turn-ended"))))
         (check (contains? (format "~s" (bodies engine s "work-ended")) "all is well")))))
 
@@ -134,6 +169,17 @@
     (with-examples '(("go" ((call "yell" ("text" . "hi"))) "end")) (lambda () (load-example! "shouting/plugin.ss"))
       (lambda (engine s script work)
         (say engine s "go")
-        (check-equal? '("HI!!!") (answers engine s))))))
+        (check-equal? '("HI!!!") (answers engine s)))))
+
+  (test "the list of the interface has every name that a plugin sees"
+    (define text (call-with-input-file "docs/plugin-interface.md" get-string-all))
+    (define (name-char? c) (or (char-alphabetic? c) (char-numeric? c) (memv c '(#\- #\! #\?))))
+    (define words
+      (let loop ([chars (string->list text)] [word '()] [found '()])
+        (cond
+          [(null? chars) found]
+          [(name-char? (car chars)) (loop (cdr chars) (cons (car chars) word) found)]
+          [else (loop (cdr chars) '() (cons (list->string (reverse word)) found))])))
+    (check-equal? '() (remp (lambda (name) (member (symbol->string name) words)) (library-exports '(chai plugin))))))
 
 (dynamic-wind write-examples! run-docs (lambda () (remove-tree! folder)))

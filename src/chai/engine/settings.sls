@@ -111,14 +111,15 @@
       [(find only-of-sessions? settings) => (lambda (s) (format "~a is not a setting of one message" (car s)))]
       [else #f]))
 
-  (define lists '("tools" "without-tools" "rules" "folders"))
+  (define objects '("agent" "environment" "metadata" "plugins"))
 
   (define (settings->json settings)
     (define (setting->json s)
       (let ([name (json-value (car s))])
         (cons name
           (cond
-            [(and (null? (cdr s)) (member name lists)) '#()]
+            ;; Scheme writes an empty list and an empty object in one way.
+            [(and (null? (cdr s)) (not (member name objects))) '#()]
             [(and (string=? name "rules") (list? (cdr s))) (rules->json (cdr s))]
             [(and (string=? name "agent") (pair? (cdr s))) (settings->json (cdr s))]
             [else (json-value (cdr s))]))))

@@ -2,7 +2,7 @@
   (export
     make-registry call-with-registry call-as-plugin registry-owner-set! engine-here plugin-name-here project-folder-here
     find-registered registered
-    run-plugin! registered-plugins failed-plugins plugin-name plugin-from plugin-state plugin-problem undone-with-plugin!
+    run-plugin! plugin-patience registered-plugins failed-plugins some-failed? plugin-name plugin-from plugin-state plugin-problem undone-with-plugin!
     find-tool registered-tools
     find-provider find-agent registered-agents find-mode registered-modes registered-hooks registered-listeners
     registered-sources default-settings registry-layers registry-from registry-base default-rules
@@ -26,7 +26,8 @@
     call-environment call-work-folder call-trait wrapped-command in-environments make-services services-to-end
     intend! call-lock! call-progress! ask-user! ask-parent! question-fields call-cancelled? call-background!
     call-in-background? call-tool! call-step!)
-  (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine apart) (chai engine settings))
+  (import (chezscheme) (json) (ai) (chai engine json) (chai engine errors) (chai engine apart) (chai engine settings)
+    (only (chai engine rpc) own-methods))
 
   (define-record-type entry (nongenerative) (sealed #t) (fields kind name value plugin))
 
@@ -161,10 +162,13 @@
           gone)))
     (for-each (lambda (e) (when (eq? (entry-kind e) 'undo) ((entry-value e)))) gone))
 
-  ;; Runs THUNK as the plugin NAME, whose code is FROM. When it raises, all that
-  ;; it registered is taken back, and only a list says that it was there; but
-  ;; one that is REQUIRED? then has whoever loads it fail too, as has any of a
-  ;; project, where nobody would miss what it was to forbid.
+  ;; How long a plugin may take to load, in milliseconds.
+  (define plugin-patience (make-parameter 120000))
+
+  ;; Runs THUNK as the plugin NAME, whose code is FROM. When it raises, or takes
+  ;; too long, all that it registered is taken back, and only a list says that
+  ;; it was there; but one that is REQUIRED? then has whoever loads it fail too,
+  ;; as has any of a project, where nobody would miss what it was to forbid.
   (define (run-plugin! name from required? thunk)
     (define loader (here 'load-plugin))
     (define registry (plugin-registry loader))
@@ -183,7 +187,10 @@
                (when (or required? (registry-from registry))
                  (error #f (format "~a, which is required, did not load: ~a" (described plugin) (condition-text c))))])
       (check-name)
-      (call-as-plugin plugin thunk))
+      (let ([result (run-apart (plugin-patience) (lambda () #f) (lambda () (call-as-plugin plugin thunk)))])
+        (case (ending-how result)
+          [(raised) (raise (ending-value result))]
+          [(left) (error #f (format "it did not load within ~a s" (/ (plugin-patience) 1000.0)))])))
     (void))
 
   (define (registered-plugins registry) (reverse (registry-plugins registry)))
@@ -461,6 +468,7 @@
   ;; both JSON.
   (define (register-method! name procedure)
     (check-name 'register-method! name)
+    (when (member name own-methods) (error 'register-method! (format "~s is a method of Chai itself" name)))
     (check-procedure 'register-method! procedure)
     (register! 'register-method! 'method name (make-hook name procedure method-patience)))
   (define method-patience 60000)
@@ -477,7 +485,14 @@
   (define (defaults-in entries)
     (fold-left (lambda (settings e) (if (eq? (entry-kind e) 'defaults) (replace-fields settings (entry-value e)) settings)) '()
       (reverse entries)))
-  (define (default-settings registry) (without-fields (defaults-in (all-entries registry)) '("rules")))
+  ;; In each registry its own come before those of its plugins, whichever line
+  ;; is first, or a plugin could undo the mode that the user set.
+  (define (default-settings registry)
+    (define (defaults-of-layer layer)
+      (let-values ([(own others) (partition (lambda (e) (eq? (entry-plugin e) (registry-own layer))) (registry-entries layer))])
+        (defaults-in (append own others))))
+    (without-fields (fold-right (lambda (layer under) (replace-fields under (defaults-of-layer layer))) '() (registry-layers registry))
+      '("rules")))
   (define (defaults-of plugin)
     (defaults-in (filter (lambda (e) (eq? (entry-plugin e) plugin)) (registry-entries (plugin-registry plugin)))))
   ;; Those of one registry, a list for each plugin: (WHOSE RULE ...). WHOSE is #f

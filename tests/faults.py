@@ -171,8 +171,6 @@ FAULTS = [
      "[(null? with-new) #f]", "[#t #f]", ["manager"]),
     ("a project takes a plugin without its commit", "../manager.sls",
      "(when (and (project-folder-here) (not", "(when (and #f (not", ["agents"]),
-    ("a project's own plugin brings libraries that nobody saw", "../manager.sls",
-     "(when (and brings? project (within? folder project))", "(when #f", ["agents"]),
     ("of two libraries of one name the first is taken", "../manager.sls",
      "[(and owner (not (string=? owner folder)))", "[#f", ["manager"]),
     ("a plugin gets an older library than it needs", "../manager.sls",
@@ -267,6 +265,18 @@ FAULTS = [
      "(or (equal? (begun-end (work-begun (news-begun n))) \"shown\") (member", "(or #f (member", ["next-step"]),
     ("what a plugin begins is judged by nobody", "calls.sls",
      '[(equal? (json-ref origin "kind") "user") arguments]', "[#t arguments]", ["rules"]),
+    ("an import has its work go on", "commands.sls",
+     "(append (ends-of-what-began state)", "(append '()", ["sessions"]),
+    ("a plugin's settings count before the user's", "registry.sls",
+     "(defaults-in (append own others))", "(defaults-in (registry-entries layer))", ["loading"]),
+    ("a plugin trusts a project", PROGRAM + "projects/src/chai/projects.sls",
+     "[(and allowed? (not (may-allow?", "[(and #f allowed? (not (may-allow?", ["agents"]),
+    ("a project's plugin brings libraries that nobody was shown", "../manager.sls",
+     "(and brings? (not pinned?) (project-folder-here))", "#f", ["agents"]),
+    ("what a tool began is given up while its plugin fails", "calls.sls",
+     "(some-failed? (registry-of (attempt-engine a) state))", "#f", ["loading"]),
+    ("work before the first request knows no mode", "core.sls",
+     "(if (pair? (state-configured state)) state (with-configuration (registry-to-show engine (state-folder state)) state))", "state", ["docs"]),
     ("line endings are lost", PROGRAM + "files/src/chai/tools/files.sls",
      "(if (eq? ending 'return) (with-returns new) new)", "new", ["files"]),
 ]
@@ -305,7 +315,7 @@ def main(arguments):
         del arguments[at:at + 2]
     shutil.rmtree(COPY, ignore_errors=True)
     os.makedirs(COPY)
-    for name in ("src", "program", "plugins", "tests", "Makefile", "build.ss"):
+    for name in ("src", "program", "plugins", "docs", "tests", "Makefile", "build.ss"):
         path = os.path.join(ROOT, name)
         (shutil.copytree if os.path.isdir(path) else shutil.copy2)(path, os.path.join(COPY, name))
     for name in ("host", "net", "o2", "exe", "tests", "process"):

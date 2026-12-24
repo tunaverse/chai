@@ -398,6 +398,8 @@
     (check-equal? "Not that." (refused (lambda () (begin! engine s "no"))))
     (check (contains? (refused (lambda () (start-work! (view engine s) "none" '()))) "no tool named \"none\""))
     (check (contains? (refused (lambda () (begin! engine s "a" '(end . sometime)))) "is not one of"))
+    (send! engine s "one" 'follow-up "sent")
+    (check (contains? (refused (lambda () (begin! engine s "a" '(request . "sent")))) "made for something else"))
     (check-equal? 0 (count-of "work-begun" engine s))
     ;; Rules are for agents.
     (begin! engine s "no" '(origin . user))

@@ -343,6 +343,19 @@
         '("12 is not a value for distance" "no setting named \"place\"" "is not a value for agent"))
       (check-raises assertion-violation? (send! engine s "x" 'steer #f '((distance . 1)))))))
 
+(test "an empty list is a list for a plugin's setting too"
+  (let ([seen #f])
+    (with-script (script engine s) '()
+      ((lambda () (register-setting! 'protected '(session agent) vector?) (set-default-settings! '((protected))))
+       (agent "a" '(protected))
+       (hook 'request "looks" (lambda (session) (set! seen (session-setting session 'protected)) #f)))
+      (say engine s "x")
+      (check-equal? '#() seen)
+      (change-settings! engine s '((protected "a")))
+      (change-settings! engine s '((agent . "a")))
+      (say engine s "x")
+      (check-equal? '#() seen))))
+
 (test "a setting that no message can have is refused in one, and Chai's own names are taken"
   (with-script (script engine s) '()
     ((lambda () (register-setting! 'lasting '(session) boolean?)))

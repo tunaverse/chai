@@ -25,12 +25,12 @@
     (check-session 'session-setting session)
     (check 'session-setting "a symbol" (symbol? name) name)
     (or (json-ref (session-own session) (symbol->string name))
-        (state-setting (state-of-session session) (symbol->string name))))
+        (state-setting (configured-state (session-engine session) (state-of-session session)) (symbol->string name))))
 
   ;; The definition of the agent that it runs with, or ().
   (define (session-agent session)
     (check-session 'session-agent session)
-    (or (state-agent (state-of-session session)) '()))
+    (or (state-agent (configured-state (session-engine session) (state-of-session session))) '()))
   ;; Of every agent that there is for it.
   (define (session-agents session)
     (check-session 'session-agents session)

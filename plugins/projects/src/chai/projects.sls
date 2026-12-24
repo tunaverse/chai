@@ -174,16 +174,28 @@
               (json-ref (session-status session) "requests")))))
       settled))
 
+  ;; Only the user can say yes, or this plugin, which passes on what he said in
+  ;; another session: one that answers all that waits would have code run that
+  ;; he never saw.
+  (define (may-allow? origin)
+    (or (equal? (json-ref origin "kind") "user")
+        (and (equal? (json-ref origin "kind") "plugin") (equal? (json-ref origin "name") "projects"))))
+
   ;; A yes to what this did not ask is to nothing.
   (define (hear-answer session request answer)
-    (when (equal? (json-ref request "kind") "trust")
-      (let* ([folder (vector-ref (json-ref request "resources") 0)]
-             [asked (find (question-for? (session-id session) folder) (questions))])
-        (cond
-          [(not (equal? (json-ref answer "value") "allow")) (refuse! folder)]
-          [asked (allow! folder (or (json-ref asked "code") '()))])
-        (settle! (json-ref request "id"))))
-    #f)
+    (define allowed? (equal? (json-ref answer "value") "allow"))
+    (cond
+      [(not (equal? (json-ref request "kind") "trust")) #f]
+      [(and allowed? (not (may-allow? (json-ref answer "origin"))))
+       (deny "Only the user can say that a project is trusted.")]
+      [else
+       (let* ([folder (vector-ref (json-ref request "resources") 0)]
+              [asked (find (question-for? (session-id session) folder) (questions))])
+         (cond
+           [(not allowed?) (refuse! folder)]
+           [asked (allow! folder (or (json-ref asked "code") '()))])
+         (settle! (json-ref request "id"))
+         #f)]))
 
   ;;; ---------------------------------------------------------------- what it brings
 

@@ -17,8 +17,19 @@
       (for-each
         (lambda (w)
           (guard (c [#t (report session c)])
-            (unless (find-under-way engine session (work-call w)) (go-on-with-work! engine session w))))
+            (unless (or (find-under-way engine session (work-call w)) (go-on-with-work! engine session w))
+              (tell-of-left-work! engine session w))))
         (state-works (state-of engine session)))))
+
+  ;; Once, though Chai is started again before the plugin is put right.
+  (define (tell-of-left-work! engine session w)
+    (engine-save! engine session #f
+      (draft "notice"
+        (object (field "level" "warning") (field "work" (work-name w))
+          (field "text"
+            (format "~a is left as it is: there is no tool named ~a while a plugin has not loaded. Chai goes on with it once that loads."
+              (work-name w) (work-tool w))))
+        (string-append "left " (work-call w)))))
 
   (define (no-work name) (refuse 'out-of-date "no such work goes on" name))
 
@@ -29,7 +40,10 @@
     (when (and name (null? wanted)) (no-work name))
     (when (and (pair? wanted) (engine-problem engine))
       (refuse 'working (string-append "its work cannot be ended: " (engine-problem engine)) session))
-    (for-each (lambda (w) (tell-work-to-end! engine session w)) wanted))
+    (let ([left (remp (lambda (w) (tell-work-to-end! engine session w)) wanted)])
+      (when (pair? left)
+        (refuse 'working
+          (format "~{~a~^, ~} cannot be ended, as the tool for that is not there while a plugin has not loaded" (map work-name left)) session))))
 
   ;; Gives the name of the work.
   (define (send-call-to-background! engine session call)

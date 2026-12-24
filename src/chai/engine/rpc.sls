@@ -1,11 +1,17 @@
 (library (chai engine rpc)
-  (export protocol-version program-version read-lines! result-line error-line notification-line request-line
+  (export protocol-version program-version own-methods read-lines! result-line error-line notification-line request-line
     rpc-refuse rpc-refusal? rpc-refusal-code rpc-refusal-data
     parse-code invalid-request-code no-method-code invalid-params-code internal-code)
   (import (chezscheme) (json) (net) (chai engine json))
 
   (define protocol-version 1)
   (define program-version "0.1.0")
+
+  ;; Those that the server answers itself, before it looks for a plugin's.
+  (define own-methods
+    '("hello" "stop" "list" "create" "defaults" "delete" "state" "tree" "watch-list" "unwatch-list" "agents" "modes" "plugins"
+      "models" "history" "watch" "unwatch" "send" "take-back" "cancel" "continue" "answer" "settings" "compact" "reload" "move"
+      "read-work" "message-work" "stop-work" "send-to-background" "import" "hide" "fork" "label" "offer-tools" "tool-result"))
 
   (define parse-code -32700)
   (define invalid-request-code -32600)

@@ -1,6 +1,6 @@
 (library (chai manager)
   (export load-plugin use-plugin update-plugins! plugin-store plugin-trial)
-  (import (except (chezscheme) process) (process) (digest) (host) (chai engine system) (chai engine registry)
+  (import (except (chezscheme) process) (process) (digest) (chai engine system) (chai engine registry)
     (only (chai engine core) engine-folder) (only (chai engine errors) condition-text))
 
   ;; #f stands for the folder of the engine that loads the plugin.
@@ -267,21 +267,16 @@
   (define (plain path)
     (plain-path (if (absolute-path? path) path (path-join (current-directory) path))))
 
-  (define (within? path folder)
-    (let ([path (or (host-real-path path) path)] [folder (or (host-real-path folder) folder)])
-      (let ([n (string-length folder)])
-        (and (>= (string-length path) n) (string=? (substring path 0 n) folder)
-             (or (= (string-length path) n) (char=? (string-ref path n) #\/))))))
-
-  (define (load-folder! folder)
+  ;; PINNED? is whether a commit names all that is in FOLDER.
+  (define (load-folder! folder pinned?)
     (define manifest (path-join folder "chai.manifest"))
     (define source (path-join folder "src"))
     (define brings? (or (file-exists? manifest) (file-directory? source)))
-    (define project (project-folder-here))
-    ;; Chez reads a library itself, so nobody would be asked about it.
-    (when (and brings? project (within? folder project))
+    ;; Chez reads a library itself, so nobody would be asked about it. Where
+    ;; the folder is does not matter: a link in the project can lead anywhere.
+    (when (and brings? (not pinned?) (project-folder-here))
       (error 'load-plugin
-        "a plugin in a project's own folder can bring no libraries. It can be taken from a repository, with a commit"))
+        "in a project a plugin can bring libraries only from a repository, with use-plugin and a commit"))
     (when (file-exists? manifest) (for-each bring-library! (read-manifest manifest)))
     (when (file-directory? source)
       (add-source! source)
@@ -305,7 +300,7 @@
       (run-plugin! (if (and (string=? file "plugin") (not (string=? folder ""))) folder file) path required?
         (lambda ()
           (if whole?
-              (with-source-path 'load-plugin path (lambda (found) (load-folder! (path-parent (plain found)))))
+              (with-source-path 'load-plugin path (lambda (found) (load-folder! (path-parent (plain found)) #f)))
               (with-libraries (lambda () (load-code path))))))))
 
   (define-syntax use-plugin
@@ -337,7 +332,7 @@
                [trial (and (plugin-trial) (not commit) (string=? (car (plugin-trial)) url) (cdr (plugin-trial)))]
                [files (call-with-place place (lambda () (files-of url place (or commit trial (used-commit url place)))))])
           (unless (file-exists? (path-join files "plugin.ss")) (error 'use-plugin (format "~a has no file plugin.ss" url)))
-          (load-folder! files)))))
+          (load-folder! files #t)))))
 
   ;;; ---------------------------------------------------------------- updates
 

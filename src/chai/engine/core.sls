@@ -12,7 +12,7 @@
     lock-for! unlock-for! hold-lock!
 
     registry-at registry-of registry-to-show
-    settings-to-save with-configuration new-session-settings session-environment command-environment view-of run-hook through-hooks hook-trouble
+    settings-to-save with-configuration configured-state new-session-settings session-environment command-environment view-of run-hook through-hooks hook-trouble
     announce! events-left? next-event event-heard! engine-tell-clients engine-tell-clients-set! hold-open! release!
     held-open?)
   (import (chezscheme) (only (process) environment-variables) (ai) (chai engine json)
@@ -298,6 +298,11 @@
               #f))))
       (advance state (make-entry (+ (state-n state) 1) "" #f "settings" record 0) #f)))
 
+  ;; For whoever looks before the first request: work can begin before that, and
+  ;; the mode that the user has set must hold for it.
+  (define (configured-state engine state)
+    (if (pair? (state-configured state)) state (with-configuration (registry-to-show engine (state-folder state)) state)))
+
   ;; As clients are told them, with the agent by its name, as create takes it.
   (define (effective-settings registry state)
     (let* ([settings (without-fields (state-settings state) '("environment" "agent"))]
@@ -320,7 +325,7 @@
   ;; What a command prints is saved, and sent to a provider.
   (define (command-environment engine state)
     (without-keys (registry-of engine state)
-      (replace-fields (environment-variables) (session-environment state))))
+      (replace-fields (environment-variables) (session-environment (configured-state engine state)))))
 
   ;; What run-apart gives.
   (define (run-hook engine hook stop? . arguments)

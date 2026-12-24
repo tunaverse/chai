@@ -2,7 +2,8 @@
   (export session-status failed-plugins-field activity-of make-watch (rename (watch-through watch-place)) watch-news! watch-due?)
   (import (chezscheme) (chai engine json) (chai engine errors) (chai engine live)
     (chai engine state) (chai engine next-step) (chai engine storage) (chai engine store)
-    (chai engine tree) (chai engine registry) (chai engine core) (chai engine sessions))
+    (chai engine tree) (chai engine registry) (chai engine core) (chai engine sessions)
+    (only (chai engine calls) left-call?))
 
   (define (stopped-text state)
     (case (or (state-halted state) (state-held state))
@@ -22,6 +23,8 @@
     (define idle (idle? state))
     (define failure (session-trouble engine session))
     (define (waiting why) (values "waiting" why))
+    ;; A project that does not load must not keep its sessions from being shown.
+    (define (left? c) (guard (x [#t #f]) (left-call? engine session state c)))
     (cond
       [(and (engine-problem engine) (not idle)) (waiting (engine-problem engine))]
       [trouble (waiting (string-append "nothing can be saved: " trouble))]
@@ -32,6 +35,10 @@
        (waiting "it is not known what became of a tool call")]
       [(pair? (requests state)) (waiting (asked-kind (car (requests state))))]
       [idle (values "idle" #f)]
+      ;; With others at work it goes on, and waits only then.
+      [(and (not (session-busy? engine session)) (find left? (open-calls state)))
+       => (lambda (c)
+            (waiting (format "a call of ~a is left as it is, as there is no such tool while a plugin has not loaded" (call-state-name c))))]
       [else
        (values "working"
          (cond
@@ -66,7 +73,7 @@
       (define ended (state-ended state))
       ;; The defaults are not saved before the first request.
       (define registry (registry-to-show engine (state-folder state)))
-      (define configured (if (pair? (state-configured state)) state (with-configuration registry state)))
+      (define configured (configured-state engine state))
       (define settings (state-settings configured))
       (define-values (now why) (activity engine session state (store-trouble store)))
       (object (field "through" (state-n state)) (optional "end" (state-end state))
