@@ -183,10 +183,13 @@ def the_folder_is_private(a):
 def clients_that_leave_at_once(a):
     a.serve()
     stays = a.client()
-    for _ in range(200):
-        s = socket.socket(socket.AF_UNIX)
-        s.connect(a.socket)
-        s.close()
+    for _ in range(4):
+        for _ in range(50):
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(a.socket)
+            s.close()
+        # macOS refuses more than 128 that wait, and one that is answered has had all before it accepted.
+        a.client().close()
     turn(stays, open_session(a, stays), "s", script("m1"))
     assert a.client().hello["pid"] == a.process.pid and a.logged() == "", a.logged()
 
