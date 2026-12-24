@@ -30,8 +30,12 @@ jobs:
         run: |
           dnf -y install epel-release
           dnf -y --enablerepo=crb install git gcc make binutils cmake pkgconf-pkg-config perl unzip openssl-devel zlib-devel brotli-devel libzstd-devel ncurses-devel
+      # The runners have all of these. Homebrew would upgrade them, and compiles
+      # what it installs on Intel, which takes most of an hour.
       - if: runner.os == 'macOS'
-        run: brew install pkgconf openssl@3 brotli zstd
+        run: brew install cmake pkgconf openssl@3 brotli zstd
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
       - uses: actions/checkout@v7
         with:
           path: chai
