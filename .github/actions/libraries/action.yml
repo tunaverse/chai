@@ -6,7 +6,7 @@ runs:
     - uses: actions/checkout@v7
       with:
         repository: jaybonthius/chez-ai
-        ref: 1639d3f533fc11e3ed4bc2595a2b4fc527e27974
+        ref: 1ebb1c7ecd5ecde0b13dd182ac4ed530fd955f88
         path: chez-ai
     - uses: actions/checkout@v7
       with:
