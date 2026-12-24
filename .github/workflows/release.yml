@@ -14,22 +14,23 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    # An old system, so that the program runs on any glibc from 2.34 on.
+    # The oldest system that the program is to start on: it needs the glibc and
+    # the OpenSSL that it was linked with, or newer ones.
     container: ${{ matrix.container }}
     timeout-minutes: 60
     strategy:
       matrix:
         include:
-          - {name: linux-x86-64, runner: ubuntu-24.04, container: 'almalinux:9'}
-          - {name: linux-arm64, runner: ubuntu-24.04-arm, container: 'almalinux:9'}
+          - {name: linux-x86-64, runner: ubuntu-24.04, container: 'ubuntu:22.04'}
+          - {name: linux-arm64, runner: ubuntu-24.04-arm, container: 'ubuntu:22.04'}
           - {name: macos-arm64, runner: macos-26}
           - {name: macos-x86-64, runner: macos-26-intel}
     steps:
       # Without git, checkout gives no submodules.
       - if: runner.os == 'Linux'
         run: |
-          dnf -y install epel-release
-          dnf -y --enablerepo=crb install git gcc make binutils cmake pkgconf-pkg-config perl unzip openssl-devel zlib-devel brotli-devel libzstd-devel ncurses-devel
+          apt-get update
+          apt-get install -y git curl ca-certificates gcc g++ make binutils cmake pkg-config perl unzip libssl-dev zlib1g-dev libbrotli-dev libzstd-dev libncurses-dev
       # The runners have all of these. Homebrew would upgrade them, and compiles
       # what it installs on Intel, which takes most of an hour.
       - if: runner.os == 'macOS'
@@ -56,15 +57,48 @@ jobs:
           version=$(chai/build/bin/chai version)
           echo "$version"
           [ "$GITHUB_REF_TYPE" != tag ] || [ "$version" = "chai ${GITHUB_REF_NAME#v}" ]
+      - name: What it needs of the system
+        if: runner.os == 'Linux'
+        run: |
+          objdump -p chai/build/bin/chai | grep NEEDED
+          objdump -T chai/build/bin/chai | grep -oE '(GLIBC|OPENSSL)_[0-9.]+' | sort -uV
       - run: tar czf "chai-${{ matrix.name }}.tar.gz" -C chai/build/bin chai
       - uses: actions/upload-artifact@v7
         with:
           name: chai-${{ matrix.name }}
           path: chai-${{ matrix.name }}.tar.gz
 
+  start:
+    name: ${{ matrix.name }} on ${{ matrix.container }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [linux-x86-64, linux-arm64]
+        container: ['ubuntu:22.04', 'ubuntu:24.04']
+        include:
+          - {name: linux-x86-64, runner: ubuntu-24.04}
+          - {name: linux-arm64, runner: ubuntu-24.04-arm}
+    steps:
+      # The image has all else that the program needs.
+      - run: apt-get update && apt-get install -y openssl
+      - uses: actions/download-artifact@v8
+        with:
+          name: chai-${{ matrix.name }}
+      - run: |
+          . /etc/os-release && echo "$PRETTY_NAME"
+          tar xzf "chai-${{ matrix.name }}.tar.gz"
+          ./chai version
+          ./chai start
+          ./chai list
+          ./chai stop
+
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, start]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
