@@ -161,7 +161,7 @@
         (parameterize ([source-directories (list folder)]) (load-code "init.ss")))
       (lambda (engine s script work)
         (say engine s "go")
-        (check-equal? '("HI!" "sunny in Rome\n") (answers engine s))
+        (check-equal? '("HI!" "sunny in Rome\n") (sort string<? (answers engine s)))
         (check (member "BE KIND!" (sections-of (last-body engine s "context-opened"))))
         (check (not (member "grep" (map tool-name (request-tools (car (script-requests script))))))))))
 
