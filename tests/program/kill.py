@@ -766,6 +766,17 @@ class Trial:
                 counts["failed: " + re.sub(r"\d+", "#", r["body"].get("message", ""))[:70]] += 1
 
 
+def waiting_with(agent, sessions):
+    client, found = agent.client(), []
+    while sessions:
+        s = sessions.pop()
+        state = client.call("state", session=s)
+        found.append((s, {k: state.get(k) for k in ("activity", "reason", "turn", "open", "calls", "work", "requests", "last-turn")}))
+        found[-1][1]["last"] = [(r["n"], r["type"], r["body"].get("work") or r["body"].get("call")) for r in agent.records(s)[-12:]]
+        sessions += [c["session"] for c in state["children"]]
+    return found
+
+
 start, kills, trials, agent = time.time(), 0, 0, None
 try:
     while kills < KILLS and not problems:
@@ -799,6 +810,9 @@ try:
                 pass
             if not all(v.state and rests(v) for v in t.views.values()):
                 problem("no rest: %s" % {s: (v.state and {k: v.state.get(k) for k in ("activity", "reason", "calls", "work", "children", "queue")}) for s, v in t.views.items() if not (v.state and rests(v))})
+                # A session's state says little of its children, and one that waits can be waiting for what is not in it.
+                for s, state in waiting_with(agent, [s for s, v in t.views.items() if not (v.state and rests(v))]):
+                    print("STATE %s: %s" % (s, state))
             t.tools.kill()
             agent.kill()
             t.check()
