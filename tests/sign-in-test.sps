@@ -53,13 +53,13 @@
   (with-accounts (engine s)
     ((account "a" (by-page "http://127.0.0.1/back"))
      (account "values" (lambda (s) (error 'renew "It was refused" "secret-1")))
-     (account "chez" (lambda (s) (car "secret-2")))
+     (account "shown" (lambda (s) (errorf 'renew "~s was refused" "secret-2")))
      (account "raised" (lambda (s) (raise "secret-3"))))
     (let ([a (begin! engine "a")])
       (status-of (page-of a) "?error=access_denied&error_description=Not+you&state=" (state-of a))
       (check-equal? '(("problem" . "it was refused: Not you")) (how-ended a)))
-    (check-equal? '("It was refused" "an error in car" "an error without a message")
-      (map (lambda (name) (get (how-ended (begin! engine name)) "problem")) '("values" "chez" "raised")))))
+    (check-equal? '("It was refused" "an error in renew" "an error without a message")
+      (map (lambda (name) (get (how-ended (begin! engine name)) "problem")) '("values" "shown" "raised")))))
 
 (test "a sign-in that nobody wants any more ends, and its page with it"
   (define asked 0)
