@@ -155,6 +155,39 @@
           (with "body" (with "settings" (changed settings mode) (json-ref r "body")) r)))
     (map change-record records))
 
+  ;; What ends the work of imported records, and the calls that had begun there.
+  ;; Work that no call began would else run with nobody asked. No tool is asked
+  ;; what became of the rest, as it acts on what it saved, and that was written
+  ;; on another machine and perhaps by somebody else.
+  (define (ends-of-what-began state)
+    (define lost "This was imported, and it is not known what became of it.")
+    (define (parts text) (field "parts" (vector (object (field "type" "text") (field "text" text)))))
+    (define (ended c outcome text)
+      (draft "tool-result"
+        (object (field "call" (call-state-id c)) (field "name" (call-state-name c)) (field "outcome" outcome) (parts text))))
+    ;; What a call made ends before it does.
+    (define (ends-of c)
+      (append (apply append (map ends-of (nested-calls state (call-state-id c))))
+        (list
+          (if (eq? (call-state-status c) 'started)
+              (ended c "unknown" lost)
+              (ended c "not-run" "This was imported, and the call that made it has ended.")))))
+    (define (ends-within c)
+      (if (eq? (call-state-status c) 'started)
+          (ends-of c)
+          (apply append (map ends-within (nested-calls state (call-state-id c))))))
+    (define (ends-of-work w)
+      (define begun (work-begun w))
+      (define (end outcome text) (draft "work-ended" (object (field "work" (work-name w)) (field "outcome" outcome) (parts text))))
+      (if (and begun (not (eq? (call-state-status (begun-call begun)) 'started)))
+          (list (end "cancelled" "This had not begun when it was exported, and does not begin here."))
+          (list (end "unknown" lost)
+            (draft "notice"
+              (object (field "text" (format "It is not known what became of ~a." (work-name w))) (field "level" "warning")
+                (field "work" (work-name w)))))))
+    (append (apply append (map ends-within (remp call-state-by (open-calls state))))
+      (apply append (map ends-of-work (state-works state)))))
+
   ;; As export gives them. A turn that they leave open waits for the user. A
   ;; parent must come first, as whoever follows them back would never end.
   (define (import! engine session records)
@@ -178,8 +211,9 @@
       (and (idle? state) (null? (state-allowed state)) (null? (state-questions state)) (not (state-parent state))))
     (unless (and (pair? records) (for-all record? records) (in-order?)) (refuse 'refused "these are not the records of a session"))
     (import-session! (engine-store engine) session (without-permissions engine records)
-      (lambda (state) (if (as-it-was? state) '() (list (draft "resumed" (object (field "after" "import")))))))
-    (go-on-with-works! engine session)
+      (lambda (state)
+        (append (ends-of-what-began state)
+          (if (as-it-was? state) '() (list (draft "resumed" (object (field "after" "import"))))))))
     (wake-session! engine session))
 
   (define (fork! engine session at to)
@@ -265,6 +299,7 @@
           (wrong "nothing to answer" id)))
     (define body (asked-body asked))
     (define stop? (equal? (get "value") "stop"))
+    (define origin (or (get "origin") user-origin))
     (define (check-scope)
       (case (or (get "scope") "once")
         [("once") (void)]
@@ -274,8 +309,9 @@
     ;; Before it is saved, as one that cannot be acted on was not given.
     (define (hear-hooks)
       (define question (object (field "id" id) body))
+      (define answer (replace-fields given (field "origin" origin)))
       (through-hooks engine (registry-of engine state) 'answer (lambda () #f) #f
-        (lambda (value) (list (view-of engine session state) question given)) verdict?
+        (lambda (value) (list (view-of engine session state) question answer)) verdict?
         (lambda (said hook value next)
           (if (eq? (verdict-kind said) 'deny) (refuse 'refused (verdict-text said)) (next value)))
         (lambda (trouble hook value next) (refuse 'refused trouble))))
@@ -304,7 +340,7 @@
               (filter (lambda (f) (member (car f) '("action" "resources" "patterns"))) body))
             '())
         (if stop? (field "messages" (ids-of (state-pending state))) '())
-        (field "origin" (or (get "origin") user-origin)))
+        (field "origin" origin))
       request))
 
   ;; Of a user, or of the agent whose work it is: ORIGIN says. A question that

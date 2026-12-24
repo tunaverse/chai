@@ -1154,6 +1154,12 @@ def what_clients_can_list_find_and_take_elsewhere(a):
     c.call("watch", session=copy)
     turn(c, w, copy, script("m2"))
     refused(8, c, "import", session="x", records=[{"n": 1}])
+    # Nobody here was asked about what somebody else had begun.
+    record = lambda n, type, body: json.dumps({"n": n, "id": "r%d" % n, "type": type, "version": 1, "unknown": "stop", "time": 1, "body": body}) + "\n"
+    open(a.base + "/theirs.jsonl", "w").write(record(1, "created", {"folder": a.work}) + record(2, "work-begun", {
+        "work": "bash-1", "call": "w1", "tool": "bash", "arguments": {"command": "touch ran"}, "origin": {"kind": "user"}, "end": "shown"}))
+    theirs = a.command("import", a.base + "/theirs.jsonl").stdout.strip()
+    assert [r["body"].get("outcome") for r in a.records(theirs)] == [None, None, "cancelled"] and not os.path.exists(a.work + "/ran"), a.records(theirs)
     good(a)
 
 
