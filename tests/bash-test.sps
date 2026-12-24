@@ -51,8 +51,10 @@
 (define (took thunk)
   (let ([start (monotonic-milliseconds)]) (thunk) (- (monotonic-milliseconds) start)))
 
+;; Not grep -q, which leaves at the first match: ps can still be writing then,
+;; and says so on standard error.
 (define (alive? marker)
-  (= 0 (system (format "ps -eo args | grep -q '^sleep ~a$'" marker))))
+  (= 0 (system (format "test $(ps -eo args | grep -c '^sleep ~a$') -gt 0" marker))))
 
 (test "a command that runs too long is stopped with all it started, and its output is kept"
   (let ([result (car (run '("echo before; sleep 47.11 & sleep 47.11" 0.3)))])

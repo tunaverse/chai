@@ -345,6 +345,7 @@
         (eventually "it runs" (lambda () (pair? (bodies engine "s" "work-started"))))
         ;; It waits for the lock that the other has.
         (begin! engine "t" "a")))
+    (wait-for-folder folder)
     (call-with-engine folder (scripted-plugins script bash)
       (lambda (engine)
         (pause! 50)
@@ -369,6 +370,7 @@
         (end-work! engine "s" "bash-2")
         (check-equal? '("bash-1") (goes-on engine "s"))
         (check-equal? "cancelled" (get (last-body engine "s" "work-ended") "outcome"))))
+    (wait-for-folder folder)
     (call-with-engine folder (scripted-plugins script bash)
       (lambda (engine)
         (work-ends! engine "s" "a" (done "x"))
