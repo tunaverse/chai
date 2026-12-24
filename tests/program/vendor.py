@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """A mock vendor of three formats on 127.0.0.1. It follows the script in the user's messages, checks each request by
 the vendors' rules, and ties each reply's reasoning to everything sent before it, as Claude does. Prints its port."""
-import re, hashlib, itertools, json, os, random, socket, struct, sys, threading, time
+import faulthandler, re, hashlib, itertools, json, os, random, signal, socket, struct, sys, threading, time
 
+faulthandler.register(signal.SIGUSR1)
 LOG = open(sys.argv[1], "a", buffering=1)
 FAULTS = float(os.environ.get("MOCK_FAULTS", "0"))
 DELAY = float(os.environ.get("MOCK_DELAY", "0.002"))

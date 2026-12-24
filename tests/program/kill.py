@@ -435,7 +435,7 @@ class Trial:
                 try:
                     if "status" in files and not open(folder + "/status").read().strip():
                         groups.append(int(open(folder + "/pid").read()))
-                except ValueError:
+                except (ValueError, FileNotFoundError):  # Chai still runs, and takes the folder of a call that has ended
                     pass
         self.a.process.send_signal(signal.SIGKILL)
         for g in groups:
@@ -767,14 +767,40 @@ class Trial:
 
 
 def waiting_with(agent, sessions):
-    client, found = agent.client(), []
-    while sessions:
-        s = sessions.pop()
-        state = client.call("state", session=s)
-        found.append((s, {k: state.get(k) for k in ("activity", "reason", "turn", "open", "calls", "work", "requests", "last-turn")}))
-        found[-1][1]["last"] = [(r["n"], r["type"], r["body"].get("work") or r["body"].get("call")) for r in agent.records(s)[-12:]]
-        sessions += [c["session"] for c in state["children"]]
-    return found
+    """What the sessions and their children wait for, twice, as one that is slow looks like one that is stuck."""
+    def sample(client, sessions):
+        found, sessions = [], list(sessions)
+        while sessions:
+            s = sessions.pop()
+            try:
+                state = client.call("state", session=s)
+            except (Refused, TimeoutError) as e:
+                found.append((s, repr(e)))
+                continue
+            rows = agent.records(s)
+            requests = [e for e in agent.vendor.entries() if e.get("session") == s]
+            found.append((s, dict({k: state.get(k) for k in ("activity", "reason", "turn", "open", "calls", "work", "requests", "last-turn")}, records=len(rows),
+                                  asked=len([r for r in rows if r["type"] == "model-started"]), answered=[(e["arrived"], e.get("verdict")) for e in requests[-3:]],
+                                  last=[(r["n"], r["time"], r["type"], r["body"].get("work") or r["body"].get("call")) for r in rows[-12:]])))
+            sessions += [c["session"] for c in state["children"]]
+        return found
+    client = agent.client()
+    print("NOW", time.time())
+    first = sample(client, sessions)
+    time.sleep(10)
+    second = sample(client, sessions)
+    for when, found in (("first", first), ("later", second)):
+        for s, state in found:
+            print("STATE", when, s, state)
+    os.kill(agent.vendor.process.pid, signal.SIGUSR1)  # tells on standard error what its threads do
+    time.sleep(1)
+    pid = agent.process.pid
+    print("CONNECTIONS", subprocess.run("ss -tnp | grep -E 'pid=(%d|%d),'" % (pid, agent.vendor.process.pid), shell=True, capture_output=True, text=True).stdout)
+    for t in sorted(os.listdir("/proc/%d/task" % pid)):
+        try:
+            print("THREAD", t, open("/proc/%d/task/%s/syscall" % (pid, t)).read().split()[:3], open("/proc/%d/task/%s/stat" % (pid, t)).read().split(")")[1].split()[0])
+        except OSError as e:
+            print("THREAD", t, e)
 
 
 start, kills, trials, agent = time.time(), 0, 0, None
@@ -810,9 +836,7 @@ try:
                 pass
             if not all(v.state and rests(v) for v in t.views.values()):
                 problem("no rest: %s" % {s: (v.state and {k: v.state.get(k) for k in ("activity", "reason", "calls", "work", "children", "queue")}) for s, v in t.views.items() if not (v.state and rests(v))})
-                # A session's state says little of its children, and one that waits can be waiting for what is not in it.
-                for s, state in waiting_with(agent, [s for s, v in t.views.items() if not (v.state and rests(v))]):
-                    print("STATE %s: %s" % (s, state))
+                waiting_with(agent, [s for s, v in t.views.items() if not (v.state and rests(v))])
             t.tools.kill()
             agent.kill()
             t.check()
