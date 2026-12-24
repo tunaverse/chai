@@ -795,6 +795,7 @@ def waiting_with(agent, sessions):
     os.kill(agent.vendor.process.pid, signal.SIGUSR1)  # tells on standard error what its threads do
     time.sleep(1)
     pid = agent.process.pid
+    print("GDB", subprocess.run("sudo gdb -p %d -batch -ex 'thread apply all bt 9' 2>&1 | grep -E '^Thread|^#' | cut -c1-150" % pid, shell=True, capture_output=True, text=True).stdout)
     print("CONNECTIONS", subprocess.run("ss -tnp | grep -E 'pid=(%d|%d),'" % (pid, agent.vendor.process.pid), shell=True, capture_output=True, text=True).stdout)
     for t in sorted(os.listdir("/proc/%d/task" % pid)):
         try:

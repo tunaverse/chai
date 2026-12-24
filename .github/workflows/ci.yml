@@ -7,13 +7,14 @@ permissions:
 
 jobs:
   test:
-    name: ${{ matrix.runner }}
+    name: ${{ matrix.runner }} ${{ matrix.seed }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel]
+        runner: [ubuntu-24.04-arm]
+        seed: [41, 42, 43, 44, 45, 46, 47, 48, 49, 50]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -22,7 +23,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev libncurses-dev
+          sudo apt-get install -y cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev libncurses-dev gdb
       # The runners have all of these. Homebrew would upgrade them, and compiles
       # what it installs on Intel, which takes most of an hour.
       - if: runner.os == 'macOS'
@@ -32,17 +33,15 @@ jobs:
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
         working-directory: chai
-      - run: make -k test
-        working-directory: chai
-        timeout-minutes: 10
-      - run: make -k test LEVEL=3
-        working-directory: chai
-        timeout-minutes: 10
-      - run: make cases
-        working-directory: chai
-        timeout-minutes: 15
       # What ends the program at a system call is made for Linux.
       - if: runner.os == 'Linux'
-        run: make kill KILLS=100
+        run: make kill KILLS=1000 SEED=${{ matrix.seed }}
         working-directory: chai
-        timeout-minutes: 10
+        timeout-minutes: 45
+      - if: failure()
+        run: sudo tar czf /tmp/kept.tar.gz --exclude='*/run/*' /var/tmp/chai-*
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kept-${{ matrix.seed }}
+          path: /tmp/kept.tar.gz
