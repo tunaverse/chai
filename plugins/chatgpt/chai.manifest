@@ -1,0 +1,27 @@
+(library chez-ai
+  (git "https://github.com/jaybonthius/chez-ai.git")
+  (commit "1ebb1c7ecd5ecde0b13dd182ac4ed530fd955f88")
+  (library-directories ("src" . "build/obj/src"))
+  (build))
+(library chez-json
+  (git "https://github.com/jaybonthius/chez-json.git")
+  (commit "64e81386f3ad2e7495c74c803278334550d904de")
+  (library-directories ("src" . "build/obj/src"))
+  (build))
+(library chez-digest
+  (git "https://github.com/jaybonthius/chez-digest.git")
+  (commit "dc98451cd22fc2fb494e13a976736bc984f28a11")
+  (library-directories ("src" . "build/obj/src"))
+  (build))
+;; (libcurl layout) does not exist until the build generates it in build/gen, so that folder is a root beside src.
+(library chez-libcurl
+  (git "https://github.com/jaybonthius/chez-libcurl.git")
+  (commit "eb996d483c1da68de97d544a99c25cd7004afbf8")
+  (library-directories ("src" . "build/obj/src") ("build/gen" . "build/obj/gen"))
+  (build "make" "-s" "curl"))
+;; The listener to which the browser comes back.
+(library chez-net
+  (git "https://github.com/jaybonthius/chez-net.git")
+  (commit "c72ab5df0f71de8a6f8c0be08e9fcfe96ac7cb81")
+  (library-directories ("src" . "build/obj/src"))
+  (build "make" "-s" "layout" "LAYOUT=src/net/build/net/layout.ss"))

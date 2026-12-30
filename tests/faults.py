@@ -1,350 +1,1143 @@
-"""Puts each of these faults into a copy of the sources and checks that a test fails. A test named case:NAME is one of the
-program's.
+"""What Chai does at its limits and when something around it fails. faults.py [NAME ...]"""
 
-tests/faults.py MAKE-ARGUMENT... [--only PATTERN]
+import base64, hashlib, http.server, threading
+import resource
+from cases import *
+from commands import Terminal
+
+ROWS = 1500
+# A picture of one dot.
+DOT = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+
+def answers(c, wait=20):
+    k = c.connect(wait)
+    k.ask("hello", wait=wait)
+    return k
+
+
+def until(ready, wait=20, what=""):
+    end = time.time() + wait
+    while not ready():
+        assert time.time() < end, "no %s in %d s" % (what, wait)
+        time.sleep(0.05)
+
+
+def bad(c, kind):
+    c.lib(
+        "bad", BAD % ("(begin (load-shared-object #f) %s)" % KINDS[kind] if "foreign" in KINDS[kind] else KINDS[kind])
+    )
+
+
+def free_when_nothing_is_held():
+    c = Chai("free")
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    for i in range(8):
+        begin(c, k, "s%d" % i, script("said", *[[tool("bash", command="echo %d" % j)] for j in range(30)]))
+    said = [k.ask("free", wait=60)["was"] for i in range(6)]
+    assert said == [None] * 6, said
+    c.rest(60)
+
+
+def free_of_a_loop_in_a_session_s_own_task():
+    c = Chai("freeloop")
+    c.lib(
+        "held",
+        """#!chai
+(plugin held)
+(import (chai) (sessions))
+(define %once? #t)
+(advice-add! sessions:next-step
+  (lambda (next s)
+    (when (and %once? (equal? (sessions:id s) "victim") (eq? (car (next s)) 'ask))
+      (set! %once? #f)
+      (let loop () (loop)))
+    (next s)))
+""",
+    )
+    c.configure("(import (held))\n" + STAND_IN % 0.01)
+    c.start()
+    k = c.connect()
+    begin(c, k, "victim", "hello")
+    k.until(lambda: k.notices)
+    # Advice runs in its caller's name.
+    assert k.ask("free", wait=30)["was"] == "(sessions)"
+    k.until(lambda: ended(k, "victim"), 20)
+    assert c.records("victim")[-1]["body"]["why"] == "done"
+
+
+def out_of_files_and_back():
+    """A connection that could not be taken ends no listening."""
+    c = Chai("files")
+    c.configure(STAND_IN % 0)
+    c.start(preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (200, 200)))
+    k = answers(c)
+    held = []
+    for i in range(260):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        try:
+            s.connect(c.data + "/socket")
+            held.append(s)
+        except OSError:
+            break
+    time.sleep(2)
+    for s in held:
+        s.close()
+    time.sleep(1)
+    answers(c, 20)
+    begin(c, k, "a", script("x", [tool("bash", command="echo still")]))
+    c.rest()
+    assert [r["outcome"] for r in results(c, "a").values()] == ["done"], results(c, "a")
+
+
+def sessions_leave_memory():
+    c = Chai("leave")
+    c.lib(
+        "seen",
+        """#!chai
+(plugin seen)
+(import (chai) (sessions) (hooks))
+(hooks:add! sessions:opened
+  (lambda (s)
+    (call-with-port (open-file-output-port (string-append (getenv "HOME") "/opened") (file-options no-fail no-truncate append)
+                      (buffer-mode block) (native-transcoder))
+      (lambda (out) (put-string out (string-append (sessions:id s) "\\n"))))))
+""",
+    )
+    c.configure("(import (seen))\n(options:set! sessions:seconds-kept 1)\n" + STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    opened = lambda: read(c.home + "/opened").split() if os.path.exists(c.home + "/opened") else []
+    k.ask("create", session="watched", about=about(c))
+    k.ask("watch", session="watched")
+    for s in ("a", "parent"):
+        k.ask("create", session=s, about=about(c))
+    k.ask("send", session="a", id="1", text="hello")
+    k.ask(
+        "send",
+        session="parent",
+        id="1",
+        text=script("x", [tool("subagent", task=script("y", [tool("bash", command="sleep 3")]))]),
+    )
+    until(lambda: not c.busy() and len(c.records("parent")) > 8, 30, "rest")
+    time.sleep(4)
+    before = opened()
+    for s in ("watched", "a", "parent"):
+        k.ask("state", session=s)
+    after = opened()[len(before) :]
+    assert sorted(after) == ["a", "parent"], (before, after)
+    k.ask("send", session="a", id="2", text="again")
+    c.rest()
+    assert text_of(c.records("a")[-2]["body"]) == "You said: again"
+
+
+def output_has_a_limit():
+    c = Chai("output")
+    c.configure("(options:set! tools:most-output (* 1024 1024))\n" + STAND_IN % 0)
+    mount_small(c.data)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="yes; echo after >> ran")]))
+    c.rest(30)
+    r = list(results(c, "a").values())[0]
+    assert r["outcome"] == "failed" and "passed 1 MB" in r["text"], r
+    sizes = [os.path.getsize(os.path.join(d, "output")) for d, _, fs in os.walk(c.data + "/calls") if "output" in fs]
+    assert sizes and max(sizes) < 64 * 1024 * 1024, sizes
+    assert not os.path.exists(c.home + "/work/ran")
+
+    # What goes on writing after its call has its result.
+    begin(c, k, "b", script("x", [tool("bash", command="yes & echo started")]))
+    c.rest(30)
+    assert [r["outcome"] for r in results(c, "b").values()] == ["done"], results(c, "b")
+    until(lambda: not any(os.path.basename(os.readlink("/proc/%d/exe" % p)) == "yes" for p in c.processes()), 20, "end")
+
+    # One that left the command's session is stopped at once all the same.
+    # Some 100 MB a second: faster than that fills this disk before anything could look.
+    writer = "setsid sh -c 'while :; do head -c 262144 /dev/zero; sleep 0.002; done' & sleep 1; echo hi"
+    begin(c, k, "d", script("x", [tool("bash", command=writer)]))
+    c.rest(30)
+    (r,) = results(c, "d").values()
+    assert r["outcome"] == "failed" and "passed 1 MB" in r["text"], r
+    sizes = [os.path.getsize(os.path.join(d, "output")) for d, _, fs in os.walk(c.data + "/calls/d") if "output" in fs]
+    assert max(sizes) < 64 * 1024 * 1024, sizes
+
+
+def old_output_goes():
+    c = Chai("old")
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="echo kept in the record")]))
+    c.rest()
+    c.kill()
+    folders = [d for d, _, fs in os.walk(c.data + "/calls") if "output" in fs]
+    old = time.time() - 31 * 24 * 3600
+    for d in folders:
+        os.utime(d + "/output", (old, old))
+    c.start()
+    answers(c)
+    until(lambda: not any(os.path.exists(d + "/output") for d in folders), 30, "removal")
+    assert "kept in the record" in list(results(c, "a").values())[0]["text"]
+
+
+def on_the_disk_before_the_command_runs():
+    """A record that a call began is synced; what says that its command ran has to be too, or a loss of power has it run
+    again."""
+    if sys.platform != "linux":
+        return
+    c = Chai("synced")
+    c.configure(STAND_IN % 0)
+    synced = c.home + "/synced"
+    c.env.update(LD_PRELOAD=die_so(), SYNC_LOG=synced)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="cat " + synced)]))
+    c.rest()
+    before = results(c, "a")["5.1"]["text"].splitlines()
+    calls = c.data + "/calls"
+    for folder in (c.data, calls, calls + "/a", calls + "/a/5.1", calls + "/a/5.1/1"):
+        assert folder in before, (folder, before)
+
+
+def a_long_session(c, name, turns):
+    """Puts a session of turns into the database, as if it had been talked in."""
+    db = sqlite3.connect(c.data + "/sessions.db", timeout=20)
+    rows = [(name, 1, "created", "chai:created", 1, json.dumps({"folder": c.home + "/work"}))]
+    for i in range(turns):
+        n = 1 + 4 * i
+        reply = {
+            "asked": n + 2,
+            "format": "stand-in",
+            "vendor": "stand-in",
+            "account": "none",
+            "model": "stand-in",
+            "served-model": "stand-in",
+            "stop": "end",
+            "parts": [{"type": "text", "text": "hello " * 20}],
+        }
+        rows += [
+            (name, n + 1, "message", "k%d" % i, 1, json.dumps({"from": "user", "text": "hello " * 20})),
+            (name, n + 2, "asked", None, 1, json.dumps({"takes": [n + 1], "turn": n + 2})),
+            (name, n + 3, "reply", None, 1, json.dumps(reply)),
+            (name, n + 4, "turn-ended", None, 1, json.dumps({"why": "done", "waits": False})),
+        ]
+    db.executemany("INSERT INTO record(session, n, type, key, time, body) VALUES (?, ?, ?, ?, ?, ?)", rows)
+    db.execute("INSERT INTO session VALUES (?, NULL, 0, 0, 0, 1, NULL)", (name,))
+    db.commit()
+    db.close()
+    return 1 + 4 * turns
+
+
+def made(c):
+    c.configure(STAND_IN % 0)
+    c.start()
+    answers(c)
+    c.kill()
+
+
+def messages_while_a_session_is_opened():
+    c = Chai("opened")
+    made(c)
+    a_long_session(c, "big0", 12000)
+    for s in range(1, 6):
+        a_long_session(c, "big%d" % s, ROWS)
+    c.start()
+    ks = [c.connect() for i in range(6)]
+    ks[0].ask("hello")
+    refused, done = [], [False]
+
+    def label(k, w, s):
+        for i in range(20):
+            try:
+                k.ask("label", wait=100, session=s, id="x%d.%d" % (w, i), on=2, text="t")
+            except RuntimeError as e:
+                refused.append(str(e)[:120])
+
+    def read_tree(k):
+        while not done[0]:
+            k.ask("tree", session="big0", wait=60)
+
+    readers = [threading.Thread(target=read_tree, args=(c.connect(),)) for i in range(3)]
+    [r.start() for r in readers]
+    time.sleep(0.5)
+    for s in range(1, 6):
+        ts = [threading.Thread(target=label, args=(k, w, "big%d" % s)) for w, k in enumerate(ks)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    done[0] = True
+    [r.join() for r in readers]
+    assert not refused, "%d refused: %s" % (len(refused), set(refused))
+
+
+def client_ids_are_apart_from_chai_s_keys():
+    c = Chai("ids")
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    k.ask("create", session="a", about=about(c))
+    k.ask("send", session="a", id="chai:created", text="hello")
+    until(lambda: any(r["type"] == "message" for r in c.records("a")), 10, "message")
+    k.ask(
+        "send", session="a", id="1", text=script("x", [tool("bash", command="sleep 2; echo RESULT", background=True)])
+    )
+    until(lambda: any(r["type"] == "ended" for r in c.records("a")), 20, "background")
+    call = [r["body"]["call"] for r in c.records("a") if r["type"] == "ended"][0]
+    for id in ("end of " + call, "chai:end of " + call, "chai:task"):
+        k.ask("send", session="a", id=id, text="mine " + id)
+    until(
+        lambda: any("RESULT" in r["body"].get("text", "") and r["type"] == "message" for r in c.records("a")),
+        20,
+        "news",
+    )
+    for i in range(20):
+        k.ask("send", session="a", id="m%d" % i, text="x")
+    c.rest()
+
+
+def the_same_again():
+    c = Chai("again")
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", "one")
+    c.rest()
+    k.ask("send", session="a", id="2", text="two")
+    until(lambda: sum(r["type"] == "turn-ended" for r in c.records("a")) == 2, 20, "turn")
+    end = k.ask("state", session="a")["end"]
+    move = {"from": end, "to": 6}
+    first = k.ask("move", session="a", id="mv", **move)
+    second = k.ask("move", session="a", id="mv", **move)
+    assert first["place"] == second["place"] and first["place"], (first, second)
+    k.ask("send", session="a", id="3", text=script("x", [tool("bash", command="sleep 3")]))
+    until(lambda: any(r["type"] == "started" for r in c.records("a")), 20, "call")
+    turn = k.ask("state", session="a")["turn"]
+    assert k.ask("stop", session="a", id="st", turn=turn)["stopped"]
+    assert k.ask("stop", session="a", id="st", turn=turn)["stopped"]
+
+
+def the_client_sends_again_what_was_not_saved():
+    c = Chai("unsaved")
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    begin(c, k, "main", "one")
+    c.rest()
+    t = Terminal(c, "main")
+    t.until("-- done")
+    os.kill(c.p.pid, signal.SIGSTOP)
+    time.sleep(0.3)
+    t.type("the message of the user")
+    time.sleep(0.5)
+    c.kill()
+    c.start()
+    answers(c)
+    t.until("You said: the message of the user")
+    texts = [r["body"]["text"] for r in c.records("main") if r["type"] == "message"]
+    assert texts.count("the message of the user") == 1, texts
+    t.close()
+
+
+STALE = """#!chai
+(plugin stale)
+(import (chai) (models) (tables) (ai) (only (ai conversation) make-origin) (ai reply-builder)
+        (only (ai request) request-messages request-on-event))
+(define usleep (begin (load-shared-object #f) (foreign-procedure __collect_safe "usleep" (unsigned) int)))
+(define (%answer request)
+  (define builder (make-reply-builder (make-origin 'stale "stale" "none" "stale") (request-on-event request)))
+  (define old? (= (length (request-messages request)) 1))
+  (begin-text! builder 0)
+  ;; Deaf to a stop, as a vendor's own code can be.
+  (do ([i 0 (+ i 1)]) ((= i (if old? 12 8)))
+    (usleep (if old? 900000 200000))
+    (append-part! builder 0 (if old? "OLD " "new ")))
+  (set-stop! builder 'end "stop")
+  (finish-reply! builder))
+(define %provider (make-provider "stale" %answer))
+(tables:set! models:providers "stale" (lambda () %provider))
 """
-import os, re, shutil, subprocess, sys
 
-# name, file, what stands there, what the fault puts in its place, tests to run until one fails, and, when the fault's own
-# sign is that something never comes, what the test then says
-PROGRAM = "../../../plugins/"
 
-FAULTS = [
-    ("a decision is saved though another record came first", "store.sls",
-     "[(and expected (not (= expected (state-n state)))) #f]", "", ["turn", "tree"]),
-    ("the end of a turn empties the queue", "state.sls",
-     "(state-with (next-turn s) [ended body]", "(state-with (next-turn s) [ended body] [pending '()]",
-     ["next-step"]),
-    ("a turn that ended still owes its reply", "state.sls",
-     "[open? #f] [owed? #f]", "[open? #f]", ["next-step"]),
-    ("an unknown outcome is passed over", "next-step.sls",
-     "[(state-unknown? s)\n       (if", "[(and #f (state-unknown? s))\n       (if", ["next-step", "tools"]),
-    ("a cancel stops whatever turn there is", "commands.sls",
-     "[(not (= (or turn (state-turn s)) (state-turn s))) #f]", "", ["turn", "tree"]),
-    ("a continue takes up whatever turn there is", "state.sls",
-     '[("continue") (check-turn)]', '[("continue") (void)]', ["tree", "turn"]),
-    ("a full disk fails what the loop saves", "store.sls",
-     "(partition order-patient? orders)", "(values '() orders)", ["storage"]),
-    ("a refusal of reasoning is forgotten", "conversation.sls",
-     "(< (item-n i) (state-cut s))", "#f", ["turn"]),
-    ("the prompt is made anew for each request", "loop.sls",
-     "(context-system context)",
-     "(call-with-values (lambda () (prompt-sections engine session now)) (lambda (sections problems) (map cdr sections)))",
-     ["tree", "compaction"]),
-    ("calls have the vendor's ids", "state.sls",
-     '(format "c~a_~a" (json-ref (entry-body e) "asked") place)', "(tool-call-id part)", ["turn", "tools"]),
-    ("a hook that raises allows", "calls.sls",
-     "(lambda (trouble hook judged next) (deny trouble))",
-     "(lambda (trouble hook judged next) (next judged))", ["tools"]),
-    ("locks do not hold", "core.sls",
-     "[(or (not owner) (equal? owner me))", "[#t", ["tools"]),
-    ("locks are lost with the engine", "opening.sls",
-     "(for-each (lambda (session) (take-locks! engine session)) sessions)", "(void)", ["recovery"]),
-    ("a tool's intent is not saved", "calls.sls",
-     '(list (draft "tool-started" (object (field "call" (attempt-id a)) intent (said-first s a))))', "'()", ["recovery", "tools"]),
-    ("a call that was cut is run again", "calls.sls",
-     "(let ([outcome (settle a call)])\n      (cond\n        [(outcome? outcome) outcome]",
-     "(let ([outcome 'not-started])\n      (cond\n        [(outcome? outcome) outcome]", ["recovery"]),
-    ("a watcher's last record is not compared", "commands.sls",
-     "(equal? (stored-id known) id)", "#t", ["sessions"], "all came again"),
-    ("two engines open one folder", "system.sls",
-     "(fx= 0 (c-flock fd lock-exclusive-nonblocking))", "#t", ["storage"]),
-    ("a move is lost", "commands.sls",
-     "(save! store session (state-n s) (list (moved s)) (place-branch place))", "(list 1)", ["tree"]),
-    ("a move is made again", "commands.sls",
-     "(define before (earlier engine session request))\n      (cond\n        [before (if",
-     "(define before #f)\n      (cond\n        [before (if", ["tree"]),
-    ("a move drops what waits", "state.sls",
-     "(next-turn (add-spent s (get \"usage\") (get \"cost\")))",
-     "(state-with (next-turn (add-spent s (get \"usage\") (get \"cost\"))) [pending '()])", ["next-step"]),
-    ("a move stays on its branch", "state.sls",
-     "(with-branch next there))", "next)", ["next-step"]),
-    ("a fork copies the other branches too", "storage.sls",
-     "AND (n IN (SELECT n FROM path) OR type IN", "AND (type <> 'forked' OR type IN", ["tree"]),
-    ("the model is not told that files stayed", "tree.sls",
-     "(define changed? (changed-after? (storage store) session (state-end branch)))", "(define changed? #f)",
-     ["tree"]),
-    ("a call that has just ended is asked what became of it", "calls.sls",
-     "(if (as-it-was? engine session c)", "(if #t", ["tools"]),
-    ("a crash looks like a clean stop", "opening.sls",
-     '[else "crash"]', '[else "stop"]', ["recovery"]),
-    ("a session whose last record is a label is taken for finished", "storage.sls",
-     "AND type NOT IN ('label', 'notice', 'usage')\n              ORDER BY n DESC LIMIT 1)\n         WHERE NOT (r.type = 'created'",
-     "ORDER BY n DESC LIMIT 1)\n         WHERE NOT (r.type IN ('created', 'label')", ["recovery"],
-     "in labelled"),
-    ("a client's old connection takes the new one's place away", "presence.sls",
-     "(when (and now (eq? (cdr now) send))", "(when now", ["case:a_client_that_has_tools"], "no tool-call"),
-    ("a client's new process is taken for the old one", "client-tools.sls",
-     "[(and now run (not (string=? (car now) run)))", "[(and #f now run (not (string=? (car now) run)))", ["case:a_client_that_has_tools"], "'activity': 'working'"),
-    ("a client that has a tool is not told that its result is saved", "calls.sls",
-     "(tell-result-saved! engine session id)", "(void)", ["case:a_client_that_has_tools"], "no tool-saved"),
-    ("a part can name any file", "files.sls",
-     "[(and (content-name? name) (file-exists? (file-path folder name)))", "[(file-exists? (file-path folder name))",
-     ["case:what_is_asked_wrongly"]),
-    ("half an init.ss is enough", "../../../program/chai/main.sls",
-     "(failed-plugins registry)))\n                 problem)", "(failed-plugins registry)))\n                 #f)", ["case:an_init_that_does_not_load"]),
-    ("a command's missing folder means that it never ran", PROGRAM + "bash/src/chai/tools/bash.sls",
-     """(unknown
-           "The folder that held this command's state is gone, so it is not known whether it ran.")""", "'not-started",
-     ["case:a_missing_command_folder"], "'activity': 'idle'"),
-    ("a command that is found running is started again", PROGRAM + "bash/src/chai/tools/bash.sls",
-     "(guard (c [(i/o-error? c) #f]) (mkdir (claim folder)) #t)", "#t", ["case:commands_outlive_the_agent"]),
-    ("a command that was killed is taken to have failed", PROGRAM + "bash/src/chai/tools/bash.sls",
-     '[gone? (in-doubt folder "The command was started', '[gone? (failed "The command was started', ["case:a_command_killed_with_the_agent"],
-     "'activity': 'idle'"),
-    ("files are written over in place", PROGRAM + "files/src/chai/tools/files.sls",
-     "[over? (and stat (> (car stat) 1))]", "[over? (and stat #t)]", ["case:a_kill_at_each_step_of_a_change"]),
-    ("a file with other names is replaced", PROGRAM + "files/src/chai/tools/files.sls",
-     "[over? (and stat (> (car stat) 1))]", "[over? #f]", ["files"]),
-    ("a half-written file is left so", PROGRAM + "files/src/chai/tools/files.sls",
-     "(and (get \"over\") now", "(and #f now", ["case:a_kill_at_each_step_of_a_change"], "'activity': 'waiting'"),
-    ("what is no UTF-8 is written back as something else", PROGRAM + "files/src/chai/tools/files.sls",
-     "(unless (bytevector=? rest (string->utf8 text))\n        (error 'path \"this file is not", "(unless #t\n        (error 'path \"this file is not", ["files"]),
-    ("the end of work starts a turn after a cancel", "state.sls",
-     "[quiet? (or (state-quiet? s) (not (equal? (get \"reason\") \"done\")))]", "", ["next-step"]),
-    ("the end of work goes on with what a move left", "state.sls",
-     "[to-move? #f] [quiet? #t]", "[to-move? #f]", ["work"]),
-    ("the end of work is told again and again", "state.sls",
-     "[told (cons (get \"news\") (state-told s))]", "", ["next-step"]),
-    ("the end of work is told where its start is not shown", "state.sls",
-     "(and (member (news-work n) (state-shown s)) (not", "(and #t (not", ["next-step"]),
-    ("work is told to end with its turn", "calls.sls",
-     "(if (work-of s a)\n          (attempt-stopped? a)", "(if (work-of s a)\n          (state-cancelled? s)", ["work"]),
-    ("the locks of work are free after a restart", "calls.sls",
-     "(for-each (lambda (key) (hold-lock! engine session (work-call w) key)) (attempt-locks a))", "(void)", ["work"]),
-    ("the folder of work is taken away in a restart", "opening.sls",
-     "(append (map call-state-id (open-calls state)) (map work-call (state-works state)))", "(map call-state-id (open-calls state))", ["case:work_that_goes_on"]),
-    ("work is forgotten in a restart", "opening.sls",
-     "(append (filter (lambda (session) (works-left? engine session)) resting) sessions)", "sessions", ["work"], "the work ends"),
-    ("Chai ends although work goes on", "server.sls",
-     " (not (calls-at-work? engine))", "", ["sessions"]),
-    ("an end that is not known starts a turn", "state.sls",
-     "(not (member (get \"outcome\") '(\"unknown\" \"cancelled\")))", "#t", ["next-step", "work"]),
-    ("the user is not told of an end on another branch", "calls.sls",
-     "[(and (not (work-begun w)) (not (member name (state-shown s))))", "[#f", ["work"]),
-    ("a child is finished before its work is", "sessions.sls",
-     "(and (idle? state) (null? (state-works state)))", "(idle? state)", ["bash"]),
-    ("a command in the background of a child has no time limit", PROGRAM + "bash/src/chai/tools/bash.sls",
-     "(not (call-in-background? call)) (awaited?)", "(not (call-in-background? call))", ["bash"], "does not come to rest"),
-    ("a command that goes on keeps its first time limit", PROGRAM + "bash/src/chai/tools/bash.sls",
-     "(or (cdr (assoc \"asked\" data)) (not (call-in-background? call)) (awaited?))", "#t", ["bash"]),
-    ("a child that asks its parent leaves it waiting", "calls.sls",
-     "[(and under-way\n                ((under", "[under-way (void)]\n          [(and under-way\n                ((under", ["subagents"], "does not come to rest"),
-    ("a question that has its answer is told as open", "loop.sls",
-     "(and (not (eq? (news-about news) 'ended)) (not (still-asked?)))", "#f", ["subagents"]),
-    ("an agent that is asked again is paid for twice", "calls.sls",
-     "(let ([earlier (and old (number? (cdr f)) (json-ref old (car f)))])", "(let ([earlier #f])", ["subagents"]),
-    ("an agent with its parent's conversation has another prompt", "loop.sls",
-     "[(state-borrowed? s) '()]\n", "", ["subagents"]),
-    ("an agent with its parent's conversation has other tools", "loop.sls",
-     "(and (not (state-borrowed? s)) (tool-difference engine session s))", "(tool-difference engine session s)", ["subagents"]),
-    ("such an agent may use what its parent may", "calls.sls",
-     "[(and (state-borrowed? state) (not (tool-named name (offered))))", "[#f", ["subagents"]),
-    ("a copy names its work as the original did", "state.sls",
-     "(if (equal? (get \"outcome\") \"running\")\n               (state-with s [work-number (max (state-work-number s) (number-of (get \"work\")))]",
-     "(if (equal? (get \"outcome\") \"running\")\n               (state-with s [work-number (+ 1 (state-work-number s))]", ["work"]),
-    ("the time that a turn waits for its user counts", "state.sls",
-     "(if (and began since (null? requests)) (+ began (max 0 (- time since))) began)", "began", ["next-step", "subagents"]),
-    ("a call that another makes is not judged", "calls.sls",
-     "(case status [(new) 'check] [(allowed) 'start] [else 'settle])", "(case status [(new allowed) 'start] [else 'settle])", ["plugins"], "both ask"),
-    ("a call that another made is made again", "calls.sls",
-     "[(call-state-done? c) (saved-outcome engine session id)]\n", "", ["plugins"], "does not come to rest"),
-    ("a tool is told to end with other arguments than it began with", "calls.sls",
-     "(or (attempt-changed a) (call-state-arguments c) '())", "(or (call-state-arguments c) '())", ["plugins"]),
-    ("a hidden message leaves two replies in a row", "conversation.sls",
-     "(if from all (with-turns-of-the-user all (summary-before s from)))", "all", ["work"]),
-    ("what is imported goes on by itself", "commands.sls",
-     "(if (as-it-was? state) '() (list (draft \"resumed\" (object (field \"after\" \"import\")))))", "'()", ["sessions"]),
-    ("what is imported allows what it did elsewhere", "commands.sls",
-     "session (without-permissions engine records)", "session records", ["rules"]),
-    ("a yes for longer stands for whatever a program destroys", PROGRAM + "rules/src/chai/shell.sls",
-     "(append shells runners interpreters destroyers declarers)", "(append shells runners interpreters declarers)", ["shell"]),
-    ("records can name any file", "commands.sls",
-     "(or (not name) (content-name? name))", "#t", ["sessions"]),
-    ("a session that had no model never gets one", "loop.sls",
-     "(or (new? \"provider\") (new? \"model\"))", "#f", ["settings"]),
-    ("a plugin at a commit is that of the main branch", "../manager.sls",
-     "(or commit trial (used-commit url place))", "(or trial (used-commit url place))", ["manager"]),
-    ("a plugin is updated whenever Chai starts", "../manager.sls",
-     "(or (commit-of repository used)", "(or (begin (fetch! url repository) #f)", ["manager"]),
-    ("an update that does not load is used", "../manager.sls",
-     "[(null? with-new) #f]", "[#t #f]", ["manager"]),
-    ("a project takes a plugin without its commit", "../manager.sls",
-     "(when (and (project-folder-here) (not", "(when (and #f (not", ["agents"]),
-    ("of two libraries of one name the first is taken", "../manager.sls",
-     "[(and owner (not (string=? owner folder)))", "[#f", ["manager"]),
-    ("a plugin gets an older library than it needs", "../manager.sls",
-     "[(loaded? (vector-ref have 2))", "[#f", ["manager"]),
-    ("the libraries of a plugin that is turned off stay", "../manager.sls",
-     "(undone-with-plugin! 'load-plugin (lambda () (remove-source! source))))", "(void))", ["manager"]),
-    ("a copy stops at a call that an import had asked about again", "state.sls",
-     "'(new asked allowed)", "'(new)", ["sessions"]),
-    ("a message to work is sent again after a crash", PROGRAM + "subagents/src/chai/tools/work.sls",
-     "(message-work! session name text (call-id call))", "(message-work! session name text)", ["recovery"]),
-    ("a fork has the work of the original", "state.sls",
-     "[works '()] [news '()]\n           [quiet? #f]", "[quiet? #f]", ["next-step"]),
-    ("the model is not told of another agent", "loop.sls",
-     "[(equal? (state-agent-told s) (state-agent-mark s))\n", "[#t\n", ["settings"]),
-    ("a question that holds does not", "next-step.sls",
-     "[(and (state-holding? s) (not (state-setting s \"unattended\"))) '()]", "", ["next-step", "agents"]),
-    ("a project's own things are used without a question", PROGRAM + "projects/src/chai/projects.sls",
-     "(filter (lambda (f) (eq? (decided f) 'yes)) (projects-of folder home))", "(projects-of folder home)", ["agents"]),
-    ("a no to a folder is one to those below it", PROGRAM + "projects/src/chai/projects.sls",
-     "[(string=? nearest folder) 'no]\n      [else #f]", "[else 'no]", ["agents"]),
-    ("a rule that allows lifts one that denies", PROGRAM + "rules/src/chai/rules.sls",
-     "[(pair? denied) (deny (refusal (car denied)))]", "[(and (pair? denied) (null? allowed)) (deny (refusal (car denied)))]", ["rules"]),
-    ("the first rule that matches counts", PROGRAM + "rules/src/chai/rules.sls",
-     "      (reverse rules)))", "      rules))", ["rules"]),
-    ("only the first command of a line is judged", PROGRAM + "rules/src/chai/rules.sls",
-     "(map subject-of parts))]", "(list (subject-of (car parts))))]", ["rules"]),
-    ("a line that cannot be split passes", PROGRAM + "rules/src/chai/rules.sls",
-     "(and (not (subject-clear? subject)) (find pattern-that-stops rules))", "#f", ["rules"]),
-    ("a pattern lets through a line that cannot be split", PROGRAM + "rules/src/chai/rules.sls",
-     "(or (string=? pattern \"*\") (string=? pattern text))", "(command-matches? pattern text)", ["rules"]),
-    ("a rule does not see through a link", PROGRAM + "rules/src/chai/rules.sls",
-     "(if (string=? path real) (list path) (list path real))", "(list path)", ["rules"]),
-    ("a child is judged without its parent", PROGRAM + "rules/src/chai/rules.sls",
-     "(cons session (if parent (session-line parent) '()))", "(list session)", ["rules"]),
-    ("an answer for the session is forgotten", PROGRAM + "rules/src/chai/rules.sls",
-     "(remp (lambda (s) (answered? answers (saying-subject s) (session-folder session))) (those \"ask\"))", "(those \"ask\")", ["rules"]),
-    ("always is offered where a rule asked", PROGRAM + "rules/src/chai/rules.sls",
-     "(and (not by-rule) (for-all values patterns))", "(for-all values patterns)", ["rules"]),
-    ("a saved rule holds everywhere", PROGRAM + "rules/src/chai/rules.sls",
-     "(filter (lambda (r) (within? folder (car r))) (cdr read))", "(cdr read)", ["rules"]),
-    ("a hook lifts a denial", "calls.sls",
-     "[(eq? (verdict-kind said) 'deny) said]", "[(eq? (verdict-kind said) 'deny) (loop (cdr hooks) said)]", ["rules"]),
-    ("an answer is saved though it could not be acted on", "commands.sls",
-     "(lambda (trouble hook value next) (refuse 'refused trouble))", "(lambda (trouble hook value next) (next value))", ["rules"]),
-    ("the rule that let a call through is not saved", "calls.sls",
-     "(optional \"rule\" (attempt-rule a))", "", ["rules"]),
-    ("a message's settings stay", "state.sls",
-     "(if first (own-settings first) '())", "(if first (own-settings first) (state-own s))", ["next-step"]),
-    ("the agent's settings come before the user's", "state.sls",
-     "(only (state-by-hand s) chosen)", "'()", ["next-step", "settings"]),
-    ("a record of a later program that may be ignored loses its place", "store.sls",
-     "(make-entry (stored-n row) (stored-id row) (stored-parent row) #f '() (stored-time row))", "(make-entry (stored-n row) (stored-id row) #f #f '() (stored-time row))",
-     ["storage"]),
-    ("a hidden reply leaves its results", "state.sls",
-     "(or (and (item-asked i) (member (item-asked i) replies))", "(or #f", ["next-step", "work"]),
-    ("what was hidden is sent in the old context", "state.sls",
-     "[stale (and (state-context s) \"hidden\")]", "", ["next-step", "work"]),
-    ("what a hook made of the arguments is not saved", "calls.sls",
-     "(replace-fields (introduction s c) (optional \"arguments\" (attempt-changed a)))", "(introduction s c)", ["plugins"]),
-    ("a plugin that fails leaves what it registered", "registry.sls",
-     "(partition (lambda (e) (of-it? (entry-plugin e))) (registry-entries registry))", "(partition (lambda (e) #f) (registry-entries registry))", ["loading"]),
-    ("a plugin that was taken back can still register", "registry.sls",
-     "(unless (eq? (plugin-state plugin) 'on)", "(unless #t", ["loading"]),
-    ("a plugin takes the name that another has", "registry.sls",
-     "    (when other\n", "    (when (and #f other)\n", ["loading"]),
-    ("a project's hook takes the place of the user's", "registry.sls",
-     "(or (memq kind looked-up) (eq? (entry-plugin e) (entry-plugin old)))", "#t", ["loading"]),
-    ("a plugin that is required is left out like any other", "registry.sls",
-     "(when (or required? (registry-from registry))", "(when #f", ["loading"]),
-    ("any plugin can turn another off", "registry.sls",
-     "(unless (and (own? plugin) (not (registry-from registry)))", "(unless #t", ["loading"]),
-    ("a mode that went with its plugin is not missed", "registry.sls",
-     "(if failed? values (lambda (name) (find-provider registry name))) (lambda (name) (find-agent registry name))\n        (lambda (name) (find-mode registry name))))",
-     "(if failed? values (lambda (name) (find-provider registry name))) (lambda (name) (find-agent registry name))\n        values))", ["loading"]),
-    ("the rules of a plugin's settings take the place of the user's", "registry.sls",
-     "(cons (registry-own registry) (registered-plugins registry))", "(let ([all (registered-plugins registry)]) (if (null? all) (list (registry-own registry)) all))", ["loading"]),
-    ("an agent's own field goes on to those that it starts", "sessions.sls",
-     "(session-settings-only registry\n", "(values\n", ["settings"]),
-    ("a summary keeps what it does not cover", "loop.sls",
-     "(and kept (member (cdr kept) places))", "kept", ["plugins"], "does not come to rest"),
-    ("the first hook of a summary counts", "loop.sls",
-     "(lambda (said hook so-far next) (if (denial? said) said (next said)))", "(lambda (said hook so-far next) said)", ["plugins"]),
-    ("what a tool of begun work is about to do is not saved", "calls.sls",
-     '[work (list (draft "work-started" (object (field "work" (work-name work)) intent)))]', "[work '()]", ["work", "recovery"], "it runs|the work ends"),
-    ("begun work is asked after though it never began", "calls.sls",
-     "(if (and (work-begun w) (not-started? w)) 'start 'settle)", "'settle", ["work", "recovery"]),
-    ("a stop of what has not begun is only told", "calls.sls",
-     "(unless (and (begun-call? (attempt-call a)) (end-work!", "(unless (and #f (end-work!", ["work"]),
-    ("begun work is told on each branch", "state.sls",
-     "(cons (get \"news\") (state-told-once s))\n", "(state-told-once s)\n", ["next-step"]),
-    ("work that is only for the user is told to the model", "state.sls",
-     "(or (equal? (begun-end (work-begun (news-begun n))) \"shown\") (member", "(or #f (member", ["next-step"]),
-    ("what a plugin begins is judged by nobody", "calls.sls",
-     '[(equal? (json-ref origin "kind") "user") arguments]', "[#t arguments]", ["rules"]),
-    ("an import has its work go on", "commands.sls",
-     "(append (ends-of-what-began state)", "(append '()", ["sessions"]),
-    ("a plugin's settings count before the user's", "registry.sls",
-     "(defaults-in (append own others))", "(defaults-in (registry-entries layer))", ["loading"]),
-    ("a plugin trusts a project", PROGRAM + "projects/src/chai/projects.sls",
-     "[(and allowed? (not (may-allow?", "[(and #f allowed? (not (may-allow?", ["agents"]),
-    ("a project's plugin brings libraries that nobody was shown", "../manager.sls",
-     "(and brings? (not pinned?) (project-folder-here))", "#f", ["agents"]),
-    ("what a tool began is given up while its plugin fails", "calls.sls",
-     "(some-failed? (registry-of (attempt-engine a) state))", "#f", ["loading"]),
-    ("work before the first request knows no mode", "core.sls",
-     "(if (pair? (state-configured state)) state (with-configuration (registry-to-show engine (state-folder state)) state))", "state", ["docs"]),
-    ("line endings are lost", PROGRAM + "files/src/chai/tools/files.sls",
-     "(if (eq? ending 'return) (with-returns new) new)", "new", ["files"]),
+def a_late_piece_is_not_shown():
+    c = Chai("stale")
+    c.lib("stale", STALE)
+    c.configure('(import (stale))\n(options:set! models:model "stale/stale")\n')
+    c.start()
+    k = c.connect()
+    shown = []
+    k.log = lambda m: shown.append(m["live"]) if "live" in m else None
+    begin(c, k, "a", "old")
+    time.sleep(1.2)
+    turn = k.ask("state", session="a")["turn"]
+    k.ask("stop", session="a", id="s", turn=turn)
+    k.ask("send", session="a", id="n", text="new")
+    until(lambda: any("new" in piece for piece in shown), 20, "new reply")
+    first = [i for i, piece in enumerate(shown) if "new" in piece][0]
+    time.sleep(3)
+    assert not any("OLD" in piece for piece in shown[first:]), shown
+
+
+def time_asleep_does_not_count():
+    c = Chai("asleep")
+    c.configure("(options:set! bash:seconds 4)\n" + STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="echo $$ > ../shell; sleep 2; echo awake")]))
+    until(lambda: os.path.exists(c.home + "/shell") and read(c.home + "/shell").strip(), 20, "command")
+    group = os.getpgid(int(read(c.home + "/shell")))
+    time.sleep(0.5)
+    # As a computer that sleeps: neither Chai nor the command goes on.
+    os.kill(c.p.pid, signal.SIGSTOP)
+    os.killpg(group, signal.SIGSTOP)
+    time.sleep(8)
+    os.killpg(group, signal.SIGCONT)
+    os.kill(c.p.pid, signal.SIGCONT)
+    c.rest(30)
+    r = list(results(c, "a").values())[0]
+    assert r["outcome"] == "done" and "awake" in r["text"], r
+
+
+def long_names():
+    c = Chai("names")
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    try:
+        k.ask("create", session="会議" * 50, about=about(c))
+        raise AssertionError("a name of 300 bytes was taken")
+    except RuntimeError as e:
+        assert "cannot name a session" in str(e), e
+    name = "会議" * 24
+    begin(c, k, name, script("x", [tool("subagent", task=script("y", [tool("bash", command="echo hi")]))]))
+    c.rest()
+    child = [s for s in c.sessions() if s != name][0]
+    assert [r["outcome"] for r in results(c, child).values()] == ["done"], results(c, child)
+
+
+def copying_a_long_session():
+    c = Chai("copy")
+    made(c)
+    n = a_long_session(c, "long", 12500)
+    c.start()
+    k = answers(c)
+    other = c.connect()
+    k.ask("create", session="small", about=about(c))
+    began = time.time()
+    k.ask("state", session="long", wait=100)
+    opened = time.time() - began
+    worst, done = [0], [False]
+
+    def send():
+        i = 0
+        while not done[0]:
+            t = time.time()
+            other.ask("label", session="small", id="p%d" % i, on=1, text="t", wait=300)
+            worst[0] = max(worst[0], time.time() - t)
+            i += 1
+            time.sleep(0.01)
+
+    sender = threading.Thread(target=send)
+    sender.start()
+    time.sleep(0.3)
+    worst[0] = 0
+    k.ask("fork", session="long", at=n, new="copy", wait=300)
+    done[0] = True
+    sender.join()
+    assert c.rows("SELECT count(*) FROM record WHERE session = 'copy'")[0][0] > 50000
+    print("   the longest wait of another session was %.2f s; opening the session took %.2f s" % (worst[0], opened))
+    # Against what reading it takes on this machine, which grows with its length and not with the square of that.
+    assert worst[0] < 6 * opened + 0.3, "another session waited %.2f s, and it is read in %.2f s" % (worst[0], opened)
+    times = c.rows("SELECT time, copied FROM record WHERE session = 'copy' AND n = 2")[0]
+    assert times[0] == 1 and times[1] > 10**12, times
+
+
+PRICED = """#!chai
+(plugin priced)
+(import (chai) (models) (tables) (tools) (sessions) (ai) (only (ai conversation) make-origin make-usage) (ai reply-builder)
+        (only (ai request) request-messages request-on-event request-model))
+;; A vendor by the name of one whose prices are known. It reads a picture, then says what it was shown.
+(define (%answer request)
+  (define builder
+    (make-reply-builder (make-origin 'priced "anthropic" "none" (request-model request)) (request-on-event request)))
+  (define first? (= (length (request-messages request)) 1))
+  (begin-reasoning! builder 0)
+  (append-part! builder 0 "thought")
+  (set-part-data! builder 0 '(("signature" . "as it came")))
+  (end-part! builder 0)
+  (begin-text! builder 1)
+  (append-part! builder 1 (if first? "first" "then"))
+  (end-part! builder 1)
+  (when first?
+    (begin-tool-call! builder 2 "call-1" "read")
+    (append-part! builder 2 "{\\"path\\": \\"dot.png\\"}")
+    (end-part! builder 2)
+    (begin-tool-call! builder 3 "call-2" "structured")
+    (append-part! builder 3 "{}")
+    (end-part! builder 3))
+  (set-stop! builder (if first? 'tool-calls 'end) "stop")
+  (set-usage! builder (make-usage 10 20 30 5 3 '()))
+  (finish-reply! builder))
+(define %provider (make-provider "anthropic" %answer))
+(tables:set! models:providers "anthropic" (lambda () %provider))
+(tools:add! "structured" "x" '()
+  (lambda (call)
+    (sessions:note! (sessions:id (tools:call-session call)) "priced:note" 'priced '(("seen" . #t)))
+    (tools:make-outcome "done" "said" '() '(("lines" . 3)))))
+"""
+
+
+def what_a_record_keeps():
+    c = Chai("records")
+    c.lib("priced", PRICED)
+    c.configure('(import (priced))\n(options:set! models:model "anthropic/claude-haiku-5-5")\n')
+    with open(c.home + "/work/dot.png", "wb") as f:
+        f.write(DOT)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", "look")
+    c.rest()
+    records = c.records("a")
+    reply = [r["body"] for r in records if r["type"] == "reply"][0]
+    assert [p["type"] for p in reply["parts"]] == ["reasoning", "text", "tool-call", "tool-call"], reply
+    assert reply["parts"][0]["vendor-data"] == {"signature": "as it came"}, reply
+    assert (reply["vendor"], reply["model"], reply["tokens"]) == ("anthropic", "claude-haiku-5-5", 65), reply
+    usage = {k: reply["usage"][k] for k in ("uncached", "cache-read", "cache-write", "output", "reasoning")}
+    assert usage == {"uncached": 10, "cache-read": 20, "cache-write": 30, "output": 5, "reasoning": 3}, reply
+    assert reply["price"]["input"] > 0 and reply["price"]["output"] > 0, reply
+    ended_by = {r["body"]["call"]: r["body"] for r in records if r["type"] == "ended"}
+    picture, structured = ended_by["5.1"], ended_by["5.2"]
+    (image,) = picture["images"]
+    name = hashlib.sha256(DOT).hexdigest() + ".png"
+    assert image == {"type": "image/png", "file": name}, image
+    with open(c.data + "/pictures/" + name, "rb") as f:
+        assert f.read() == DOT
+    assert structured["data"] == {"lines": 3} and structured["text"] == "said", structured
+    note = [r for r in records if r["type"] == "note"][0]
+    assert note["body"] == {"plugin": "priced", "data": {"seen": True}}, note
+    # Without the plugin the session goes on, and the record stays.
+    c.kill()
+    c.configure('(options:set! models:model "stand-in/stand-in")\n' + STAND_IN % 0)
+    c.start()
+    k = answers(c)
+    k.ask("send", session="a", id="2", text="again")
+    c.rest()
+    assert c.records("a")[-1]["body"]["why"] == "done" and note in c.records("a"), c.records("a")[-3:]
+    k.ask("fork", session="a", at=c.records("a")[-1]["n"], new="b")
+    copied = [r for r in c.records("b") if r["type"] == "note"]
+    assert copied and copied[0]["body"] == note["body"], copied
+    first, copy = c.rows("SELECT time, copied FROM record WHERE session = 'b' AND n = 2")[0]
+    assert first == records[1]["time"] and copy > first, (first, copy)
+
+
+def locks_as_on_nfs():
+    if sys.platform != "linux":
+        return
+    c = Chai("nfs")
+    c.configure(STAND_IN % 0)
+    c.env.update(LD_PRELOAD=die_so(), FLOCK_AS_NFS="1")
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="kill -KILL 0")]))
+    c.rest(20)
+    assert "killed before its end" in list(results(c, "a").values())[0]["text"], results(c, "a")
+
+
+### A disk of a few megabytes, in a user's own namespace.
+
+GUARD = """#!chai
+(plugin guard)
+(import (chai) (tools))
+(advice-add! tools:run (lambda (next call) (next call)))
+"""
+
+
+def fill(c):
+    try:
+        with open(c.data + "/fill", "ab", 0) as f:
+            while True:
+                f.write(b"x" * 4096)
+    except OSError:
+        pass
+
+
+def a_result_is_kept_on_a_full_disk():
+    c = Chai("fullresult")
+    c.lib("guard", GUARD)
+    c.configure("(import (guard))\n" + STAND_IN % 0)
+    mount_small(c.data, "4m")
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="echo THE RESULT; sleep 2; echo ran >> ran")]))
+    until(lambda: any(r["type"] == "started" for r in c.records("a")), 20, "call")
+    time.sleep(0.5)
+    fill(c)
+    time.sleep(3)
+    os.remove(c.data + "/fill")
+    c.rest(30)
+    r = list(results(c, "a").values())[0]
+    assert r["outcome"] == "done" and "THE RESULT" in r["text"], r
+    assert read(c.home + "/work/ran").split() == ["ran"]
+
+
+def chai_listens_on_a_full_disk():
+    c = Chai("fulllisten")
+    c.configure(STAND_IN % 0)
+    mount_small(c.data, "4m")
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="sleep 3")]))
+    until(lambda: any(r["type"] == "started" for r in c.records("a")), 20, "call")
+    c.kill()
+    fill(c)
+    c.start()
+    k = c.connect()
+    k.ask("hello", wait=15)
+    until(lambda: any("disk" in t for _, t in k.notices), 20, "word of the full disk")
+    os.remove(c.data + "/fill")
+    c.rest(30)
+
+
+### What the second review found.
+
+
+def slow_disk(c, ms, files=False, **more):
+    """Has each sync of a folder, and with FILES of a file too, take so long."""
+    c.env.update(LD_PRELOAD=die_so(), SYNC_MS=str(ms), **more)
+    if files:
+        c.env["SYNC_FILES"] = "1"
+
+
+def made_and_stopped(c, extra=""):
+    """A Chai that has set itself up, so that what is done to its environment next does not slow that."""
+    c.configure(extra + STAND_IN % 0)
+    c.start()
+    answers(c)
+    c.kill()
+
+
+def beside(c, name):
+    """The temporary files that a change left or has under way beside NAME."""
+    return [f for f in os.listdir(c.home + "/work") if f.startswith(name + ".chai-")]
+
+
+def what_the_user_saves_during_an_edit_wins():
+    if sys.platform != "linux":
+        return
+    c = Chai("edited")
+    made_and_stopped(c)
+    slow_disk(c, 400, files=True)
+    c.start()
+    k = answers(c, 60)
+    edit = tool("edit", path="f", edits=[{"oldText": "one", "newText": "two"}])
+    write_it = tool("write", path="g", content="of the agent\n")
+    for name, call, how in [("f", edit, "in place"), ("f", edit, "replaced"), ("g", write_it, "in place")]:
+        path = c.home + "/work/" + name
+        write(path, "one\n")
+        session = "%s-%s" % (name, how[0])
+        begin(c, k, session, script("x", [tool("read", path=name)], [call]))
+        until(lambda: beside(c, name), 60, "temporary file")
+        if how == "replaced":
+            write(path + ".new", "one\nthe user's\n")
+            os.rename(path + ".new", path)
+        else:
+            with open(path, "a") as f:
+                f.write("the user's\n")
+        c.rest(60)
+        r = list(results(c, session).values())[-1]
+        assert r["outcome"] == "failed" and "was changed while this was made" in r["text"], (name, how, r)
+        assert read(path) == "one\nthe user's\n" and not beside(c, name), (how, read(path), beside(c, name))
+
+
+def what_an_editor_writes_into_the_old_file_wins():
+    """One that writes into the file itself, and had it open when the edit took its place."""
+    if sys.platform != "linux":
+        return
+    c = Chai("opened-before")
+    made_and_stopped(c)
+    path = c.home + "/work/f"
+    write(path, "one\n")
+    c.env.update(LD_PRELOAD=die_so(), RENAME_MS="1000")
+    c.start()
+    k = answers(c)
+    edit = tool("edit", path="f", edits=[{"oldText": "one", "newText": "two"}])
+    with open(path, "a") as editor:
+        before = os.fstat(editor.fileno()).st_ino
+        begin(c, k, "a", script("x", [tool("read", path="f")], [edit]))
+        until(lambda: os.stat(path).st_ino != before, 20, "rename")
+        editor.write("the user's\n")
+    c.rest(30)
+    r = list(results(c, "a").values())[-1]
+    assert r["outcome"] == "failed" and "was changed while this was made" in r["text"], r
+    assert read(path) == "one\nthe user's\n", read(path)
+
+
+def leftovers_of_a_change_are_removed():
+    if sys.platform != "linux":
+        return
+    c = Chai("cut")
+    made_and_stopped(c)
+    write(c.home + "/work/f", "one\n")
+    slow_disk(c, 1500, files=True)
+    c.start()
+    k = answers(c, 60)
+    begin(c, k, "a", script("x", [tool("edit", path="f", edits=[{"oldText": "one", "newText": "two"}])]))
+    until(lambda: beside(c, "f"), 60, "temporary file")
+    c.kill()
+    c.env.pop("SYNC_MS")
+    c.start()
+    answers(c)
+    c.rest()
+    assert not beside(c, "f") and read(c.home + "/work/f") in ("one\n", "two\n"), os.listdir(c.home + "/work")
+
+
+def a_note_cut_short_does_no_harm():
+    """What a Chai leaves that ends while it writes down what it is about to do."""
+    if sys.platform != "linux":
+        return
+    c = Chai("torn")
+    made_and_stopped(c)
+    path = c.home + "/work/f"
+    write(path, "one\n")
+    slow_disk(c, 1500, files=True)
+    c.start()
+    k = answers(c, 60)
+    begin(c, k, "a", script("x", [tool("edit", path="f", edits=[{"oldText": "one", "newText": "two"}])]))
+    intents = lambda: [d + "/intent" for d, _, fs in os.walk(c.data + "/calls") if "intent" in fs]
+    until(intents, 60, "note")
+    c.kill()
+    c.env.pop("SYNC_MS")
+    write(intents()[0], "")
+    # The note of the temporary file, cut off where it names the file itself.
+    (note,) = os.listdir(c.data + "/temporaries")
+    write(c.data + "/temporaries/" + note, path)
+    c.start()
+    answers(c)
+    c.rest()
+    assert read(path) == "two\n", read(path)
+    assert [r["outcome"] for r in results(c, "a").values()] == ["done"], results(c, "a")
+
+
+def a_write_that_is_refused():
+    c = Chai("refused")
+    made_and_stopped(c)
+    w = c.home + "/work/"
+    write(w + "ro", "keep\n")
+    os.chmod(w + "ro", 0o444)
+    os.symlink("../nowhere", w + "dangling")
+    c.start()
+    k = answers(c)
+    begin(c, k, "a", script("x", *[[tool("write", path=p, content="new\n")] for p in ("ro", "dangling")]))
+    c.rest()
+    ro, dangling = results(c, "a").values()
+    assert ro["outcome"] == "failed" and "read-only" in ro["text"], ro
+    assert dangling["outcome"] == "failed" and "a link to a file that is not there" in dangling["text"], dangling
+    assert read(w + "ro") == "keep\n" and os.stat(w + "ro").st_mode & 0o777 == 0o444
+    assert os.path.islink(w + "dangling") and not os.path.exists(c.home + "/nowhere")
+
+
+def a_write_that_is_refused_to_root_too():
+    """Run where the user is root, whom no mode keeps from writing."""
+    a_write_that_is_refused()
+
+
+def a_sync_holds_no_other_up():
+    if sys.platform != "linux":
+        return
+    c = Chai("slow")
+    made_and_stopped(c)
+    slow_disk(c, 2000)
+    c.configure(STAND_IN % 0.02)
+    c.start()
+    k, other = c.connect(60), c.connect(60)
+    other.ask("hello", wait=60)
+    # One that talks makes work for the collector, which waits for every thread that is not in a call it knows to wait.
+    begin(c, k, "talks", " ".join("w%d" % i for i in range(1500)))
+    for i in range(6):
+        begin(c, k, "a%d" % i, script("x", *[[tool("bash", command="echo ran")]] * 2))
+    worst, began = 0, time.time()
+    while time.time() - began < 8:
+        t = time.time()
+        other.ask("list", wait=60)
+        worst = max(worst, time.time() - t)
+        time.sleep(0.01)
+    assert worst < 1.5, "another client waited %.2f s" % worst
+
+
+def a_command_runs_only_when_told_to():
+    if sys.platform != "linux":
+        return
+    c = Chai("told")
+    made_and_stopped(c)
+    slow_disk(c, 1500)
+    c.start()
+    k = answers(c, 60)
+    begin(c, k, "a", script("x", [tool("bash", command="echo ran >> ran")]))
+    until(lambda: any("claim" in d + f for d, _, fs in os.walk(c.data + "/calls") for f in fs), 60, "claim")
+    # Chai ends before it has said that it may run.
+    c.kill()
+    time.sleep(1)
+    assert not os.path.exists(c.home + "/work/ran"), "it ran when Chai ended"
+    c.env.pop("SYNC_MS")
+    c.start()
+    answers(c)
+    c.rest()
+    assert read(c.home + "/work/ran").split() == ["ran"]
+    assert [r["outcome"] for r in results(c, "a").values()] == ["done"], results(c, "a")
+
+
+def folders_that_cannot_be_synced():
+    if sys.platform != "linux":
+        return
+    c = Chai("nosync")
+    made_and_stopped(c)
+    c.env.update(LD_PRELOAD=die_so(), SYNC_NO_FOLDERS="1")
+    c.start()
+    k = answers(c)
+    begin(c, k, "a", script("x", [tool("bash", command="echo ran >> ran"), tool("write", path="w", content="hello")]))
+    c.rest()
+    assert [r["outcome"] for r in results(c, "a").values()] == ["done", "done"], results(c, "a")
+    assert read(c.home + "/work/ran") == "ran\n" and read(c.home + "/work/w") == "hello"
+    assert c.errors().count("cannot be synced") == 1, c.errors()
+
+
+def a_search_has_the_limit_of_output():
+    c = Chai("grep")
+    c.configure("(options:set! tools:most-output (* 1024 1024))\n" + STAND_IN % 0)
+    with open(c.home + "/work/big", "w") as f:
+        for i in range(100):
+            f.write(("line %d " % i + "y" * 100 + "\n") * 2000)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("grep", pattern="y", limit=5)]))
+    c.rest()
+    (r,) = results(c, "a").values()
+    assert r["outcome"] == "failed" and "passed 1048576 bytes" in r["text"], r
+    assert not [f for _, _, fs in os.walk(c.data + "/calls") for f in fs if f == "found"], "what git wrote is kept"
+
+
+def a_message_to_a_session_that_is_leaving_memory():
+    c = Chai("evict")
+    c.lib(
+        "wide",
+        """#!chai
+(plugin wide)
+(import (chai) (sessions))
+;; The gap between the look at an idle session and its leaving, held open and marked.
+(define (%now) (let ([t (current-time 'time-monotonic)]) (+ (* 1000 (time-second t)) (div (time-nanosecond t) 1000000))))
+(advice-add! sessions:kept?
+  (lambda (next s)
+    (let ([kept (next s)])
+      (call-with-port (open-file-output-port (string-append (getenv "HOME") "/looked") (file-options no-fail))
+        values)
+      (let ([end (+ (%now) 500)]) (let wait () (when (< (%now) end) (wait))))
+      kept)))
+""",
+    )
+    c.configure("(import (wide))\n(options:set! sessions:seconds-kept 1/1000)\n" + STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    # Not watched, which would keep it.
+    k.ask("create", session="a", about=about(c))
+    k.ask("send", session="a", id="1", text="hello")
+    until(lambda: any(r["type"] == "turn-ended" for r in c.records("a")), 20, "answer")
+    if os.path.exists(c.home + "/looked"):
+        os.remove(c.home + "/looked")
+    until(lambda: os.path.exists(c.home + "/looked"), 20, "look")
+    k.ask("send", session="a", id="2", text="again")
+    until(lambda: sum(r["type"] == "turn-ended" for r in c.records("a")) == 2, 20, "answer")
+
+
+def cgroup_to_be_had():
+    """Whether this process may make control groups, as a Chai that it starts then may."""
+    try:
+        own = [l for l in read("/proc/self/cgroup").splitlines() if l.startswith("0::")][0][3:]
+        path = "/sys/fs/cgroup%s/chai-test-%d" % (own, os.getpid())
+        os.mkdir(path)
+        os.rmdir(path)
+        return True
+    except (OSError, IndexError):
+        return False
+
+
+def what_a_command_leaves_is_stopped():
+    if sys.platform != "linux":
+        return
+    c = Chai("left")
+    c.configure("(options:set! tools:most-output (* 1024 1024))\n" + STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    left = [
+        "echo one; sleep 100 &",
+        "set -m; sleep 101 > /dev/null 2>&1 & echo two",
+        "setsid sh -c 'while :; do echo y; sleep 0.1; done' & sleep 0.3; echo three",
+    ]
+    if cgroup_to_be_had():
+        left.append("setsid sleep 102 > /dev/null 2>&1 & echo four")
+    for i, command in enumerate(left):
+        begin(c, k, "s%d" % i, script("x", [tool("bash", command=command)]))
+    c.rest(30)
+
+    def running():
+        found = []
+        for pid in c.processes():
+            try:
+                found.append(os.path.basename(os.readlink("/proc/%d/exe" % pid)))
+            except OSError:
+                pass
+        return [name for name in found if name != "chai"]
+
+    for i, command in enumerate(left):
+        (r,) = results(c, "s%d" % i).values()
+        assert "What the command left running was stopped" in r["text"], (command, r["text"][-600:])
+    until(lambda: not running(), 10, "end of %s" % running())
+    assert os.path.getsize(c.data + "/calls/s2/5.1/1/output") < 100 * 1024 * 1024
+
+
+def the_keys_cannot_be_read():
+    if sys.platform != "linux" or os.geteuid() == 0:
+        return
+    c = Chai("keys")
+    c.env["ANTHROPIC_API_KEY"] = "sk-test-THEKEY-0123"
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    # The runner's parent is Chai.
+    command = (
+        "cat /proc/$(ps -o ppid= -p $PPID | tr -d ' ')/environ | tr '\\0' '\\n' | grep -c THEKEY; env | grep -c THEKEY"
+    )
+    begin(c, k, "a", script("x", [tool("bash", command=command)]))
+    c.rest()
+    (r,) = results(c, "a").values()
+    assert "Permission denied" in r["text"] and "\n0\n0\n" in r["text"], r
+
+
+def lost_output_is_said():
+    c = Chai("lost")
+    c.configure(STAND_IN % 0)
+    mount_small(c.data, "4m")
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="sleep 2; echo LOST")]))
+    until(lambda: any(r["type"] == "started" for r in c.records("a")), 20, "call")
+    time.sleep(0.5)
+    fill(c)
+    time.sleep(3)
+    os.remove(c.data + "/fill")
+    c.rest(30)
+    (r,) = results(c, "a").values()
+    assert "LOST\n" not in r["text"] and "The disk was full while this ran" in r["text"], r
+
+
+class Vendor:
+    """A server that speaks as Anthropic's does; REPLY gets the handler and the number of the request."""
+
+    def __init__(self, reply, port=0):
+        self.asked = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(h):
+                outer.asked.append(json.loads(h.rfile.read(int(h.headers["content-length"]))))
+                reply(h, len(outer.asked))
+
+            def log_message(*a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.port = self.server.server_port
+
+
+def streamed(h, text, whole=True):
+    message = {
+        "id": "m",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [],
+        "stop_reason": None,
+        "usage": {"input_tokens": 1000, "output_tokens": 1},
+    }
+    events = [
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+    ]
+    if whole:
+        events += [
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 50}},
+            {"type": "message_stop"},
+        ]
+    h.send_response(200)
+    h.send_header("content-type", "text/event-stream")
+    h.end_headers()
+    for e in events:
+        h.wfile.write(("event: %s\ndata: %s\n\n" % (e["type"], json.dumps(e))).encode())
+        h.wfile.flush()
+    if not whole:
+        h.close_connection = True
+
+
+def with_vendor(name, port, extra=""):
+    c = Chai(name)
+    c.env["MY_KEY"] = "sk-test"
+    c.configure(
+        '(import (anthropic))\n(options:set! models:model "anthropic/claude-haiku-5-5")\n'
+        '(options:set! anthropic:url "http://127.0.0.1:%d")\n'
+        '(options:set! anthropic:key \'(variable "MY_KEY"))\n%s' % (port, extra)
+    )
+    c.start()
+    return c
+
+
+def what_each_try_took_is_recorded():
+    vendor = Vendor(lambda h, n: streamed(h, "half of try %d " % n, False) if n <= 2 else streamed(h, "whole"))
+    c = with_vendor("tries", vendor.port, '(options:set! models:effort "low")\n')
+    k = c.connect()
+    begin(c, k, "a", "hi")
+    c.rest(60)
+    records = c.records("a")
+    tried = [r["body"] for r in records if r["type"] == "tried"]
+    assert [text_of(t) for t in tried] == ["half of try 1 ", "half of try 2 "], tried
+    (reply,) = [r["body"] for r in records if r["type"] == "reply"]
+    for t in tried + [reply]:
+        assert (t["model"], t["effort"], t["asked"]) == ("claude-haiku-5-5", "low", 3), t
+        assert t["tokens"] > 0 and t["cost"] > 0, t
+    state = k.ask("state", session="a")
+    assert (
+        state["spent"] == sum(t["tokens"] for t in tried + [reply])
+        and abs(state["cost"] - sum(t["cost"] for t in tried + [reply])) < 1e-9
+    ), (state, tried)
+
+
+def what_the_model_was_told_is_kept():
+    c = Chai("toldof")
+    c.configure(STAND_IN % 0)
+    write(c.home + "/work/AGENTS.md", "Be brief.\n")
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", "one")
+    c.rest()
+    k.ask("send", session="a", id="2", text="two")
+    until(lambda: sum(r["type"] == "turn-ended" for r in c.records("a")) == 2, 20, "turn")
+    write(c.home + "/work/AGENTS.md", "Be long.\n")
+    k.ask("send", session="a", id="3", text="three")
+    until(lambda: sum(r["type"] == "turn-ended" for r in c.records("a")) == 3, 20, "turn")
+    told = [r["body"] for r in c.records("a") if r["type"] == "told"]
+    assert len(told) == 2 and told[0]["tools"] == told[1]["tools"], told
+    part = lambda name: read(c.data + "/told/" + name)
+    texts = [[part(f) for f in t["system"]] for t in told]
+    assert "Be brief." in "".join(texts[0]) and "Be long." in "".join(texts[1]), texts
+    tools = json.loads(part(told[0]["tools"]))
+    assert {"bash", "edit"} <= {t["name"] for t in tools}, tools
+    k.ask("fork", session="a", at=c.records("a")[-1]["n"], new="b")
+    assert [r["body"] for r in c.records("b") if r["type"] == "told"] == told
+
+
+def what_ended_has_an_outcome():
+    c = Chai("ended")
+    c.configure(STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("bash", command="sleep 0.3; exit 3", background=True)]))
+    begin(c, k, "p", script("y", [tool("subagent", task="hello")]))
+    c.rest(30)
+    ended = lambda s: [r["body"] for r in c.records(s) if r["type"] == "message" and "call" in r["body"]]
+    (command,) = ended("a")
+    assert command["outcome"] == "failed" and command["data"] == {"exit-status": 3}, command
+    (agent,) = ended("p")
+    assert agent["outcome"] == "done", agent
+    # A field that a later Chai adds is passed over, and what has it goes on.
+    c.kill()
+    db = sqlite3.connect(c.data + "/sessions.db")
+    body = json.loads(db.execute("SELECT body FROM record WHERE session = 'a' AND n = 2").fetchone()[0])
+    body["added-later"] = True
+    db.execute("UPDATE record SET body = ? WHERE session = 'a' AND n = 2", (json.dumps(body),))
+    db.commit()
+    db.close()
+    c.start()
+    k = answers(c)
+    k.ask("send", session="a", id="again", text="again")
+    c.rest()
+    assert c.records("a")[-1]["body"]["why"] == "done"
+
+
+def a_network_that_is_away():
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    c = with_vendor("away", port)
+    k = c.connect()
+    begin(c, k, "a", "hi")
+    until(lambda: any("network is away" in t for _, t in k.notices), 30, "notice")
+    began = time.time()
+    k.ask("stop", session="a", id="s", turn=k.ask("state", session="a")["turn"])
+    c.rest(10)
+    assert time.time() - began < 3 and c.records("a")[-1]["body"]["why"] == "stopped", c.records("a")[-3:]
+    k.ask("send", session="a", id="2", text="again")
+    time.sleep(4)
+    Vendor(lambda h, n: streamed(h, "here"), port)
+    c.rest(40)
+    assert c.records("a")[-1]["body"]["why"] == "done" and text_of(c.records("a")[-2]["body"]) == "here"
+
+
+# Each of these fills its file system, or writes to it without end.
+FULL = [
+    a_result_is_kept_on_a_full_disk,
+    chai_listens_on_a_full_disk,
+    output_has_a_limit,
+    lost_output_is_said,
+    a_write_that_is_refused_to_root_too,
 ]
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-COPY = os.path.join(ROOT, "build", "faults")
-
-
-def failure(said):
-    """The first failure that says what is wrong. One that only says that something took too long can have any cause."""
-    lines, late = said.splitlines(), None
-    for i, line in enumerate(lines):
-        if "FAIL in" in line or "ERROR in" in line or "FAIL  " in line:
-            if re.search("TimeoutError|it never came|does not come to rest", line + "".join(lines[i + 1:i + 2])):
-                late = late or line + " ".join(lines[i + 1:i + 2])
-            else:
-                return line, late
-    return None, late
-
-
-def run(arguments, test):
-    what = ["cases", "ONLY=" + test[5:]] if test.startswith("case:") else ["run/tests/%s-test.sps" % test]
-    made = subprocess.run(["make", "-s", *arguments, *what], cwd=COPY, capture_output=True, text=True)
-    if test.startswith("case:") and "FAIL " not in made.stdout and made.returncode != 0:
-        sys.exit("the case did not run:\n" + made.stdout[-2000:] + made.stderr[-2000:])
-    if "problems" in made.stdout and " 0 problems" not in made.stdout:
-        sys.exit("the fault does not compile:\n" + made.stdout[-3000:] + made.stderr[-3000:])
-    return made.returncode == 0, made.stderr + made.stdout
-
-
-def main(arguments):
-    only = None
-    if "--only" in arguments:
-        at = arguments.index("--only")
-        only = arguments[at + 1]
-        del arguments[at:at + 2]
-    shutil.rmtree(COPY, ignore_errors=True)
-    os.makedirs(COPY)
-    for name in ("src", "program", "plugins", "docs", "tests", "Makefile", "build.ss"):
-        path = os.path.join(ROOT, name)
-        (shutil.copytree if os.path.isdir(path) else shutil.copy2)(path, os.path.join(COPY, name))
-    for name in ("host", "net", "o2", "exe", "tests", "process"):
-        shutil.copytree(os.path.join(ROOT, "build", name), os.path.join(COPY, "build", name))
-    missed = 0
-    for name, file, old, new, tests, *sign in FAULTS:
-        if only and not re.search(only, name):
-            continue
-        path = os.path.join(COPY, "src", "chai", "engine", file)
-        whole = open(path).read()
-        if whole.count(old) != 1:
-            sys.exit("%r is %d times in %s" % (old, whole.count(old), file))
-        open(path, "w").write(whole.replace(old, new))
-        caught = late = None
-        for test in tests:
-            passed, said = run(arguments, test)
-            if not passed:
-                found, too_late = failure(said)
-                late = late or too_late
-                found = found or (too_late if sign and too_late and re.search(sign[0], too_late) else None)
-                if found:
-                    caught = (test, found)
-                    break
-        print("%-60s %s" % (name, "caught by %s: %s" % caught if caught else "NOT CAUGHT, only late: %s" % late if late else "NOT CAUGHT"), flush=True)
-        missed += not caught
-        open(path, "w").write(whole)
-    shutil.rmtree(COPY)
-    return missed
-
+CASES = [
+    free_when_nothing_is_held,
+    free_of_a_loop_in_a_session_s_own_task,
+    out_of_files_and_back,
+    sessions_leave_memory,
+    old_output_goes,
+    *[on_a_small_disk(__file__, case) for case in FULL],
+    on_the_disk_before_the_command_runs,
+    messages_while_a_session_is_opened,
+    client_ids_are_apart_from_chai_s_keys,
+    the_same_again,
+    the_client_sends_again_what_was_not_saved,
+    a_late_piece_is_not_shown,
+    time_asleep_does_not_count,
+    long_names,
+    copying_a_long_session,
+    locks_as_on_nfs,
+    what_a_record_keeps,
+    what_the_user_saves_during_an_edit_wins,
+    what_an_editor_writes_into_the_old_file_wins,
+    leftovers_of_a_change_are_removed,
+    a_note_cut_short_does_no_harm,
+    a_write_that_is_refused,
+    a_sync_holds_no_other_up,
+    a_command_runs_only_when_told_to,
+    folders_that_cannot_be_synced,
+    a_search_has_the_limit_of_output,
+    a_message_to_a_session_that_is_leaving_memory,
+    what_a_command_leaves_is_stopped,
+    the_keys_cannot_be_read,
+    what_each_try_took_is_recorded,
+    what_the_model_was_told_is_kept,
+    what_ended_has_an_outcome,
+    a_network_that_is_away,
+]
 
 if __name__ == "__main__":
-    sys.exit(1 if main(sys.argv[1:]) else 0)
+    if sys.argv[1:2] == ["--inside"]:
+        # The home is made again inside, so that nothing of the outside's is on the small disk.
+        inside = [case for case in FULL if case.__name__ == sys.argv[2]]
+        sys.argv = sys.argv[:1]
+        run(inside)
+    else:
+        run(CASES)

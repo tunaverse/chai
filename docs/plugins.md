@@ -1,209 +1,256 @@
 # Writing plugins
 
-A plugin is Scheme that registers things with Chai: tools, hooks, listeners, settings, methods, providers, agents, sections of the prompt. Chai's own features are plugins too, in [plugins](../plugins).
+A plugin is a file of Scheme. Put yours in `~/.config/chai/lib/`, under its own name, such as `lib/clock.sls`, add the line `(import (clock))` to `~/.config/chai/init.ss`, and run `:restart`. The file starts with `#!chai` and `(plugin NAME)`. Its top-level definitions are its interface, as `NAME:definition`, less those whose names start with `%`.
 
-`~/.config/chai/init.ss` names the plugins, and `chai restart` reads it again. A plugin is a file, or a folder with `plugin.ss`, and its name is that of the file or folder. What it registers is its own:
+Chai's own plugins are made the same way. Each of them can be left out of `init.ss`, replaced, or changed from outside:
 
-- A plugin that raises while it loads, or takes longer than two minutes, is left out whole, and every session names it. The others go on. With `[required]` on its line, no turn runs until it loads.
-- Two plugins cannot register one name, and two cannot have one name. The later one fails.
-- What `init.ss` gives `set-default-settings!` itself comes before what a plugin gives it, whichever line is first.
-- `(without-plugin "search")` in `init.ss` turns off a plugin of a line above, Chai's own included. Another of its name can then take its place.
+- `advice-add!` puts a procedure of yours around one of a plugin's: it gets the procedure beneath as `next`, and calls it, changes what goes in or comes out, or does not call it.
+- `override-set!` puts a procedure of yours in the place of one of a plugin's.
+- A table, such as `tools:all` or `models:vendors`, takes entries of yours.
+- A hook, such as `sessions:opened`, calls you.
 
-A plugin sees Chez, `(ai)` and `(chai plugin)` without importing them. It can import what the program holds, such as `(json)`, `(process)`, `(net)`, `(libcurl)`, `(sqlite)`, `(digest)` and `(host)`; `(chai places)` for `(settings-folder)` and `(home)`; and the libraries of the plugins listed above it, Chai's own among them. [The plugin interface](plugin-interface.md) lists all of `(chai plugin)`.
+Code that runs for a long time on the main thread holds up every session. A call to a tool, and the request to a model, each run on a thread of their own.
 
 ## A tool
 
-`~/.config/chai/weather.ss`:
+`tools:add!` takes the tool's name, what the model is told of it, its parameters and the procedure that runs a call. Each parameter is `(NAME TYPE DESCRIPTION)`, with `optional` at the end of one that may be left out; the types are `string`, `number`, `integer`, `boolean`, `array` and `object`. Chai refuses a call whose arguments do not fit, and the model is told why.
 
-```scheme weather.ss
-(import (process))
-(define (weather call)
-  (let ([r (run-process "echo" (list "sunny in" (call-argument call "place")))])
-    (done (utf8->string (process-result-stdout r)))))
-(register-tool!
-  (make-agent-tool "weather" "The weather now at a place."
-    '(("type" . "object") ("properties" ("place" ("type" . "string"))) ("required" . #("place")))
-    weather #f #f '(reads-only (touches (action . fetch) (names "place")))))
+```scheme
+#!chai
+(plugin clock)
+(import (chai) (tools))
+
+(tools:add! "clock" "Tells the date and the time."
+  '(("offset" "number" "Hours east of Greenwich; the user's own when left out" optional))
+  (lambda (call)
+    (let ([offset (tools:argument call "offset")])
+      (date-and-time (if offset (current-date (exact (round (* 3600 offset)))) (current-date))))))
 ```
 
-The last argument says what a call touches, so that rules such as `(fetch "Oslo" deny)` work for it. A tool that says nothing counts as one that changes things. The two `#f` before it stand for `settle` and `cancel`, which a tool needs that does more than look.
+`(tools:ask! CALL TEXT CHOICES)` offers answers to pick from. A tool that runs a command outside Chai gives what it has written so far by advising `tools:output`, and ends one whose output passes `tools:most-output` bytes.
 
-## A tool that acts once
+What a command of `bash` leaves running when it ends is stopped: its control group, where Chai may make them, as under its service; its session; and whatever else has its output open. A server is run as a background command of its own.
 
-Chai can be killed at any moment, and goes on with its calls when it starts again. A tool that has not called `intend!` is run again from the top. So call `intend!` before the first thing that must not happen twice: once it returns, the call is not run again.
+The procedure returns a text, or `(tools:failed TEXT)` when it could not do what was asked. A procedure that raises fails too, with the condition's message. `(tools:make-outcome KIND TEXT IMAGES DATA)` also gives pictures, each `(("type" . "image/png") ("data" . BYTES))`, and data for programs to read, which the model is not shown.
 
-```scheme notify.ss
-(import (process))
-(define (notify call)
-  (define text (call-argument call "text"))
-  (intend! call (list (cons "text" text)))
-  (let ([r (run-process "curl" (list "-sS" "--fail" "--max-time" "30" "--data-raw" text "https://example.com/hook"))])
-    (if (exit-status-success? (process-result-status r))
-        (done "sent")
-        (failed (utf8->string (process-result-stderr r))))))
-(define (settle call data)
-  (unknown (string-append "Chai stopped while this was sent. Look whether it arrived: " (json-ref data "text"))))
-(register-tool!
-  (make-agent-tool "notify" "Tells the team something."
-    '(("type" . "object") ("properties" ("text" ("type" . "string"))) ("required" . #("text")))
-    notify settle #f '((touches (action . notify)))))
+Chai may end while a call runs. The next Chai tells the model that the call may have run, and does not run it again. A tool that can tell what happened gives two more procedures: one that goes on with such a call in place of the first, and one that ends what the call started outside Chai when the user stops it. `(tools:add! name description parameters run resume stop)`; `bash` does this.
+
+A plugin that has something of its own to keep in a session saves it with `(sessions:note! SESSION KEY 'NAME DATA)`, a record that a Chai without the plugin keeps and passes over.
+
+## A skill
+
+A skill is no plugin but instructions that a model reads when a task asks for them: a folder with a file `SKILL.md`, in the form that other agents read too. It begins with its `name`, else the folder's, and a `description`, without which it is not loaded. The folder may hold whatever else the instructions name.
+
+```markdown
+---
+name: release-notes
+description: Write the notes of a release from the commits since the last one. Use when the user asks for release notes.
+---
+
+# Release notes
+
+Read `style.md` beside this file first.
 ```
 
-| | Gets | Gives |
-|---|---|---|
-| `settle` | the call, and what `intend!` saved | an outcome, or `not-started` when nothing was done, and the tool is run again. `unknown` has the user look. Without `settle` the outcome is `unknown` |
-| `cancel` | the same, on a thread of its own, when the user stops the call | nothing. It makes what runs end, by a signal for example |
+The model is told the name, description and path of each skill, anew when they change, and reads the file with `read`. The user calls one himself with `/skill:release-notes and whatever else he says`: the model is then given the file's text with his words after it. A skill with `disable-model-invocation: true` is for the user to call, and the model is not told of it.
 
-Without `cancel`, a stop is noticed only where the tool asks `(call-cancelled? call)`. Work that `start-work!` began and that has not called `intend!` counts as not begun: a stop says so, though the tool may be busy.
+Skills are looked for in `.agents/skills` in the session's folder and each above it, in `~/.config/chai/skills` and in `~/.agents/skills`, at any depth below them. The option `skills:folders` adds more: a relative one is looked for like `.agents/skills`, another is a folder of the user's own.
 
-## A hook and a setting
-
-A hook can change or refuse what is about to happen. A setting of your own can be set for all sessions, for one, or by an agent's file.
-
-```scheme guard.ss
-(register-setting! 'protected '(session agent)
-  (lambda (value) (and (vector? value) (for-all string? (vector->list value)))))
-(define (full folder path)
-  (plain-path (if (char=? (string-ref path 0) #\/) path (string-append folder "/" path))))
-(register-hook! 'call "protected"
-  (lambda (call judged)
-    (let ([path (call-argument call "path")]
-          [protected (session-setting (call-session call) 'protected)]
-          [folder (call-folder call)])
-      (and (string? path) (not (string=? path "")) protected (not (call-trait call 'reads-only))
-           (member (full folder path) (map (lambda (p) (full folder p)) (vector->list protected)))
-           (deny (string-append path " is protected"))))))
-(set-default-settings! '((protected . ("Makefile"))))
+```scheme
+(options:set! skills:folders '("~/.pi/agent/skills" ".pi/skills"))
 ```
 
-A path can be written in several ways, such as `./Makefile`, so the hook compares whole ones. Where no setting is needed, a rule in `init.ss` does all of this: `(set-default-settings! '((rules (edit "Makefile" deny))))`. Neither sees what a command does.
+Of two skills with one name the nearer is taken, and the log says which: one of the session's folder before one above it, and those before the user's own. In one place a folder that `skills:folders` adds comes before `.agents/skills`; among the user's own, `~/.config/chai/skills` is first.
 
-A `call` hook gives `(deny "why")`, `(ask "May it?")`, or `#f` when it has nothing against the call. **Do not give `allow` for that.** `allow` is a yes in the user's place: it answers what his rules or his mode would have asked him.
+## The models of agents
 
-## Data of a session
+An agent is started with `subagent`, whose call may name a `model`, an `effort` and a `folder`, whose instructions and skills the new agent then gets. What the call does not name is the parent's. The model is told which models it may name. Two options of `subagents` limit that: `subagents:models` are those that agents may have, and `subagents:model` is the one of an agent for which none is named. Any other is refused, also the parent's own when it is not listed.
 
-`save-branch-data!` saves data with the conversation, so that it survives a restart and follows a move in the tree.
-
-```scheme todo.ss
-(define (write-list call)
-  (let ([items (call-argument call "items")])
-    (if (vector? items)
-        (begin
-          (save-branch-data! (call-session call) "todo" items)
-          (done (format "~a items" (vector-length items))))
-        (failed "items must be a list"))))
-(register-tool!
-  (make-agent-tool "todo" "Writes the list of what is to be done, whole."
-    '(("type" . "object")
-      ("properties" ("items" ("type" . "array")
-        ("items" ("type" . "object") ("properties" ("text" ("type" . "string")) ("done" ("type" . "boolean"))))))
-      ("required" . #("items")))
-    write-list #f #f '(reads-only)))
-(register-hook! 'turn-end "todo"
-  (lambda (session)
-    (let* ([list (or (branch-data session "todo") '#())]
-           [open (filter (lambda (i) (not (eq? (json-ref i "done") #t))) (vector->list list))])
-      (and (pair? open) (not (equal? list (branch-data session "todo told")))
-           (begin
-             (save-branch-data! session "todo told" list)
-             (format "Your list still has ~a open items. Do them, or say why not." (length open)))))))
+```scheme
+(options:set! subagents:models '("anthropic/claude-sonnet-5-5" "anthropic/claude-haiku-5-5"))
+(options:set! subagents:model "anthropic/claude-haiku-5-5")
 ```
 
-## Work that no model called
+## The web
 
-`start-work!` has a tool do something for the user or for your plugin. It is saved before it runs, and gone on with after a crash, as a model's work is. `register-method!` gives clients something to call.
+The plugin `web` has the tools `web_search` and `fetch`. What they give is marked as text from the network, which is not the user's word.
 
-```scheme checks.ss
-(register-method! "checks/run"
-  (lambda (params)
-    (list (cons "work"
-            (start-work! (session-named (json-ref params "session")) "bash"
-              '(("command" . "make test"))
-              '((end . starts-turn)))))))
+`web_search` asks [Exa](https://exa.ai/docs/get-started/exa-mcp), which answers without a key, with a limit that it does not tell; a key has a limit of its own, and is read from the environment variable `EXA_API_KEY` or where the option `web:exa-key` says. A SearXNG server of yours is another choice, and a plugin adds a service of its own to the table `web:engines`.
+
+```scheme
+(options:set! web:exa-key '(file "~/.config/chai/exa-key"))
 ```
 
-The end of the work starts a turn here. `joins-next` tells the model with its next request, and `shown`, which holds when `end` is left out, tells only you.
-
-What a plugin begins is judged by hooks and rules, as a model's call is. Nobody waits for an answer here, so where the user would be asked, `start-work!` raises and he gets a notice. In the mode `ask` a command is such a case, and `init.ss` must allow this one:
-
-```scheme allowed.ss
-(set-default-settings! '((mode . "ask") (rules (bash "make test" allow))))
+```scheme
+(options:set! web:engine "searxng")
+(options:set! web:searxng-url "http://127.0.0.1:8888")
 ```
 
-With `(origin . user)` among the options, no hook and no rule judges the work. Use it only where the user himself asked for what is run, and never for what a model or a file says.
+`fetch` asks no address of this computer or its network, also not by way of a redirect, unless the option `web:local` names it, as a host with or without a port. It connects directly, not through a proxy. This keeps the agent's reading of the web from reaching your own services; it does not contain an agent that has a shell.
 
-## Libraries of your own
-
-A folder plugin's `src` holds its libraries. Plugins listed after it can import them too.
-
-`wording/src/wording.sls`:
-
-```scheme wording/src/wording.sls
-(library (wording)
-  (export loud)
-  (import (chezscheme))
-  (define (loud text) (string-append (string-upcase text) "!")))
+```scheme
+(options:set! web:local '("localhost:8000"))
 ```
 
-`wording/plugin.ss`:
+It reads HTML and what is text. Any other file, such as a PDF, is kept in the session's folder of the call, and the model is told where.
 
-```scheme wording/plugin.ss
-(import (wording))
-(register-tool!
-  (make-agent-tool "shout" "Says a text loudly." '(("type" . "object") ("properties" ("text" ("type" . "string"))))
-    (lambda (call) (done (loud (call-argument call "text"))))
-    #f #f '(reads-only)))
+## Looking up what a summary left out
+
+The plugin `compaction` has the tool `recall`. It reads the session's own records, also those that a summary has taken out of what the model is shown: the user's messages, the model's replies with their calls, and the results. By words it lists the entries that have them, each with its record's number; by number it gives entries whole. It looks on the branch that the conversation is on, unless it is asked for all. What a tool got from the network is marked so there too. A summary ends by saying so.
+
+## A guard
+
+Every call of every session goes through `tools:run`, so advice on it can refuse one, change it, change what comes out of it, or ask the user first. `(tools:refused TEXT)` is the outcome of a call that did not happen. `tools:ask!` waits for the user's answer as long as it takes, through restarts, and an answer is for one call alone.
+
+```scheme
+#!chai
+(plugin guard)
+(import (chai) (tools))
+
+(define (%mentions? text words)
+  (let ([n (string-length words)])
+    (let look ([i 0])
+      (and (<= (+ i n) (string-length text))
+           (or (string=? (substring text i (+ i n)) words) (look (+ i 1)))))))
+
+(define (%ask-to-force next call)
+  (if (%mentions? (tools:argument call "command" "") "push --force")
+      (let ([answer (tools:ask! call "May the agent push with force? yes, or why not")])
+        (if (string=? answer "yes") (next call) (tools:refused (string-append "The user did not allow it: " answer))))
+      (next call)))
+
+(advice-add! tools:run %ask-to-force)
 ```
 
-A second plugin that uses them, listed below the first:
+A guard that raises refuses the call, and Chai says which plugin it was. A guard reads the command as text, so it prevents mistakes; it does not contain an agent that has a shell.
 
-```scheme cheer.ss
-(import (wording))
-(register-prompt-section! "cheer" (lambda (session) (loud "be kind")))
+## A loop
+
+Each session that is in memory has one task, which runs `sessions:drive`; one at rest that nobody watches leaves memory after `sessions:seconds-kept` seconds. The `agent-loop` plugin overrides it, and another loop does the same. `sessions:next-step` gives what comes next, worked out from the saved records, so a loop holds nothing that a restart would lose:
+
+| Step | What a loop does |
+|---|---|
+| `(ask)` | `models:reply!` asks the model and saves what it says |
+| `(run call ...)` | `tools:run-calls!` runs calls at one time |
+| `(stop call ...)` | `tools:stop-calls!` stops them |
+| `(make-room)` | `sessions:make-room!` summarises: what fills the window, or what a move leaves |
+| `(end why)` | `sessions:end-turn!` ends the turn |
+| `(rest)` | `sessions:wait-for-work` waits |
+
+This one runs one call at a time and makes at most ten requests a turn. To use it, write `(import (careful-loop))` in place of `(use-plugin agent-loop)`.
+
+```scheme
+#!chai
+(plugin careful-loop)
+(import (chai) (sessions) (models) (tools))
+
+(define (%live s)
+  (let loop ([requests 0])
+    (let ([step (sessions:next-step s)])
+      (case (car step)
+        [(ask)
+         (cond
+           [(< requests 10) (models:reply! s (tools:offered)) (loop (+ requests 1))]
+           [else (sessions:end-turn! s "it made ten requests") (loop 0)])]
+        [(run) (tools:run-calls! s (list (cadr step))) (loop requests)]
+        [(stop) (tools:stop-calls! s (cdr step)) (loop requests)]
+        [(make-room) (sessions:make-room! s) (loop requests)]
+        [(end) (sessions:end-turn! s (cadr step)) (loop 0)]
+        [(rest) (sessions:wait-for-work s) (loop 0)]))))
+
+(override-set! sessions:drive %live)
 ```
 
-A library's name must be one that neither Chai nor another plugin has. Compiled code is kept in Chai's data folder.
+## A model vendor
 
-## Libraries from elsewhere
+Chai asks models through [chez-ai](https://github.com/jaybonthius/chez-ai). A vendor is an entry in the table `models:providers`: a name, and a procedure of no arguments that gives a chez-ai provider. Its models are named `NAME/ID`, as in the option `models:model` and the client's `:model`. A plugin that imports chez-ai names it, and what it imports, in a `chai.manifest` beside it; a plugin in `lib/` can use what `models` has brought.
 
-`chai.manifest`, beside `plugin.ss`, names each library by its Git address and commit, as `tuna.manifest` does for Tuna. It names every library that the plugin imports, and every one that those import.
+A vendor that speaks one of the three common formats takes a few lines. `(anthropic CREDENTIAL)` speaks Messages, `(openai CREDENTIAL)` Responses and `(openai-compatible NAME URL CREDENTIAL)` Chat Completions, and `(at-url PROVIDER URL)` gives the first two another address. A credential is `(key-from-variable NAME)`, `(key-from-file PATH)`, `(key-from-command LINE)` or `(renewed-credential PROCEDURE)`. For a key from one of the first three, `models:add-key-provider!` adds the vendor, as the `anthropic` and `openai` plugins do.
 
-```scheme shouting/chai.manifest
-(library chez-shouting
-  (git "https://github.com/someone/chez-shouting.git")
-  (commit "0000000000000000000000000000000000000000")
-  (library-directories ("src" . "build/obj/src")))
+A provider that does everything itself is `(make-provider NAME PROCEDURE)`. Its procedure gets a request and returns a reply, on a thread of its own. This one says back what it is told, and runs what it is told to run. Use it by `(import (parrot))` and `(options:set! models:model "parrot/parrot")` in `init.ss`.
+
+```scheme
+#!chai
+(plugin parrot)
+(import (chai) (models) (tables) (json) (ai) (only (ai request) request-messages request-model))
+
+(define (%field object name) (cdr (assoc name object)))
+
+(define (%answer request)
+  (let* ([last (message->json (car (reverse (request-messages request))))]
+         [text (%field (vector-ref (%field last "parts") 0) "text")]
+         [run? (and (string=? (%field last "role") "user") (> (string-length text) 4) (string=? (substring text 0 4) "run "))])
+    (json->message
+      `(("role" . "assistant") ("format" . "parrot") ("vendor" . "parrot") ("account" . "none")
+        ("model" . ,(request-model request)) ("served-model" . ,(request-model request))
+        ("parts" . ,(if run?
+                        (vector `(("type" . "tool-call") ("id" . "1") ("name" . "bash")
+                                  ("arguments" . ,(json->string `(("command" . ,(substring text 4 (string-length text))))))))
+                        (vector `(("type" . "text") ("text" . ,text)))))
+        ("stop" . ,(if run? "tool-calls" "end"))))))
+
+(define %provider (make-provider "parrot" %answer))
+(tables:set! models:providers "parrot" (lambda () %provider))
 ```
 
-```scheme shouting/plugin.ss
-(import (shouting))
-(register-tool!
-  (make-agent-tool "yell" "Says a text very loudly." '(("type" . "object") ("properties" ("text" ("type" . "string"))))
-    (lambda (call) (done (very-loud (call-argument call "text"))))
-    #f #f '(reads-only)))
+A provider that wants its text shown as it comes calls the request's `on-event`, which `(ai reply-builder)` does for it. One that does not stop when its request is cancelled is left behind after three seconds, and what it sends then is not shown.
+
+## A command
+
+`chai COMMAND NAME [ARGUMENT]...`, with two words or more, runs a command of the plugin NAME: its module `(NAME command)` defines `run`, which gets COMMAND and the arguments as texts, and whose conditions are told in the terminal. It runs in a process of its own, which reads no more of `init.ss` than where the plugins are, whether or not Chai runs, so it shares with Chai only what both keep in files. This one is `lib/hello/command.sls`, and is run by `chai greet hello you`.
+
+```scheme
+#!chai
+(plugin (hello command))
+(import (chai))
+
+(define (run verb . names)
+  (unless (string=? verb "greet") (errorf #f "it is: chai greet hello NAME..."))
+  (printf "hello~{ ~a~}\n" names))
 ```
 
-One process holds one version of a library. When two plugins name one library, the newer commit serves both if it contains the older, so list the plugin with the newer one first. Otherwise the later plugin fails and says why. A library that needs a C build is refused.
+## A vendor with a sign-in
 
-## Plugins in init.ss
+A vendor whose keys last a short while gives a renewed credential: its procedure returns a key and how many milliseconds it lasts. Chai asks again when the key is over or refused. What it renews from, here a token that the user got from the vendor, stays in a file that only the user can read. When the token has ended, the turn fails with what to do, and the next message tries again.
 
-```scheme init.ss
-(load-plugin "weather.ss")
-(load-plugin "guard.ss" [required])
-(load-plugin "wording/plugin.ss")
-(load-plugin "cheer.ss")
-(use-plugin "https://github.com/someone/chai-todo")
-(without-plugin "search")
+```scheme
+#!chai
+(plugin acme)
+(import (chai) (models) (tables) (options) (json) (libcurl) (only (ai) anthropic at-url renewed-credential))
+
+(options:define-option url "https://api.acme.example" string? "Where Acme's API is.")
+
+(define (%token-file) (string-append (getenv "HOME") "/.config/chai/acme-token"))
+
+(define (%sign-in-again why)
+  (error #f (format "~a. Put a new token from Acme in ~a, which only you may read (chmod 600), and send your message again."
+              why (%token-file))))
+
+(define (%token)
+  (unless (file-exists? (%token-file)) (%sign-in-again "there is no sign-in for Acme"))
+  (unless (= 0 (fxlogand (get-mode (%token-file)) #o077)) (%sign-in-again "others can read your token for Acme"))
+  ;; Spaces and line ends at its end are no part of it. What is left is a secret: an error never shows it.
+  (let* ([text (call-with-input-file (%token-file) get-string-all)]
+         [token (let loop ([n (if (eof-object? text) 0 (string-length text))])
+                  (cond
+                    [(= n 0) (%sign-in-again "your token for Acme is empty")]
+                    [(char-whitespace? (string-ref text (- n 1))) (loop (- n 1))]
+                    [else (substring text 0 n)]))])
+    (when (exists (lambda (c) (eq? (char-general-category c) 'Cc)) (string->list token))
+      (%sign-in-again "your token for Acme has a control character in it"))
+    token))
+
+(define (%renew)
+  (let ([response (http-request (make-http-client) "POST" (string-append (url) "/token")
+                    '(("content-type" . "application/json"))
+                    (string->utf8 (json->string `(("token" . ,(%token))))))])
+    (if (= (http-response-status response) 200)
+        (let ([body (string->json (utf8->string (http-response-body response)))])
+          (values (cdr (assoc "key" body)) (* 1000 (cdr (assoc "expires-in" body)))))
+        (%sign-in-again "your sign-in for Acme has ended"))))
+
+(define %credential (renewed-credential %renew "acme"))
+(tables:set! models:providers "acme" (lambda () (at-url (anthropic %credential) (string-append (url) "/v1"))))
 ```
 
-A plugin from Git is `plugin.ss` at the top of its repository, with `src` and `chai.manifest` if it needs them. `(use-plugin ADDRESS [commit "…"])` stays at that commit. Without one, the plugin stays at what it first had until `chai update`, which loads the newest in a process of its own and keeps the old commit if that fails. All of `init.ss` runs in that process, with each plugin's listeners of `started` and `closing`, so these can run while Chai does. `chai restart` then uses it.
-
-## In a project
-
-A trusted project's `.chai/init.ss` can load plugins for the sessions there. Each counts as required. A `use-plugin` there must name a whole commit, and one that `load-plugin` names can bring no libraries: your yes covers the code that you were shown. Only you can give that yes: `answer-approval!` cannot.
-
-## What Chai's own plugins do
-
-`(without-plugin "rules")` leaves nothing that judges calls: an agent such as `plan`, which is to change nothing, could then change files. Turn it off only to put another plugin in its place.
-
-The method `plugins` lists what is loaded, what is off and what failed, and why. While a plugin has failed, what its tools began is left as it is, and Chai goes on with it once the plugin loads. After `without-plugin` it is not known what became of it.
+A sign-in that needs the user in a browser can tell him with `server:tell-user!` and listen for the answer itself. A plugin should not ask for a key or a token with `tools:ask!`: its answers are saved with the session.

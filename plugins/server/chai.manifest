@@ -1,0 +1,20 @@
+(library chez-json
+  (git "https://github.com/jaybonthius/chez-json.git")
+  (commit "64e81386f3ad2e7495c74c803278334550d904de")
+  (library-directories ("src" . "build/obj/src"))
+  (build))
+(library chez-net
+  (git "https://github.com/jaybonthius/chez-net.git")
+  (commit "c72ab5df0f71de8a6f8c0be08e9fcfe96ac7cb81")
+  (library-directories ("src" . "build/obj/src"))
+  (build "make" "-s" "layout" "LAYOUT=src/net/build/net/layout.ss"))
+(library chez-process
+  (git "https://github.com/jaybonthius/chez-process.git")
+  (commit "4b34f1949ca95e1b4df591222bbb268e93679526")
+  (library-directories ("src" . "build/obj/src"))
+  (build "make" "OBJ=." "src/process/libchez-process.so"))
+(library chez-ai
+  (git "https://github.com/jaybonthius/chez-ai.git")
+  (commit "1ebb1c7ecd5ecde0b13dd182ac4ed530fd955f88")
+  (library-directories ("src" . "build/obj/src"))
+  (build))

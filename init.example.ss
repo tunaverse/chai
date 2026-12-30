@@ -1,0 +1,25 @@
+#!chai
+(source chai (git "https://github.com/tunaverse/chai"))
+(source kernel (git "https://github.com/tunaverse/kernel"))
+
+(import (options))
+
+(use-plugin sessions)
+(use-plugin models)
+(use-plugin anthropic)
+(use-plugin openai)
+(use-plugin chatgpt)
+(use-plugin tools)
+(use-plugin agent-loop)
+(use-plugin bash)
+(use-plugin files)
+(use-plugin search)
+(use-plugin context-files)
+(use-plugin skills)
+(use-plugin web)
+(use-plugin ask)
+(use-plugin compaction)
+(use-plugin subagents)
+(use-plugin server)
+
+(options:set! models:model "anthropic/claude-sonnet-5-5")

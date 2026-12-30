@@ -4,45 +4,55 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer run on a ref makes the older one's result moot.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
-    name: ${{ matrix.runner }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel]
+        include:
+          - {name: linux-x86-64, runner: ubuntu-24.04}
+          - {name: linux-arm64, runner: ubuntu-24.04-arm}
+          - {name: macos-arm64, runner: macos-26}
     steps:
       - uses: actions/checkout@v7
         with:
-          path: chai
-      - uses: ./chai/.github/actions/libraries
-      - if: runner.os == 'Linux'
+          submodules: true
+      - name: The kernel's libraries
+        run: git -C kernel submodule update --init -- lib
+      - name: Packages
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev libncurses-dev
-      # The runners have all of these. Homebrew would upgrade them, and compiles
-      # what it installs on Intel, which takes most of an hour.
-      - if: runner.os == 'macOS'
-        run: brew install cmake pkgconf openssl@3 brotli zstd
-        env:
-          HOMEBREW_NO_INSTALL_UPGRADE: 1
-      - uses: jaybonthius/setup-chez-scheme@v1
-      - run: make deps build
-        working-directory: chai
-      - run: make -k test
-        working-directory: chai
+          sudo apt-get install -y libncurses-dev cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libzstd-dev
+          # The tests of a full disk mount a small one of their own, which this would refuse.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Chez
+        id: chez
+        uses: jaybonthius/setup-chez-scheme@v1
+      - name: Build
+        run: make exe SCHEME="${{ steps.chez.outputs.prefix }}/bin/scheme"
+      - name: Tests
+        run: make test SCHEME="${{ steps.chez.outputs.prefix }}/bin/scheme"
+        timeout-minutes: 25
+      - name: 200 kills
+        run: make kill KILLS=200 SCHEME="${{ steps.chez.outputs.prefix }}/bin/scheme"
         timeout-minutes: 10
-      - run: make -k test LEVEL=3
-        working-directory: chai
-        timeout-minutes: 10
-      - run: make cases
-        working-directory: chai
-        timeout-minutes: 15
-      # What ends the program at a system call is made for Linux.
-      - if: runner.os == 'Linux'
-        run: make kill KILLS=100
-        working-directory: chai
-        timeout-minutes: 10
+      # The runner is thrown away, so the service is installed for real.
+      - name: The service
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo loginctl enable-linger "$USER"
+            export XDG_RUNTIME_DIR=/run/user/$(id -u)
+            export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+            for i in $(seq 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
+          fi
+          CHAI_STORE="$PWD/build/store" python3 tests/service.py real
+        timeout-minutes: 20
