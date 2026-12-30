@@ -194,8 +194,3 @@
   (lambda (next s)
     (let ([name (next s)])
       (if (%unsettled? name) (string-append name "@" (%default-account)) name))))
-
-(advice-add! models:system
-  (lambda (next s)
-    (let ([parts (next s)])
-      (if (%ours (models:name-of s)) (append parts (list "The program you work in is called Chai.")) parts))))

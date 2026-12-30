@@ -1,23 +1,27 @@
 #!chai
 (plugin skills)
-(import (chai) (sessions) (sessions places) (models) (options) (skills files))
+(import (chai) (sessions) (sessions places) (models) (options) (skills files) (skills prompts))
 
 (options:define-option folders '() (lambda (v) (and (list? v) (for-all string? v)))
   "Folders of skills beside ~/.config/chai/skills, ~/.agents/skills and .agents/skills. A relative one, such as
 \".pi/skills\", is looked for in the session's folder and in each above it.")
+(options:define-option prompt-folders '() (lambda (v) (and (list? v) (for-all string? v)))
+  "Folders of prompts beside ~/.config/chai/prompts, ~/.agents/prompts and .agents/prompts. A relative one, such as
+\".pi/prompts\", is looked for in the session's folder and in each above it.")
 
-;; The folders of a session that works in FOLDER, the nearest first. One that the user added comes before .agents/skills
-;; of the same place.
-(define (%places folder)
+;; The folders KIND, skills or prompts, of a session that works in FOLDER, the nearest first. One that the user added
+;; comes before .agents' of the same place.
+(define (%places folder kind added)
+  (define agents (string-append ".agents/" kind))
   (define-values (relative fixed)
     (partition (lambda (path) (not (memv (string-ref path 0) '(#\/ #\~))))
-      (remp (lambda (path) (string=? path "")) (folders))))
+      (remp (lambda (path) (string=? path "")) added)))
   (define users
-    (cons (string-append (config-folder) "/skills")
-      (map (lambda (path) (full-path path "/")) (append fixed '("~/.agents/skills")))))
+    (cons (string-append (config-folder) "/" kind)
+      (map (lambda (path) (full-path path "/")) (append fixed (list (string-append "~/" agents))))))
   (define above
     (let loop ([folder (full-path folder "/")] [found '()])
-      (let* ([here (map (lambda (path) (full-path path folder)) (append relative '(".agents/skills")))]
+      (let* ([here (map (lambda (path) (full-path path folder)) (append relative (list agents)))]
              ;; The home folder is above most sessions, and what is the user's own is not nearer for that.
              [found (append (reverse (remp (lambda (path) (member path users)) here)) found)])
         (if (string=? folder "/") (reverse found) (loop (path-parent folder) found)))))
@@ -32,13 +36,22 @@
                (begin (hashtable-set! %complained text #t) #t)))
     (report-warning 'skills "~a" text)))
 
-(define (%skills folder) (skills-in (%places folder) %complain!))
+(define (%skills folder) (skills-in (%places folder "skills" (folders)) %complain!))
+(define (%prompts folder) (prompts-in (%places folder "prompts" (prompt-folders)) %complain!))
 
-(define (catalog folder)
-  "The skills of a session that works in FOLDER: alists with name, description and path."
-  (map (lambda (skill)
-         `(("name" . ,(skill-name skill)) ("description" . ,(skill-description skill)) ("path" . ,(skill-path skill))))
-    (%skills folder)))
+(define (commands folder)
+  "What the user of a session that works in FOLDER can call by /NAME, skills and prompts: alists with name, what follows
+the /; kind, skill or prompt; description; path; and for some prompts hint, what words it takes."
+  (define (command name kind description path . more)
+    `(("name" . ,name) ("kind" . ,kind) ("description" . ,description) ("path" . ,path) ,@more))
+  (append
+    (map (lambda (skill)
+           (command (string-append "skill:" (skill-name skill)) "skill" (skill-description skill) (skill-path skill)))
+      (%skills folder))
+    (map (lambda (prompt)
+           (apply command (prompt-name prompt) "prompt" (prompt-description prompt) (prompt-path prompt)
+             (if (prompt-hint prompt) (list (cons "hint" (prompt-hint prompt))) '())))
+      (%prompts folder))))
 
 (define (%told s)
   (let ([offered (remp skill-manual? (%skills (sessions:about s "folder")))])
@@ -69,4 +82,8 @@
                 (if (= rest n) "" (string-append "\n\n" (substring text rest n))))))))
 
 (advice-add! models:system (lambda (next s) (append (next s) (%told s))))
-(advice-add! sessions:expansion (lambda (next folder text) (or (%called folder text) (next folder text))))
+(advice-add! sessions:expansion
+  (lambda (next folder text)
+    (or (%called folder text)
+        (and (> (string-length text) 1) (char=? (string-ref text 0) #\/) (expand-prompt (%prompts folder) text))
+        (next folder text))))

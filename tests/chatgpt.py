@@ -401,7 +401,8 @@ def signed_in_by_a_pasted_address():
     command.until("of another sign-in")
     command.paste("  " + good + "  ")
     assert command.end() == 0, command.said
-    assert not os.path.exists(c.home + "/opened")
+    # macOS has a desktop whatever the environment says, so there what opens the browser is run here too.
+    assert sys.platform == "darwin" or not os.path.exists(c.home + "/opened")
     assert account(c, "work")["subject"] == "sub-bob" and "chatgpt/gpt-plan@work" in command.said, command.said
 
     # A second time, the registration is the one of the first, and no other account takes the name.

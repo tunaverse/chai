@@ -1,6 +1,6 @@
 #!chai
 (plugin models)
-(import (chai) (sessions) (sessions conditions) (tools) (options) (tables) (timers) (ai)
+(import (chai) (sessions) (sessions conditions) (tools) (options) (tables) (timers) (plugins) (ai)
         (only (ai conversation) failure-retry-after) (only (ai image) base64) (prefix (sessions state) state:))
 
 (tables:define-table providers
@@ -129,11 +129,24 @@ lists none."
 
 ;;; What a request holds
 
+;; The documentation is in this plugin's folder, since a plugin is fetched as its folder alone and the program's
+;; repository may not be on the user's computer. The folder is found while the plugin loads, on the main thread, whose
+;; library folders are up to date.
+(define %documentation (string-append (path-parent (path-parent (module-file '(models)))) "/docs"))
+
+(define (%about-chai)
+  (format "You run in Chai, an agent program. Its documentation is in ~a: plugins.md (writing a plugin or a skill, and \
+           the options of Chai's plugins), protocol.md (what a client of Chai sends and gets), records.md (how sessions \
+           are saved and where Chai keeps its files), chatgpt.md (signing in to a ChatGPT plan). The user configures \
+           Chai in ~a. Read the documentation when you are asked about Chai, or for a plugin of it."
+    %documentation (plugins:configuration-file)))
+
 (define (system s)
   "The parts of the system prompt of the session S. Plugins advise it to add their own."
   (list
     "You are an agent that works for a user on their computer, with the tools you are given. Do what is asked and nothing \
      more. Say plainly what you did and what did not work."
+    (%about-chai)
     (let ([today (current-date)])
       (format "The session's folder is ~a, and relative paths start there. Today is ~4,'0d-~2,'0d-~2,'0d. The system is ~a."
         (sessions:about s "folder") (date-year today) (date-month today) (date-day today)

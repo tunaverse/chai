@@ -334,6 +334,15 @@ session as a message."
                 (call-doing call) (call-id call) (sessions:id (call-session call)) held))))))
     (hashtable-values %going)))
 
+(define (%name-chat call)
+  (sessions:name! (sessions:id (call-session call)) (format "tools:name:~a" (call-id call)) (argument call "title"))
+  (done "The chat has the name."))
+
+(add! "name_chat" "Gives this chat the name by which the user finds it among their chats. When they ask for a name, call \
+this once with a few words for what the chat is about; there is nothing to look up first."
+  '(("title" "string" "The name"))
+  %name-chat %name-chat #f)
+
 (hooks:add! sessions:opened
   (lambda (s)
     (let ([names (sessions:about s "tools")]) (when names (options:set-local! allowed (vector->list names))))

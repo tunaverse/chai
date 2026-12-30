@@ -1,5 +1,5 @@
 (library (skills files)
-  (export skill? skill-name skill-description skill-path skill-manual? skills-in skill-text)
+  (export skill? skill-name skill-description skill-path skill-manual? skills-in skill-text head-fields head-value)
   (import (chezscheme))
 
   ;; manual: only the user calls it, and the model is not told of it.
@@ -35,7 +35,7 @@
                [else (loop (cons line lines))])))))
 
   ;; (key part ...) for each key at the margin: what follows its colon, and the lines indented under it.
-  (define (%fields lines)
+  (define (head-fields lines)
     (define (colon line)
       (let loop ([i 0])
         (cond
@@ -77,7 +77,7 @@
 
   ;; The value of a field as YAML reads it, on one line. What is not YAML, such as a plain value with ": " in it, is
   ;; taken as it stands, since other agents load such skills.
-  (define (%value parts)
+  (define (head-value parts)
     (define (first-of text) (and (> (string-length text) 0) (string-ref text 0)))
     (let* ([block? (and (memv (first-of (car parts)) '(#\> #\|)) #t)]
            [kept (remp (lambda (part) (string=? part "")) (if block? (cdr parts) parts))]
@@ -91,8 +91,8 @@
   (define (%read path)
     (call-with-input-file path
       (lambda (in)
-        (let* ([head (%head in)] [fields (if head (%fields head) '())])
-          (define (field name) (let ([found (assoc name fields)]) (and found (%value (cdr found)))))
+        (let* ([head (%head in)] [fields (if head (head-fields head) '())])
+          (define (field name) (let ([found (assoc name fields)]) (and found (head-value (cdr found)))))
           (let ([name (field "name")] [description (field "description")])
             (and description (not (string=? description ""))
                  (make-skill (if (and name (not (string=? name ""))) name (path-last (path-parent path)))

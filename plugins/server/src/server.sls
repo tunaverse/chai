@@ -239,10 +239,10 @@
     [("state") (%state (session))]
     [("models")
      (%on-main (lambda () `(("models" . ,(list->vector (models:catalog))) ("default" . ,(or (models:model) 'null)))))]
-    [("skills")
-     ;; A client completes a skill before it has made the session, with its first message.
+    [("commands")
+     ;; A client completes a command before it has made the session, with its first message.
      (let ([folder (%may request "folder" (lambda (f) (and (string? f) (> (string-length f) 0) (char=? (string-ref f 0) #\/))) #f)])
-       `(("skills" . ,(list->vector (skills:catalog (or folder (sessions:about (%open (session)) "folder")))))))]
+       `(("commands" . ,(list->vector (skills:commands (or folder (sessions:about (%open (session)) "folder")))))))]
     [("set")
      (let ([id (session)] [model (%may request "model" string? #f)] [effort (%may request "effort" string? #f)])
        (%on-main (lambda () (models:check-choice model effort)))

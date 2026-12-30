@@ -62,6 +62,34 @@ Skills are looked for in `.agents/skills` in the session's folder and each above
 
 Of two skills with one name the nearer is taken, and the log says which: one of the session's folder before one above it, and those before the user's own. In one place a folder that `skills:folders` adds comes before `.agents/skills`; among the user's own, `~/.config/chai/skills` is first.
 
+## A prompt
+
+A prompt is a text of yours that `/NAME` sends: a file `NAME.md`. It reads and is filled in as a prompt template of Pi is:
+
+```markdown
+---
+description: Review the staged changes
+argument-hint: "[focus]"
+---
+Review the staged changes. Look first at ${1:-correctness}.
+```
+
+With this in `~/.config/chai/prompts/review.md`, `/review speed` sends the text with `speed` in it. `$1`, `$2` and on are the words after the name, of which quotes group several; `$@` and `$ARGUMENTS` are all of them; `${1:-DEFAULT}` and `${@:-DEFAULT}` give a default; `${@:N}` is all from the Nth on and `${@:N:L}` is L of them. Without a `description`, the first line of the text stands for it.
+
+Prompts are the files directly in `.agents/prompts` in the session's folder and each above it, in `~/.config/chai/prompts` and in `~/.agents/prompts`. The option `skills:prompt-folders` adds more, as `skills:folders` does for skills, and of two prompts with one name the nearer is taken in the same way:
+
+```scheme
+(options:set! skills:prompt-folders '(".pi/prompts"))
+```
+
+## Instructions
+
+The model is told the text of `AGENTS.md`, or else `CLAUDE.md`, in `~/.config/chai` and in the session's folder and each above it. The option `context-files:files` names further files of your own, which it is told after that of `~/.config/chai` and before those of the folders. A relative one is looked for in `~/.config/chai`. A file that is missing or cannot be read is named in the log once.
+
+```scheme
+(options:set! context-files:files '("~/.pi/agent/AGENTS.md"))
+```
+
 ## The models of agents
 
 An agent is started with `subagent`, whose call may name a `model`, an `effort` and a `folder`, whose instructions and skills the new agent then gets. What the call does not name is the parent's. The model is told which models it may name. Two options of `subagents` limit that: `subagents:models` are those that agents may have, and `subagents:model` is the one of an agent for which none is named. Any other is refused, also the parent's own when it is not listed.

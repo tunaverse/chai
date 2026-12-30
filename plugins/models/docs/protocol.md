@@ -28,7 +28,7 @@ A request has `do`, `number` and what `do` needs. Its answer is `{"answer": NUMB
 | `send-on` | `session`, `id`, [`message`] | Sends on what waits since a stop: that message, or all |
 | `stop` | `session`, `id`, `turn`: the turn to end, as in the `asked` record or `state`, or null between turns | `stopped`: false when that turn has passed. `waiting`: the `id` of each message that now waits |
 | `state` | `session` | See below |
-| `skills` | `session`, or `folder`, an absolute path | `skills`: those that the user can call there, each `{"name", "description", "path"}`, the nearest first. A client completes `/skill:NAME` from them |
+| `commands` | `session`, or `folder`, an absolute path | `commands`: what the user can call there by `/NAME`. See [Skills and prompts](#skills-and-prompts) |
 | `tree` | `session` | `nodes`: pairs of the number of each record that has a place in the conversation and that of the one before it, or null, oldest first |
 | `set` | `session`, `id`, [`model`], [`effort`] | Chooses the session's model or effort, from its next request on; `""` takes a choice back. A model is `PROVIDER/ID`, as `models` lists them; `chatgpt/ID@ACCOUNT` also chooses [the ChatGPT account](chatgpt.md) |
 | `move` | `session`, `id`, `from`: the `end` of the state that the client saw, `to`: a record's number, [`summary`], [`instructions`] | Goes back, or to another branch. `place`: the number gone to. When `to` is a message, that is before it, and `messages` has the texts that the user sent with it, for him to change, and `images` the pictures of each. Refused while the session works, or when it has gone on since `from`. See [Moves with a summary](#moves-with-a-summary) |
@@ -63,9 +63,11 @@ The answer to `state` has:
 
 The answer to `models` has `models`: for each, `model`, `window`, `max-output`, `efforts`, `prices`, and `images`: whether it takes pictures. A model that takes none is told that there was one.
 
-## Skills
+## Skills and prompts
 
-A `send` whose `text` is `/skill:NAME`, alone or followed by a space or a new line and more, calls that skill. The message's record keeps `text` as it was sent, which is what a client shows, and has `expanded`, what the model is shown in its place. With no skill of that name the model is shown `text`.
+A `send` whose `text` is `/skill:NAME`, alone or followed by a space or a new line and more, calls that skill, and one that is `/NAME` in the same way calls the prompt `NAME`. The message's record keeps `text` as it was sent, which is what a client shows, and has `expanded`, what the model is shown in its place. With neither of that name the model is shown `text`.
+
+The answer to `commands` has `commands`: the skills and then the prompts, the nearest of each first. For each: `name`, which follows the `/`; `kind`, `skill` or `prompt`; `description`; `path`, the file it comes from; and for a prompt that says what words it takes, `hint`.
 
 ## Pictures
 

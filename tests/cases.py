@@ -730,13 +730,14 @@ def skills_are_told_and_called():
     k.ask("watch", session="a")
 
     # The session's folder is under /tmp, which may have skills of the machine's own above it.
-    listed = [x for x in k.ask("skills", session="a")["skills"] if x["path"].startswith(c.home + "/")]
-    assert [x["name"] for x in listed] == ["twice", "above", "release-notes", "added", "manual", "users"], listed
-    assert {x["name"]: x["path"] for x in listed if x["name"] in paths} == paths, listed
-    there = [x for x in k.ask("skills", folder=work)["skills"] if x["path"].startswith(c.home + "/")]
+    listed = [x for x in k.ask("commands", session="a")["commands"] if x["path"].startswith(c.home + "/")]
+    names = ["twice", "above", "release-notes", "added", "manual", "users"]
+    assert [(x["name"], x["kind"]) for x in listed] == [("skill:" + n, "skill") for n in names], listed
+    assert {x["name"][6:]: x["path"] for x in listed if x["name"][6:] in paths} == paths, listed
+    there = [x for x in k.ask("commands", folder=work)["commands"] if x["path"].startswith(c.home + "/")]
     assert there == listed, there
     try:
-        k.ask("skills", folder="work")
+        k.ask("commands", folder="work")
         raise AssertionError("a folder that is not absolute was taken")
     except RuntimeError:
         pass
@@ -767,6 +768,84 @@ def skills_are_told_and_called():
     k.until(lambda: ended(k, "a", 3))
     assert "expanded" not in told(c, "a", "user")[-1]
     assert c.errors().count("two skills are named") == 1, "told more than once"
+    c.kill()
+
+
+def prompts_are_listed_and_called():
+    """With the example prompt and the folders as docs/plugins.md has them."""
+    c = Chai("prompts", install=False)
+    (example,) = documented_blocks("markdown", "---\ndescription:")
+    (folders,) = documented_blocks("scheme", "(options:set! skills:prompt-folders")
+    c.configure(folders + STAND_IN % 0)
+    home, work = c.home, c.home + "/work/deeper"
+    for folder in (work, home + "/.config/chai/prompts", home + "/.agents/prompts", c.home + "/work/.pi/prompts"):
+        os.makedirs(folder, exist_ok=True)
+    write(home + "/.config/chai/prompts/review.md", example)
+    write(c.home + "/work/.pi/prompts/plan.md", "Plan ${@:-nothing}, in the folder above.\n")
+    write(home + "/.agents/prompts/plan.md", "The farther plan.\n")
+    c.start()
+    k = c.connect()
+
+    listed = [x for x in k.ask("commands", folder=work)["commands"] if x["path"].startswith(c.home + "/")]
+    assert [(x["name"], x["kind"], x["description"], x.get("hint")) for x in listed] == [
+        ("plan", "prompt", "Plan ${@:-nothing}, in the folder above.", None),
+        ("review", "prompt", "Review the staged changes", "[focus]"),
+    ], listed
+
+    begin(c, k, "a", "/plan  the chat's colours", folder=work)
+    k.until(lambda: ended(k, "a"))
+    for n, text in enumerate(("/review speed", "/nothing here"), 2):
+        k.ask("send", session="a", id=str(n), text=text)
+        k.until(lambda: ended(k, "a", n))
+    assert [(m["text"], m.get("expanded")) for m in told(c, "a", "user")] == [
+        ("/plan  the chat's colours", "Plan the chat's colours, in the folder above.\n"),
+        ("/review speed", "Review the staged changes. Look first at speed."),
+        ("/nothing here", None),
+    ], told(c, "a", "user")
+    c.kill()
+
+
+def instructions_of_the_users_in_their_order():
+    c = Chai("instructions", install=False)
+    named = '("~/.pi/agent/AGENTS.md" "more.md" "~/gone.md" "~/.pi")'
+    c.configure("\n(options:set! context-files:files '%s)" % named + STAND_IN % 0)
+    os.makedirs(c.home + "/.pi/agent")
+    write(c.config + "/AGENTS.md", "First.\n")
+    write(c.home + "/.pi/agent/AGENTS.md", "Second.\n")
+    write(c.config + "/more.md", "Third.\n")
+    write(c.home + "/work/AGENTS.md", "Last.\n")
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", "hello")
+    k.until(lambda: ended(k, "a"))
+    write(c.config + "/more.md", "Third, changed.\n")
+    k.ask("send", session="a", id="2", text="again")
+    k.until(lambda: ended(k, "a", 2))
+    first, second = system_told(c, "a")
+    places = [first.index(x) for x in ("First.", "Second.", "Third.", "Last.")]
+    assert places == sorted(places), first
+    assert "Third, changed." in second, second
+    errors = c.errors()
+    assert errors.count("there is no %s/gone.md" % c.home) == 1, errors
+    assert errors.count("%s/.pi cannot be read" % c.home) == 1, errors
+    c.kill()
+
+
+def chai_is_told_of_and_named():
+    c = Chai("itself", STAND_IN % 0)
+    c.start()
+    k = c.connect()
+    begin(c, k, "a", script("x", [tool("name_chat", title="The chat's colours")]))
+    k.until(lambda: ended(k, "a"))
+    assert [r["outcome"] for r in results(c, "a").values()] == ["done"], results(c, "a")
+    assert [s["about"]["title"] for s in k.ask("list")["sessions"]] == ["The chat's colours"]
+    system = system_told(c, "a")[0]
+    documentation = re.search(r"Its documentation is in (.*?): ", system)[1]
+    for name in re.findall(r"[a-z]+\.md", system.split(documentation)[1]):
+        assert os.path.isfile(documentation + "/" + name), name
+    assert sorted(os.listdir(documentation)) == ["chatgpt.md", "plugins.md", "protocol.md", "records.md"]
+    assert all(name in system for name in os.listdir(documentation)), system
+    assert "The user configures Chai in %s/init.ss." % c.config in system, system
     c.kill()
 
 
@@ -807,7 +886,8 @@ def a_child_of_its_parents_choosing():
     about = c.records(chosen)[0]["body"]
     assert (about["model"], about["effort"], about["folder"]) == ("stand-in/other", "low", work + "/sub"), about
     assert [r["body"]["model"] for r in c.records(chosen) if r["type"] == "reply"] == ["other", "other"]
-    assert results(c, chosen)["5.1"]["text"].startswith(work + "/sub\n"), results(c, chosen)
+    # pwd gives the folder that a link such as macOS's /tmp stands for.
+    assert results(c, chosen)["5.1"]["text"].startswith(os.path.realpath(work + "/sub") + "\n"), results(c, chosen)
     assert "Rules of the part." in system_told(c, chosen)[0] and "Rules of the whole." in system_told(c, chosen)[0]
     about = c.records(plain)[0]["body"]
     assert "model" not in about and "effort" not in about and about["folder"] == work, about
@@ -1176,6 +1256,9 @@ CASES = [
     main_thread_held,
     tools_of_some_sessions,
     skills_are_told_and_called,
+    prompts_are_listed_and_called,
+    instructions_of_the_users_in_their_order,
+    chai_is_told_of_and_named,
     a_child_of_its_parents_choosing,
     the_web_is_searched,
     pages_are_fetched,
