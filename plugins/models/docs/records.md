@@ -30,7 +30,7 @@ A field in brackets may be left out. A number is a whole number, 0 or more. A ca
 | `sent-on` | `messages` | what had waited since a stop is sent on |
 | `asked` | `takes`, `turn` | a request to the model was made, which takes the messages with these numbers out of the inbox. `turn` is the number of the request that began the turn |
 | `reply` | `asked`, `parts`, `stop`, `vendor`, `model`, and what else is known of the reply, below | the model answered request `asked` |
-| `failed` | `asked`, `why`, `kind`, [`too-long`], [`retry-at`], and what is known of the reply that broke off | the request had no whole reply. `kind` is `stopped`, `error`, or the vendor's kind of failure, such as `rate-limit` |
+| `failed` | `asked`, `why`, `kind`, [`too-long`], [`retry-at`], [`sign-in`], and what is known of the reply that broke off | the request had no whole reply. `kind` is `stopped`, `error`, or the vendor's kind of failure, such as `rate-limit`. `sign-in`, `{"vendor", "account"}`, names the account that is to be signed in to before the request can be made |
 | `tried` | [`asked`], `why`, `kind`, and what is known of the reply | a try was given up for another. Without `asked` it was a request for a summary |
 | `told` | `system`, `tools` | from here on the model is told this beside the conversation: `system`, the parts of the system prompt, context files among them, and `tools`, each the name of a file of `told/` |
 | `started` | `call` | a tool is about to run |

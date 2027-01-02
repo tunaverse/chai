@@ -851,6 +851,7 @@ def chai_is_told_of_and_named():
 
 def a_child_of_its_parents_choosing():
     c = Chai("choosing", STAND_IN % 0)
+    c.env["ANTHROPIC_API_KEY"] = "none"
     work = c.home + "/work"
     os.makedirs(work + "/sub")
     write(work + "/AGENTS.md", "Rules of the whole.\n")
@@ -880,6 +881,8 @@ def a_child_of_its_parents_choosing():
     assert [r["outcome"] for r in outcomes] == ["done", "failed", "failed", "failed", "failed", "done"], outcomes
     assert "There is no model nobody/none. There are: " in outcomes[1]["text"], outcomes
     assert "anthropic/claude-sonnet-5-5" in outcomes[1]["text"] and "stand-in/" in outcomes[1]["text"], outcomes
+    # Nor a vendor without a key, or one that nobody is signed in to.
+    assert "openai/" not in outcomes[1]["text"] and "chatgpt/" not in outcomes[1]["text"], outcomes
     assert "There is no model anthropic/claude-none" in outcomes[2]["text"], outcomes
     assert "enormous" in outcomes[3]["text"] and "There is no folder %s/gone." % work in outcomes[4]["text"], outcomes
     chosen, plain = agents_of(c, "p")
@@ -1178,7 +1181,8 @@ def acme_reads_its_token(plugin):
     k = c.connect()
     begin(c, k, "a", "hello")
     k.until(lambda: ended(k, "a"))
-    assert [json.loads(a[3]) for a in web.asked if a[1] == "/token"] == [{"token": "t0ken"}], web.asked
+    sent = [json.loads(a[3]) for a in web.asked if a[1] == "/token"]
+    assert sent and all(x == {"token": "t0ken"} for x in sent), web.asked
     write(token, "t0k\x01en\n")
     begin(c, k, "b", "hello")
     k.until(lambda: ended(k, "b"))
@@ -1187,11 +1191,50 @@ def acme_reads_its_token(plugin):
     c.kill()
 
 
+def acme_signs_in(plugin):
+    """The example's sign-in appears to a client, which is given the code to type, and the token ends in its file only."""
+    typed = threading.Event()
+    json_type = {"content-type": "application/json"}
+
+    def device_token(sent):
+        assert json.loads(sent) == {"device": "d3vice"}, sent
+        return (200, json_type, b'{"token": "s3cret-token"}') if typed.is_set() else (400, json_type, b"{}")
+
+    web = Web({"/device": (200, json_type, b'{"address": "https://acme.example/device", "code": "WXYZ", "device": "d3vice"}'),
+               "/device/token": device_token,
+               "/token": (200, json_type, b'{"key": "k3y", "expires-in": 60}')})
+    c = Chai("acme-signs-in", install=False)
+    c.lib("acme", plugin)
+    c.configure('(import (acme))\n(options:set! acme:url "%s")\n(options:set! models:model "acme/any")\n' % web.url)
+    c.start()
+    k = c.connect()
+    (vendor,) = [v for v in k.ask("accounts")["vendors"] if v["vendor"] == "acme"]
+    assert vendor == {"vendor": "acme", "label": "Acme", "usage": None,
+                      "accounts": [{"name": "default", "signed-in": False}]}, vendor
+    begin(c, k, "a", "hello")
+    k.until(lambda: ended(k, "a"))
+    (failed,) = [r["body"] for r in c.records("a") if r["type"] == "failed"]
+    assert failed["sign-in"] == {"vendor": "acme", "account": "default"} and "Sign in to Acme" in failed["why"], failed
+    k.ask("sign-in", vendor="acme")
+    n = k.number
+    k.until(lambda: any(m.get("sign-in") == n for m in k.signing))
+    assert k.signing[0] == {"sign-in": n, "address": "https://acme.example/device", "code": "WXYZ",
+                            "note": "Type the code on Acme's page."}, k.signing
+    typed.set()
+    k.until(lambda: any(m.get("done") for m in k.signing))
+    assert os.stat(c.config + "/acme-token").st_mode & 0o777 == 0o600
+    k.ask("send", session="a", id="again", text="again")
+    k.until(lambda: any(a[1] == "/v1/messages" for a in web.asked))
+    assert not [s for s in ("s3cret-token", "d3vice") if s in json.dumps([c.records("a"), k.signing]) + c.errors()]
+    c.kill()
+
+
 def documented_plugins():
     """Each plugin that docs/plugins.md shows does what is said there."""
     plugins = examples()
     assert sorted(plugins) == ["acme", "careful-loop", "clock", "guard", "parrot"], sorted(plugins)
     acme_reads_its_token(plugins["acme"])
+    acme_signs_in(plugins["acme"])
     c = Chai("examples", install=False)
     for name, text in plugins.items():
         c.lib(name, text)

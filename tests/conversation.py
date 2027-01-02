@@ -44,7 +44,9 @@ def at_work(c, k, s, seconds=2):
 
 
 def pictures_with_a_message():
-    c = logged("pictures").start()
+    c = logged("pictures")
+    c.env["ANTHROPIC_API_KEY"] = "none"
+    c.start()
     k = c.connect()
     k.ask("create", session="a", about=about(c))
     talk(c, k, "a", "before")
@@ -70,6 +72,8 @@ def pictures_with_a_message():
     assert k.ask("state", session="a")["pictures"] is None
     models = {m["model"]: m["images"] for m in k.ask("models")["models"]}
     assert models["anthropic/claude-haiku-5-5"] is True and set(models.values()) <= {True, False}, models
+    # A vendor without the key that it is to have from the environment is not offered.
+    assert not [m for m in models if m.startswith("openai/")], models
     # A message that is gone back to comes with its pictures.
     m = do(k, "move", "a", **{"from": k.ask("state", session="a")["end"], "to": said(c, "a", "look")})
     assert m["messages"] == ["look"] and m["images"] == [[{"type": "image/png", "file": name}]], m

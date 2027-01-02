@@ -56,7 +56,7 @@
   (format "'~a'"
     (apply string-append (map (lambda (c) (if (char=? c #\') "'\\''" (string c))) (string->list text)))))
 
-(define (%show url redirect)
+(define (%show url redirect hinted)
   (%say "Sign in to ChatGPT in the browser, at this address:\n\n~a\n\n" url)
   (%say "When the browser is on another computer, it ends at a page that does not load, whose address starts with\n")
   (%say "~a. Copy that whole address, paste it here and press return.\n" redirect)
@@ -64,7 +64,7 @@
                     "open"
                     (and (or (getenv "DISPLAY") (getenv "WAYLAND_DISPLAY")) "xdg-open"))])
     (when opener
-      (%write-sent-on! url)
+      (%write-sent-on! hinted)
       (system (format "~a ~a >/dev/null 2>&1 &" opener (%quoted %sent-on))))))
 
 (define (run verb . arguments)
@@ -77,7 +77,7 @@
         (let-values ([(email models)
                       (begin
                         (on-exit %remove-sent-on!)
-                        (sign-in! name %show %pasted (lambda (why) (%say "~a\n" why))))])
+                        (sign-in! name %show %pasted (lambda (why) (%say "~a\n" why)) (lambda (save) (save))))])
           (%remove-sent-on!)
           (%say "Signed in~a, as the account ~a.\n" (if email (string-append " as " email) "") name)
           (unless (null? models)

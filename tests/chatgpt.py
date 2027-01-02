@@ -60,6 +60,7 @@ class OpenAI:
         self.codes, self.grants, self.clients = {}, {}, {}
         self.requests, self.refreshes, self.revoked, self.authorized, self.secrets = [], [], [], [], set()
         self.wrong = []
+        self.revokes = True
         self.expires_in, self.scope = 3600, "openid profile email offline_access resource.invoke " + DIRECT
         self.ended, self.limited, self.barred, self.key, self.listed = set(), set(), set(), KEY, 0
         stand_in = self
@@ -170,6 +171,8 @@ class OpenAI:
 
     def revoke(self, form):
         self.revoked.append(form)
+        if not self.revokes:
+            return 503, {"error": "unavailable"}
         self.grants = {u: g for u, g in self.grants.items() if g["refresh"] != form["token"]}
         return 200, {}
 
@@ -354,7 +357,7 @@ def signed_in_by_the_browser():
     assert "ann@example.com" in command.said and "chatgpt/gpt-plan" in command.said, command.said
     assert "gpt-hidden" not in command.said
     saved = account(c)
-    assert saved["client_id"] == "oaiapp_ann" and saved["subject"] == "sub-ann" and "id_token" not in saved, saved
+    assert saved["client_id"] == "oaiapp_ann" and saved["subject"] == "sub-ann" and saved["id_token"] in openai.secrets
     assert mode(c.data + "/chatgpt/default.json") == 0o600 and mode(c.data + "/chatgpt") == 0o700
 
     c.start()
@@ -489,7 +492,8 @@ def not_signed_in():
     c.start()
     k = c.connect()
     failure = failure_of(told(c, k, "a", "hello"))
-    assert "run: chai login chatgpt default" in failure["why"], failure
+    assert "chai login chatgpt default" in failure["why"], failure
+    assert failure["sign-in"] == {"vendor": "chatgpt", "account": "default"}, failure
     assert not openai.requests
     c.kill()
 
@@ -523,12 +527,19 @@ def renewed_and_ended():
     openai.grants["ann"]["access"] = "refused-now"
     failure = failure_of(told(c, k, "a", "more"))
     assert "has ended" in failure["why"] and "chai login chatgpt default" in failure["why"], failure
+    assert failure["sign-in"] == {"vendor": "chatgpt", "account": "default"}, failure
     saved = account(c)
     assert "refresh_token" not in saved and "access_token" not in saved and saved["client_id"] == "oaiapp_ann", saved
+    assert "id_token" in saved, saved
     refreshes = len(openai.refreshes)
     assert "chai login chatgpt default" in failure_of(told(c, k, "a", "still"))["why"]
     assert len(openai.refreshes) == refreshes
 
+    # One that ended by itself is hinted at the next sign-in, by a client's.
+    n = begun(k, "sign-in", vendor="chatgpt")
+    assert hint_of(heard(k, n, "address")["address"]) == saved["id_token"]
+    k.ask("sign-in-answer", **{"sign-in": n}, cancel=True)
+    heard(k, n, "failed")
     login(c, openai)
     assert openai.authorized[-1]["client_id"] == "oaiapp_ann"
     assert text_of(reply_of(told(c, k, "a", "back"))) == "You said: back"
@@ -537,6 +548,7 @@ def renewed_and_ended():
     r = c.command("logout", "chatgpt", check=True)
     assert "Signed out" in r.stdout and openai.revoked[-1]["token_type_hint"] == "refresh_token", (r, openai.revoked)
     assert openai.revoked[-1]["client_id"] == "oaiapp_ann" and "refresh_token" not in account(c)
+    assert "id_token" not in account(c)
     assert "chai login chatgpt default" in failure_of(told(c, k, "a", "gone"))["why"]
     no_secret_told(c, openai)
     assert not openai.wrong, openai.wrong
@@ -645,11 +657,195 @@ def a_session_keeps_its_account():
     c.env["CHAI_CHATGPT_STAND_IN"] = other.url
     c.start()
     k = c.connect()
-    assert "run: chai login chatgpt default" in failure_of(told(c, k, "new", "five"))["why"]
+    assert "chai login chatgpt default" in failure_of(told(c, k, "new", "five"))["why"]
     assert not other.requests and not other.refreshes and not openai.wrong, (other.requests, openai.wrong)
+    c.kill()
+
+
+def begun(k, do, **fields):
+    """The number of the request DO, whose news come in messages."""
+    assert set(k.ask(do, **fields)) == {"answer"}
+    return k.number
+
+
+def heard(k, number, field, of="sign-in"):
+    def found():
+        return [m for m in k.signing if m.get(of) == number and field in m]
+
+    k.until(lambda: found(), 30)
+    return found()[0]
+
+
+def listens(redirect):
+    try:
+        socket.create_connection(("127.0.0.1", urllib.parse.urlsplit(redirect).port), 1).close()
+        return True
+    except OSError:
+        return False
+
+
+def no_longer_listens(redirect):
+    end = time.time() + 20
+    while listens(redirect):
+        assert time.time() < end, "something still listens"
+        time.sleep(0.02)
+
+
+def code_of(openai, back):
+    """The code of the address BACK, which nothing is to keep."""
+    code = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(back).query))["code"]
+    openai.secrets.add(code)
+    return code
+
+
+def without_addresses(openai, messages):
+    """MESSAGES but for the address of each, in which nothing is to be but the ID token that hints at the account."""
+    for m in messages:
+        assert not [s for s in openai.secrets if s in m.get("address", "") and not s.startswith("eyJ")], "a token was told"
+    return [{k: v for k, v in m.items() if k != "address"} for m in messages]
+
+
+def hint_of(address):
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(address).query)).get("id_token_hint")
+
+
+def chatgpt_of(k):
+    (vendor,) = [v for v in k.ask("accounts")["vendors"] if v["vendor"] == "chatgpt"]
+    assert vendor["label"] == "ChatGPT" and vendor["usage"].startswith("https://chatgpt.com/"), vendor
+    return {a["name"]: a for a in vendor["accounts"]}
+
+
+def signed_in_by_a_client():
+    openai = OpenAI()
+    c = home("client", openai)
+    c.env["DISPLAY"] = ":0"
+    c.start()
+    k, other = c.connect(), c.connect()
+    assert chatgpt_of(k) == {}
+    assert failure_of(told(c, k, "a", "hello"))["sign-in"] == {"vendor": "chatgpt", "account": "default"}
+
+    # With the browser on this computer nothing is pasted, and Chai opens nothing itself.
+    n = begun(k, "sign-in", vendor="chatgpt")
+    page = heard(k, n, "address")
+    assert page["paste"] == "Address" and "another computer" in page["note"], page
+    back = openai.authorize(page["address"])
+    code_of(openai, back)
+    assert browse(back) == 200
+    assert heard(k, n, "done")["as"] == "ann@example.com"
+    assert chatgpt_of(k) == {"default": {"name": "default", "signed-in": True, "as": "ann@example.com"}}
+    assert text_of(reply_of(told(c, k, "a", "now"))) == "You said: now"
+
+    # From another computer the address is pasted; a wrong one is said, and the sign-in goes on.
+    n = begun(k, "sign-in", vendor="chatgpt", account="work")
+    back = openai.authorize(heard(k, n, "address")["address"], "bob")
+    code_of(openai, back)
+    k.ask("sign-in-answer", **{"sign-in": n}, text="something else")
+    assert "starts with http" in heard(k, n, "wrong")["wrong"]
+    k.ask("sign-in-answer", **{"sign-in": n}, text=back.replace("state=", "state=x"))
+    k.until(lambda: any("another sign-in" in m.get("wrong", "") for m in k.signing), 30)
+    k.ask("sign-in-answer", **{"sign-in": n}, text=back)
+    assert heard(k, n, "done")["as"] == "bob@example.com"
+    assert {a["as"] for a in chatgpt_of(k).values()} == {"ann@example.com", "bob@example.com"}
+
+    # What the vendor refuses ends it, and what was pasted is not repeated.
+    n = begun(k, "sign-in", vendor="chatgpt", account="third")
+    back = openai.authorize(heard(k, n, "address")["address"], "eve")
+    code = code_of(openai, back)
+    openai.codes.clear()
+    k.ask("sign-in-answer", **{"sign-in": n}, text=back)
+    why = heard(k, n, "failed")["failed"]
+    assert code not in why and "third" not in chatgpt_of(k), why
+    for wrong in ({"vendor": "nobody"}, {"vendor": "chatgpt", "account": "../x"}):
+        try:
+            n = begun(k, "sign-in", **wrong)
+        except RuntimeError as e:
+            assert "no plugin signs in" in str(e), e
+        else:
+            assert "cannot name an account" in heard(k, n, "failed")["failed"]
+
+    assert not other.signing and not os.path.exists(c.home + "/opened")
+    no_secret_told(c, openai, json.dumps([without_addresses(openai, k.signing), k.records, k.notices]))
+    assert not openai.wrong, openai.wrong
+    c.kill()
+
+
+def a_clients_sign_in_ends_and_signs_out():
+    openai = OpenAI()
+    c = home("ends", openai)
+    login(c, openai)
+    saved = account(c)
+    c.start()
+    k, other = c.connect(), c.connect()
+
+    def sign_in(client):
+        n = begun(client, "sign-in", vendor="chatgpt")
+        address = heard(client, n, "address")["address"]
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(address).query))
+        assert q["id_token_hint"] == account(c)["id_token"] and q["client_id"] == "oaiapp_ann", q
+        assert listens(q["redirect_uri"])
+        return n, q["redirect_uri"]
+
+    n, redirect = sign_in(k)
+    k.ask("sign-in-answer", **{"sign-in": n}, cancel=True)
+    assert heard(k, n, "failed")["failed"] == "cancelled"
+    no_longer_listens(redirect)
+    try:
+        k.ask("sign-in-answer", **{"sign-in": n}, text="late")
+        raise AssertionError("an answer to a sign-in that is over was taken")
+    except RuntimeError as e:
+        assert "over" in str(e), e
+
+    gone = c.connect()
+    n, redirect = sign_in(gone)
+    gone.close()
+    no_longer_listens(redirect)
+
+    # A second sign-in to the account takes the first one's place.
+    first, redirect = sign_in(k)
+    second, another = sign_in(other)
+    assert "another sign-in" in heard(k, first, "failed")["failed"]
+    no_longer_listens(redirect)
+    assert listens(another)
+    assert account(c) == saved
+
+    # Signing out ends it too, and what the vendor did not confirm is said.
+    openai.revokes = False
+    n = begun(k, "sign-out", vendor="chatgpt", account="default")
+    assert "ChatGPT's settings" in heard(k, n, "done", "sign-out")["unconfirmed"]
+    assert "signed out" in heard(other, second, "failed")["failed"]
+    no_longer_listens(another)
+    assert chatgpt_of(k)["default"]["signed-in"] is False
+    assert not {"access_token", "refresh_token", "id_token"} & set(account(c))
+
+    openai.revokes = True
+    n = begun(k, "sign-in", vendor="chatgpt")
+    address = heard(k, n, "address")["address"]
+    assert hint_of(address) is None, "hinted after a sign-out"
+    back = openai.authorize(address)
+    code_of(openai, back)
+    assert browse(back) == 200
+    heard(k, n, "done")
+    saved = account(c)
+    n = begun(k, "sign-out", vendor="chatgpt", account="default")
+    assert "unconfirmed" not in heard(k, n, "done", "sign-out")
+    assert openai.revoked[-1]["token"] == saved["refresh_token"]
+
+    login(c, openai)
+    saved = account(c)
+    n, redirect = sign_in(k)
+    try:
+        k.ask("restart", now=True)
+    except Gone:
+        pass
+    no_longer_listens(redirect)
+    assert account(c) == saved
+    told_to = without_addresses(openai, k.signing + other.signing)
+    no_secret_told(c, openai, json.dumps([told_to, k.records, k.notices]))
+    assert not openai.wrong, openai.wrong
     c.kill()
 
 
 if __name__ == "__main__":
     run([signed_in_by_the_browser, signed_in_by_a_pasted_address, a_sign_in_that_is_given_up, not_signed_in,
-         renewed_and_ended, two_accounts_and_a_limit, a_session_keeps_its_account])
+         renewed_and_ended, two_accounts_and_a_limit, a_session_keeps_its_account, signed_in_by_a_client,
+         a_clients_sign_in_ends_and_signs_out])

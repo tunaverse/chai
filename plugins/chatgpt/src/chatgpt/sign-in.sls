@@ -1,7 +1,8 @@
 #!chezscheme
 (library (chatgpt sign-in)
   (export sign-in! sign-out!)
-  (import (chezscheme) (json) (net) (net tcp) (digest) (libcurl) (chatgpt accounts) (chatgpt catalog))
+  (import (chezscheme) (json) (net) (net tcp) (digest) (libcurl) (chatgpt accounts) (chatgpt catalog)
+    (sessions conditions))
 
   ;;; OpenAI's "Sign in with ChatGPT" for open-source programs that run on the user's computer:
   ;;; https://developers.openai.com/siwc/token-sharing-open-source/sign-in
@@ -97,7 +98,9 @@
 
   (define (%claims token client nonce)
     (define (refuse why) (errorf #f "ChatGPT's answer is not to be trusted: ~a" why))
-    (define (decoded part) (string->json (utf8->string (%decode part))))
+    ;; What raises here can quote a piece of the token.
+    (define (read-of thunk) (guard (c [#t (refuse "its ID token cannot be read")]) (thunk)))
+    (define (decoded part) (read-of (lambda () (string->json (utf8->string (%decode part))))))
     (let ([parts (if (string? token) (%split token #\.) '())])
       (unless (= (length parts) 3) (refuse "there is no ID token"))
       (let*-values ([(header) (decoded (car parts))]
@@ -109,7 +112,8 @@
                      (vector->list (%field keys "keys")))]
               [audience (%field claims "aud")])
           (unless (and (equal? (%field header "alg") "RS256") key
-                       (%signed? (string-append (car parts) "." (cadr parts)) (%decode (caddr parts)) key))
+                       (%signed? (string-append (car parts) "." (cadr parts)) (read-of (lambda () (%decode (caddr parts))))
+                         key))
             (refuse "its signature is wrong"))
           (unless (equal? (%field claims "iss") (issuer)) (refuse "another issued it"))
           (unless (if (vector? audience) (member client (vector->list audience)) (equal? audience client))
@@ -138,6 +142,10 @@
                (loop (+ i 1))]))))
       (utf8->string (done))))
 
+  ;; An error's code is a word; anything else that is in its place is not repeated, as it may be what was pasted.
+  (define (%error-word text)
+    (if (for-all (lambda (c) (or (char-alphabetic? c) (memv c '(#\_ #\-)))) (string->list text)) text "no reason given"))
+
   ;; What the listener is asked for and what is pasted both pass here. Gives (code CODE CLIENT), (denied WHY), or
   ;; (wrong WHY) for an address that is not the answer to this sign-in, which goes on.
   (define (%answer address redirect state registered)
@@ -157,7 +165,7 @@
                  [client (of "client_id")])
             (cond
               [(not (equal? (of "state") state)) (list 'wrong "that address is of another sign-in")]
-              [(of "error") (list 'denied (of "error"))]
+              [(of "error") (list 'denied (%error-word (of "error")))]
               [(not (of "code")) (list 'wrong "that address has no code")]
               [(and registered client (not (string=? client registered)))
                (list 'denied "the answer is for another registration")]
@@ -246,7 +254,8 @@
                   [(open) (serve (cdr rest) (cons (car rest) open))]
                   [(closed) (serve (cdr rest) open)]
                   [else result]))
-              (let ([line (pasted)])
+              (let ([line (guard (e [#t (for-each (lambda (c) (socket-close! (connection-socket c))) open) (raise e)])
+                            (pasted))])
                 (if line
                     (let ([answer (%answer line redirect state registered)])
                       (cond
@@ -261,7 +270,7 @@
       '(("content-type" . "application/x-www-form-urlencoded")) (form-body fields)))
 
   ;; The sign-in that listens on LISTENER, for the registration that ACCOUNT, or #f, has.
-  (define (%attempt name account host listener show pasted warn)
+  (define (%attempt name account host listener show pasted warn keep)
     (let*-values ([(address port) (tcp-socket-address listener)]
                   [(origin) (format "http://127.0.0.1:~a" port)]
                   [(redirect) (string-append origin "/auth/callback")]
@@ -270,27 +279,30 @@
                   [(verifier) (%random)])
       (define registered (account-field account "client_id"))
       (define email (account-field account "email"))
-      (show
+      (define id-token (account-field account "id_token"))
+      (define (authorize hint)
         (string-append (auth-url "/api/accounts/authorize") "?"
           (form-body
             `(("client_id" . ,(or registered "dynamic_agent_client"))
               ,@(cond
                   [(not registered) '(("agent_name_hint" . "Chai"))]
-                  [email `(("login_hint" . ,email))]
-                  [else '()])
+                  [else `(,@hint ,@(if email `(("login_hint" . ,email)) '()))])
               ("ext_agent_host_id" . ,host) ("response_type" . "code") ("redirect_uri" . ,redirect) ("scope" . ,scope)
               ("resource" . ,resource) ("state" . ,state) ("nonce" . ,nonce) ("code_challenge_method" . "S256")
-              ("code_challenge" . ,(%encode (%sha256 verifier))))))
-        redirect)
+              ("code_challenge" . ,(%encode (%sha256 verifier)))))))
+      (show (authorize '()) redirect (authorize (if id-token `(("id_token_hint" . ,id-token)) '())))
       (let ([answer (%wait listener origin redirect state registered pasted warn)])
         (when (eq? (car answer) 'denied) (errorf #f "ChatGPT was not signed in to: ~a" (cadr answer)))
-        (%exchange name (cadr answer) (caddr answer) redirect verifier nonce))))
+        (%exchange name (cadr answer) (caddr answer) redirect verifier nonce keep))))
 
-  (define (sign-in! name show pasted warn)
-    "Signs in to ChatGPT as the account NAME, and gives two values: the email address and the models. (SHOW URL
-REDIRECT) is to get the user to the address URL, from which his browser comes back to REDIRECT. (PASTED) is called over
-and over: it waits a moment, as its caller's program waits, and gives a line that the user pasted when his browser
-cannot come back, or #f. (WARN WHY) says why a line was not taken. Returns when the sign-in is done."
+  (define (sign-in! name show pasted warn keep)
+    "Signs in to ChatGPT as the account NAME, and gives two values: the email address and the models. (SHOW ADDRESS
+REDIRECT HINTED) is to get the user to the address ADDRESS, from which his browser comes back to REDIRECT; HINTED is the
+same address with the account's ID token, which is for a browser to open and for nothing that keeps or prints it.
+(PASTED) is called over and over: it waits a moment, as its caller's program waits, and gives a line that the user pasted
+when his browser cannot come back, or #f; it raises when the sign-in is to end. (WARN WHY) says why a line was not taken.
+(KEEP THUNK) calls THUNK, which saves the account, unless the sign-in is to end, when it raises. Returns when the sign-in
+is done."
     (let* ([host (host-id)]
            [account (with-accounts (lambda () (read-account name)))]
            [listener (tcp-listen "127.0.0.1" 0)])
@@ -298,12 +310,12 @@ cannot come back, or #f. (WARN WHY) says why a line was not taken. Returns when 
       (call-with-values
         (lambda ()
           (guard (c [#t (socket-close! listener) (raise c)])
-            (%attempt name account host listener show pasted warn)))
+            (%attempt name account host listener show pasted warn keep)))
         (lambda (email models)
           (socket-close! listener)
           (values email models)))))
 
-  (define (%exchange name code client redirect verifier nonce)
+  (define (%exchange name code client redirect verifier nonce keep)
     (let-values ([(status body)
                   (%token-request
                     `(("grant_type" . "authorization_code") ("client_id" . ,client) ("code" . ,code)
@@ -311,26 +323,27 @@ cannot come back, or #f. (WARN WHY) says why a line was not taken. Returns when 
       (unless (and (= status 200) (string? (%field body "access_token")) (string? (%field body "refresh_token")))
         (errorf #f "OpenAI did not give a sign-in: status ~a" status))
       (unless (member "chatgpt.tokens.use.direct" (%split (or (%field body "scope") "") #\space))
-        (errorf #f "you are signed in, but did not allow Chai to use your ChatGPT plan; run it again and allow it"))
+        (errorf #f "you are signed in, but did not allow Chai to use your ChatGPT plan; sign in again and allow it"))
       (let* ([claims (%claims (%field body "id_token") client nonce)]
              [subject (%field claims "sub")]
              [email (%field claims "email")]
              [token (%field body "access_token")])
         (with-accounts
           (lambda ()
-            (let ([known (account-field (read-account name) "subject")])
-              (when (and known (not (equal? known subject)))
-                (errorf #f "~a is the name of another ChatGPT account; sign in to this one under another name" name)))
-            (save-account! name
-              `(("client_id" . ,client) ("subject" . ,subject) ,@(if (string? email) `(("email" . ,email)) '())
-                ,@(if (stand-in) `(("stand-in" . ,(stand-in))) '())
-                ("access_token" . ,token)
-                ("refresh_token" . ,(%field body "refresh_token"))
-                ("expires" . ,(+ (%now) (or (%field body "expires_in") 3600)))))))
+            (keep
+              (lambda ()
+                (let ([known (account-field (read-account name) "subject")])
+                  (when (and known (not (equal? known subject)))
+                    (errorf #f "~a is the name of another ChatGPT account; sign in to this one under another name" name)))
+                (save-account! name
+                  `(("client_id" . ,client) ("subject" . ,subject) ,@(if (string? email) `(("email" . ,email)) '())
+                    ,@(if (stand-in) `(("stand-in" . ,(stand-in))) '())
+                    ("id_token" . ,(%field body "id_token"))
+                    ("access_token" . ,token)
+                    ("refresh_token" . ,(%field body "refresh_token"))
+                    ("expires" . ,(+ (%now) (or (%field body "expires_in") 3600)))))))))
         (values email
-          (guard (c [#t (fprintf (current-error-port) "chai: the models were not given: ")
-                        (display-condition c (current-error-port))
-                        (newline (current-error-port))
+          (guard (c [#t (fprintf (current-error-port) "chai: the models were not given: ~a\n" (condition-text c))
                         '()])
             (fetch-models! name token))))))
 
@@ -354,13 +367,17 @@ cannot come back, or #f. (WARN WHY) says why a line was not taken. Returns when 
           [else #f]))))
 
   (define (sign-out! name)
-    "Forgets the tokens of the account NAME. Gives 'absent when it was not signed in, and else whether OpenAI confirmed
-that the sign-in has ended."
+    "Forgets the tokens of the account NAME, its ID token too. Gives 'absent when it was not signed in, and else whether
+OpenAI confirmed that the sign-in has ended."
     (with-accounts
       (lambda ()
         (let ([account (read-account name)])
           (if (signed-in? account)
               (let ([confirmed? (%revoked? account)])
                 (forget-tokens! name)
+                (forget! name '("id_token"))
                 confirmed?)
-              'absent))))))
+              (begin
+                ;; The sign-in had ended, and this is the user's word that he is done with it.
+                (forget! name '("id_token"))
+                'absent)))))))

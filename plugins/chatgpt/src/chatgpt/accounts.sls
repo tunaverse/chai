@@ -1,8 +1,8 @@
 #!chezscheme
 (library (chatgpt accounts)
-  (export account-name? account-names read-account signed-in? account-field save-account! forget-tokens! with-accounts
+  (export account-name? account-names read-account signed-in? account-field save-account! forget! forget-tokens! with-accounts
     access-token host-id random-text stand-in issuer api-url auth-url resource http-call form-body write-private!)
-  (import (chezscheme) (json) (libcurl) (sessions places))
+  (import (chezscheme) (json) (libcurl) (sessions places) (sessions conditions))
 
   (define resource "https://api.openai.com/v1")
 
@@ -72,12 +72,16 @@
   (define (save-account! name account)
     (write-private! (file (string-append name ".json")) (json->string account)))
 
-  (define (forget-tokens! name)
-    "Keeps of the account NAME only what a later sign-in to it needs."
+  (define (forget! name fields)
+    "Removes the FIELDS of what is saved of the account NAME."
     (let ([account (read-account name)])
       (when account
-        (save-account! name
-          (remp (lambda (field) (member (car field) '("access_token" "refresh_token" "expires"))) account)))))
+        (save-account! name (remp (lambda (field) (member (car field) fields)) account)))))
+
+  ;; The ID token stays, so that a sign-in after this one ended by itself can be hinted with it; a sign-out drops it.
+  (define (forget-tokens! name)
+    "Forgets the tokens that the account NAME asks and renews with."
+    (forget! name '("access_token" "refresh_token" "expires")))
 
   ;; A token that renews is replaced by the renewal, so two renewals of one token, by two threads or by Chai and a
   ;; command, would end the sign-in. The lock is unlocked before it is closed, as a process that was started meanwhile
@@ -168,10 +172,14 @@
 
   ;; Two values: a token of the account NAME, and the milliseconds until it is to be asked for again. LAST is what this
   ;; gave before, or #f: asked again before the token is due, it was refused, and is renewed. Raises when the sign-in
-  ;; has ended, saying what to run.
+  ;; has ended.
   (define (access-token name last)
     ;; chez-ai shows the message of such a condition and none of its irritants.
-    (define (again why) (error #f (format "~a. To sign in again, run: chai login chatgpt ~a" why name)))
+    (define (again why)
+      (raise
+        (condition (make-signed-out "chatgpt" name)
+          (make-message-condition
+            (format "~a. Sign in to it again; in a terminal: chai login chatgpt ~a" why name)))))
     (with-accounts
       (lambda ()
         (let ([account (read-account name)])

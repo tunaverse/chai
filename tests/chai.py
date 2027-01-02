@@ -59,7 +59,7 @@ class Client:
             self.s.close()
             raise
         self.f = self.s.makefile("rb")
-        self.answers, self.records, self.live, self.notices = {}, {}, {}, []
+        self.answers, self.records, self.live, self.notices, self.signing = {}, {}, {}, [], []
         self.lock, self.number, self.gone, self.log = threading.Condition(), 0, False, None
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -74,6 +74,8 @@ class Client:
                         self.answers[m["answer"]] = m
                     elif "notice" in m:
                         self.notices.append((time.time(), m["notice"]))
+                    elif "sign-in" in m or "sign-out" in m:
+                        self.signing.append(m)
                     elif "live" in m:
                         key, text = self.live.get(m["session"], (None, ""))
                         if m["at"] == 0:

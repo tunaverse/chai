@@ -239,20 +239,33 @@ A provider that wants its text shown as it comes calls the request's `on-event`,
 
 ## A vendor with a sign-in
 
-A vendor whose keys last a short while gives a renewed credential: its procedure returns a key and how many milliseconds it lasts. Chai asks again when the key is over or refused. What it renews from, here a token that the user got from the vendor, stays in a file that only the user can read. When the token has ended, the turn fails with what to do, and the next message tries again.
+A vendor is signed in to from a client, such as an editor, when its plugin adds an entry to the table `models:sign-ins`, under the name it has in `models:providers`: `(models:make-sign-in LABEL USAGE ACCOUNTS SIGN-IN SIGN-OUT)`, as the `chatgpt` plugin does. `LABEL` is what the vendor is called, and `USAGE` the address of its page about an account, or `#f`. Chai passes what the user sees and types between the client and the plugin, as [the protocol](protocol.md#signing-in) says; the plugin talks to the vendor and keeps the tokens. All three procedures run on threads of their own.
+
+- `(ACCOUNTS)` gives the accounts, each an alist with `name`, `signed-in` and maybe `as`, who is signed in. A vendor with one account gives one, signed in or not.
+- `(SIGN-IN NAME SHOW PASTED REFUSE KEEP)` signs in and returns who that is, or `#f`. `(SHOW PAGE)` tells the user what to do: `PAGE` has `address`, the page for his browser, and may have `code`, to type there, `paste`, what he may bring back from it, such as `"Address"` or `"Code"`, and `note`. `(PASTED)` waits a moment and gives what he pasted, or `#f`. Call it again and again while you wait, also when nothing is to be pasted: it raises when the sign-in is to end. `(REFUSE WHY)` tells him why what he pasted was not taken. Save the account in a thunk given to `(KEEP THUNK)`, so that a sign-in that was cancelled leaves it as it was.
+- `(SIGN-OUT NAME)` forgets the account's tokens and returns `#t`, or, when the vendor did not confirm that the sign-in has ended, a text that says where the user can end it himself.
+
+What these raise is shown to the user, so it quotes no token, code or pasted text. A plugin should not ask for a key or a token with `tools:ask!`: its answers are saved with the session.
+
+A request that cannot be made without a sign-in raises `(models:raise-signed-out VENDOR ACCOUNT WHY)`. The turn fails with `WHY`, and its record names the account, so that a client can offer the sign-in. Keys that last a short while come from a renewed credential, whose procedure returns a key and how many milliseconds it lasts; ask for the key before the request, as below, so that what the renewal raises reaches Chai as it is.
+
+This vendor wants a code typed on its page:
 
 ```scheme
 #!chai
 (plugin acme)
-(import (chai) (models) (tables) (options) (json) (libcurl) (only (ai) anthropic at-url renewed-credential))
+(import (chai) (models) (tables) (options) (json) (libcurl)
+  (only (ai) anthropic at-url make-provider renewed-credential) (only (ai provider) provider-answer)
+  (only (ai credential) credential-key) (only (ai request) request-canceller))
 
 (options:define-option url "https://api.acme.example" string? "Where Acme's API is.")
 
 (define (%token-file) (string-append (getenv "HOME") "/.config/chai/acme-token"))
 
 (define (%sign-in-again why)
-  (error #f (format "~a. Put a new token from Acme in ~a, which only you may read (chmod 600), and send your message again."
-              why (%token-file))))
+  (models:raise-signed-out "acme" "default"
+    (format "~a. Sign in to Acme again, or put a new token from it in ~a, which only you may read (chmod 600)."
+      why (%token-file))))
 
 (define (%token)
   (unless (file-exists? (%token-file)) (%sign-in-again "there is no sign-in for Acme"))
@@ -268,17 +281,55 @@ A vendor whose keys last a short while gives a renewed credential: its procedure
       (%sign-in-again "your token for Acme has a control character in it"))
     token))
 
+;; The answer as read from JSON, or #f when Acme says no.
+(define (%post path body)
+  (let ([response (http-request (make-http-client) "POST" (string-append (url) path)
+                    '(("content-type" . "application/json")) (string->utf8 (json->string body)))])
+    (and (= (http-response-status response) 200) (string->json (utf8->string (http-response-body response))))))
+
+(define (%field object name) (cdr (assoc name object)))
+
 (define (%renew)
-  (let ([response (http-request (make-http-client) "POST" (string-append (url) "/token")
-                    '(("content-type" . "application/json"))
-                    (string->utf8 (json->string `(("token" . ,(%token))))))])
-    (if (= (http-response-status response) 200)
-        (let ([body (string->json (utf8->string (http-response-body response)))])
-          (values (cdr (assoc "key" body)) (* 1000 (cdr (assoc "expires-in" body)))))
+  (let ([got (%post "/token" `(("token" . ,(%token))))])
+    (if got
+        (values (%field got "key") (* 1000 (%field got "expires-in")))
         (%sign-in-again "your sign-in for Acme has ended"))))
 
 (define %credential (renewed-credential %renew "acme"))
-(tables:set! models:providers "acme" (lambda () (at-url (anthropic %credential) (string-append (url) "/v1"))))
-```
 
-A sign-in that needs the user in a browser can tell him with `server:tell-user!` and listen for the answer itself. A plugin should not ask for a key or a token with `tools:ask!`: its answers are saved with the session.
+(define (%answer request)
+  (credential-key %credential #f (request-canceller request))
+  ((provider-answer (at-url (anthropic %credential) (string-append (url) "/v1"))) request))
+
+(define (%accounts) `((("name" . "default") ("signed-in" . ,(file-exists? (%token-file))))))
+
+(define (%write-token! token)
+  (delete-file (%token-file))
+  (let ([out (open-output-file (%token-file))])
+    ;; Before the token is in it.
+    (chmod (%token-file) #o600)
+    (put-string out token)
+    (close-port out)))
+
+(define (%sign-in name show pasted refuse keep)
+  (unless (string=? name "default") (error #f "Acme has one account, which is named default"))
+  (let ([begun (or (%post "/device" '()) (error #f "Acme did not begin a sign-in"))])
+    (show `(("address" . ,(%field begun "address")) ("code" . ,(%field begun "code"))
+            ("note" . "Type the code on Acme's page.")))
+    (let wait ([ticks 0])
+      (pasted)
+      (cond
+        ;; Acme is asked every two seconds or so.
+        [(< ticks 20) (wait (+ ticks 1))]
+        [(%post "/device/token" `(("device" . ,(%field begun "device"))))
+         => (lambda (got) (keep (lambda () (%write-token! (%field got "token")))) #f)]
+        [else (wait 0)]))))
+
+(define (%sign-out name)
+  (let ([ended? (and (file-exists? (%token-file)) (%post "/revoke" `(("token" . ,(%token)))))])
+    (delete-file (%token-file))
+    (if ended? #t "You can end the sign-in in Acme's settings.")))
+
+(tables:set! models:providers "acme" (lambda () (make-provider "acme" %answer)))
+(tables:set! models:sign-ins "acme" (models:make-sign-in "Acme" #f %accounts %sign-in %sign-out))
+```

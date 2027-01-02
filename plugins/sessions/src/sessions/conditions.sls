@@ -1,6 +1,11 @@
 (library (sessions conditions)
-  (export condition-text without-header-values hold-raise held-value)
+  (export condition-text without-header-values hold-raise held-value
+    make-signed-out signed-out? signed-out-vendor signed-out-account)
   (import (chezscheme) (only (kernel) cancelled?))
+
+  ;; What fails for want of a sign-in names it, so that the record of the failure can.
+  (define-condition-type &signed-out &error make-signed-out signed-out?
+    (vendor signed-out-vendor) (account signed-out-account))
 
   ;; chez-libcurl, when it refuses headers, puts all of them in what it raises, and one of them can hold a key.
   (define (without-header-values c)

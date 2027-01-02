@@ -29,6 +29,10 @@
 ;; Any JSON value.
 (define (%data? x) #t)
 
+;; The account that is to be signed in to before a failed request can be made.
+(define (%sign-in? x)
+  (and (%object? x) (let ([v (assoc "vendor" x)] [a (assoc "account" x)]) (and v a (string? (cdr v)) (string? (cdr a))))))
+
 ;; What is known of a model's reply, and of what it took. The parts are in the order they came, a signed one as the
 ;; vendor signed it; usage is split as the vendor splits it, and price is what a million tokens cost then.
 (define %reply-fields
@@ -58,7 +62,7 @@
     ("asked" ("takes" ,(%vector-of %count?)) ("turn" ,%count?))
     ("reply" ("asked" ,%count?) ,@(%required '("parts" "stop" "vendor" "model") %reply-fields))
     ("failed" ("asked" ,%count? optional) ("why" ,string?) ("kind" ,string?) ("too-long" ,boolean? optional) ("retry-at" ,%count? optional)
-      ,@%reply-fields)
+      ("sign-in" ,%sign-in? optional) ,@%reply-fields)
     ("started" ("call" ,string?))
     ("ended" ("call" ,string?) ("outcome" ,%outcome?) ("text" ,string?) ("images" ,(%vector-of %image?) optional)
       ("data" ,%data? optional))

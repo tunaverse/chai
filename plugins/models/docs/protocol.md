@@ -39,6 +39,10 @@ A request has `do`, `number` and what `do` needs. Its answer is `{"answer": NUMB
 | `stop-call` | `session`, `call` | Stops one call, also one in the background. `found`: whether it went on |
 | `output` | `session`, `call`, `from` (a byte, 0 when left out) | What the call has written so far, from there on: `text`, at most 64 KB, `from`, `to`, where to ask next, and `done`: whether there will be no more. A client that shows a command asks again while `done` is false |
 | `free` | | Ends what has held every session up for a second. `was`: the plugin it was in, or null when nothing held them. A session whose own loop is ended goes on in a new one |
+| `accounts` | | `vendors`: those that can be signed in to, and their accounts. See [Signing in](#signing-in) |
+| `sign-in` | `vendor`, [`account`] (`default` when left out) | Begins a sign-in, which goes on in messages |
+| `sign-in-answer` | `sign-in`: the `number` of the `sign-in`, `text`, or `cancel`: true | Passes on what the user pasted, or ends the sign-in |
+| `sign-out` | `vendor`, `account` | Signs out, and tells how it went in a message |
 | `restart` | `now` (true or false) | Restarts Chai in the same process, which reads the configuration again. Without `now` it waits for the replies that come in, a minute at most. The connection ends |
 
 The answer to `state` has:
@@ -61,7 +65,32 @@ The answer to `state` has:
 | `labels` | `{"on", "text"}` of each label |
 | `questions` | `{"n", "call", "text", "choices"}` of each question that waits for the user. `choices` are answers to pick from, and may be none; the user may always write his own |
 
-The answer to `models` has `models`: for each, `model`, `window`, `max-output`, `efforts`, `prices`, and `images`: whether it takes pictures. A model that takes none is told that there was one.
+The answer to `models` has `models`, those of the vendors that can be asked, so none of one whose key is to come from an environment variable that Chai does not have, or that has no account signed in: for each, `model`, `window`, `max-output`, `efforts`, `prices`, and `images`: whether it takes pictures. A model that takes none is told that there was one.
+
+## Signing in
+
+Chai signs in to a vendor and keeps the tokens; a client shows what the user is to do and passes on what he types. A [vendor's plugin](plugins.md#a-vendor-with-a-sign-in) adds itself.
+
+The answer to `accounts` has `vendors`: for each, `vendor`, `label`, `usage` (the address of the vendor's page about an account, or null) and `accounts`, each `{"name", "signed-in"}` with `as`, who is signed in, where the vendor tells.
+
+`sign-in` and `sign-out` are answered at once, with nothing more, and hold up no other request. What follows comes as messages to the connection that asked, and to no other. Those of a sign-in have `sign-in`, the `number` of the request:
+
+```json
+{"sign-in": 7, "address": "https://vendor.example/authorize?x=y", "paste": "Address", "note": "..."}
+{"sign-in": 7, "wrong": "that address is of another sign-in"}
+{"sign-in": 7, "done": true, "as": "you@example.com"}
+{"sign-in": 7, "failed": "cancelled"}
+```
+
+The first has `address`, a page for the user's browser, and may have `code`, which he types there; `paste`, what he may bring back from the page, which the client sends with `sign-in-answer`; and `note`, to say with it. When the browser runs on another computer than Chai, what is pasted is what ends the sign-in. Treat `address` as a secret: it can hold what says who the user is, as ChatGPT's hint of the account does. Do not log it, save it or show it as text; open it, or offer it as a link.
+
+`wrong` says why what was sent was not taken, and the sign-in goes on. `done` or `failed` ends it.
+
+A sign-in belongs to its connection. It ends when that ends, when it is cancelled, when another sign-in to the same account begins, when the account is signed out of and when Chai restarts; the account is then as it was before.
+
+A sign-out is told in one message: `{"sign-out": NUMBER, "done": true}`, with `unconfirmed`, where the user can end the sign-in himself, when the vendor did not confirm that it has ended, or `{"sign-out": NUMBER, "failed": TEXT}`.
+
+A `failed` record with `sign-in`, `{"vendor", "account"}`, is of a request that needs that sign-in.
 
 ## Skills and prompts
 

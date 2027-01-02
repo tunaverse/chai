@@ -1,7 +1,7 @@
 #!chai
 (plugin server)
-(import (chai) (sessions) (sessions places) (sessions conditions) (models) (tools) (skills) (hooks) (plugins)
-        (json) (net) (net unix) (only (ai image) image-problem)
+(import (chai) (sessions) (sessions places) (sessions conditions) (models) (tools) (skills) (hooks) (plugins) (tables)
+        (timers) (json) (net) (net unix) (only (ai image) image-problem)
         (prefix (sessions state) state:))
 
 ;; docs/protocol.md has what a client sends and gets.
@@ -182,7 +182,83 @@
                                  ("choices" . ,(or (state:question-choices q) '#()))))
                              (remp state:question-answer (state:state-questions now))))))))
 
+;;; Sign-ins
+
+;; One that goes on, in a task of its own, for the connection that asked for it and for no other. ended is why it is to
+;; end, or #f: what the vendor's procedure waits with, and what saves its account, raise from then on.
+(define-record-type (%signing %make-signing %signing?) (nongenerative) (sealed #t)
+  (fields client number vendor account mutex (mutable ended) (mutable pasted)))
+
+;; Under %mutex.
+(define %signings '())
+
+(define (%signings-where ok?) (with-mutex %mutex (filter ok? %signings)))
+
+(define (%of-account? vendor account)
+  (lambda (s) (and (string=? (%signing-vendor s) vendor) (string=? (%signing-account s) account))))
+
+;; An account that is being saved is saved before this returns.
+(define (%end! s why)
+  (with-mutex (%signing-mutex s) (unless (%signing-ended s) (%signing-ended-set! s why))))
+
+(define (%unless-ended! s) (when (%signing-ended s) (error #f (%signing-ended s))))
+
+(define (%pasted s)
+  (sleep (make-time 'time-duration 100000000 0))
+  (with-mutex (%signing-mutex s)
+    (%unless-ended! s)
+    (let ([lines (%signing-pasted s)])
+      (and (pair? lines) (begin (%signing-pasted-set! s (cdr lines)) (car lines))))))
+
+(define (%keep! s save)
+  (with-mutex (%signing-mutex s) (%unless-ended! s) (save)))
+
+;; An assertion's irritants are the values that were wrong, which may be a token or what the user pasted.
+(define (%why vendor c)
+  (cond
+    [(assertion-violation? c)
+     (report-warning 'server "signing in to or out of ~a: ~a~a" vendor
+       (if (who-condition? c) (format "~a: " (condition-who c)) "")
+       (if (message-condition? c) (condition-message c) "an assertion failed"))
+     "the vendor's plugin failed; Chai's log says where"]
+    [else (condition-text c)]))
+
+(define (%page page)
+  (unless (and (list? page) (for-all pair? page) (assoc "address" page))
+    (assertion-violation 'models:sign-in "the page to show needs an address"))
+  (filter (lambda (field) (and (member (car field) '("address" "code" "paste" "note")) (string? (cdr field)))) page))
+
+(define (%sign-in! s procedure)
+  (define (tell fields) (%send! (%signing-client s) (cons (cons "sign-in" (%signing-number s)) fields)))
+  (let ([outcome
+          (guard (c [#t `(("failed" . ,(or (%signing-ended s) (%why (%signing-vendor s) c))))])
+            (let ([who (procedure (%signing-account s)
+                         (lambda (page) (%unless-ended! s) (tell (%page page)))
+                         (lambda () (%pasted s))
+                         (lambda (why) (tell `(("wrong" . ,why))))
+                         (lambda (save) (%keep! s save)))])
+              `(("done" . #t) ,@(if (string? who) `(("as" . ,who)) '()))))])
+    (with-mutex %mutex (set! %signings (remq s %signings)))
+    (tell outcome)))
+
+(define (%sign-in-of vendor)
+  (or (tables:ref models:sign-ins vendor #f) (errorf #f "no plugin signs in to the vendor ~a" vendor)))
+
+;; A vendor that fails to list its accounts hides no other vendor.
+(define (%vendors)
+  (list->vector
+    (map (lambda (entry)
+           (let ([v (cdr entry)])
+             `(("vendor" . ,(car entry))
+               ("label" . ,(models:sign-in-label v))
+               ("usage" . ,(or (models:sign-in-usage v) 'null))
+               ("accounts" . ,(list->vector
+                                (guard (c [(not (cancelled? c)) (%why (car entry) c) '()])
+                                  ((models:sign-in-accounts v))))))))
+      (tables:entries models:sign-ins))))
+
 (define (%do c request)
+  (define (request-number) (let ([n (assoc "number" request)]) (if n (cdr n) 'null)))
   (define (session) (%need request "session" string?))
   ;; Apart from the keys that Chai and its plugins give their own records.
   (define (key) (string-append "client:" (%need request "id" string?)))
@@ -237,6 +313,46 @@
                          (map (lambda (w) (cdr (assoc "id" w)))
                            (filter (lambda (w) (cdr (assoc "held" w))) (%waiting (%open id))))))))]
     [("state") (%state (session))]
+    [("accounts") `(("vendors" . ,(%vendors)))]
+    [("sign-in")
+     (let* ([vendor (%need request "vendor" string?)]
+            [account (%may request "account" string? "default")]
+            [procedure (models:sign-in-procedure (%sign-in-of vendor))]
+            [s (%make-signing c (request-number) vendor account (make-mutex) #f '())]
+            [others (with-mutex %mutex
+                      (let ([others (filter (%of-account? vendor account) %signings)])
+                        (set! %signings (cons s %signings))
+                        others))])
+       (for-each (lambda (o) (%end! o "another sign-in to this account was begun")) others)
+       (fork-task (lambda (restore) (%sign-in! s procedure)))
+       '())]
+    [("sign-in-answer")
+     (let* ([number (%need request "sign-in" %count?)]
+            [cancel? (%may request "cancel" boolean? #f)]
+            [text (and (not cancel?) (%need request "text" string?))]
+            [found (%signings-where (lambda (s) (and (eq? (%signing-client s) c) (eqv? (%signing-number s) number))))])
+       (cond
+         [cancel? (for-each (lambda (s) (%end! s "cancelled")) found)]
+         [(null? found) (errorf #f "that sign-in is over")]
+         [else
+          (let ([s (car found)])
+            (with-mutex (%signing-mutex s) (%signing-pasted-set! s (append (%signing-pasted s) (list text)))))])
+       '())]
+    [("sign-out")
+     (let* ([vendor (%need request "vendor" string?)]
+            [account (%need request "account" string?)]
+            [procedure (models:sign-out-procedure (%sign-in-of vendor))]
+            [number (request-number)])
+       (for-each (lambda (s) (%end! s "the account was signed out of"))
+         (%signings-where (%of-account? vendor account)))
+       (fork-task
+         (lambda (restore)
+           (%send! c
+             (cons (cons "sign-out" number)
+               (guard (c1 [#t `(("failed" . ,(%why vendor c1)))])
+                 (let ([confirmed (procedure account)])
+                   `(("done" . #t) ,@(if (string? confirmed) `(("unconfirmed" . ,confirmed)) '()))))))))
+       '())]
     [("models")
      (%on-main (lambda () `(("models" . ,(list->vector (models:catalog))) ("default" . ,(or (models:model) 'null)))))]
     [("commands")
@@ -304,6 +420,7 @@
                               (%do c request))))
               (loop)))))))
   (with-mutex %mutex (set! %clients (remq c %clients)))
+  (for-each (lambda (s) (%end! s "the connection ended")) (%signings-where (lambda (s) (eq? (%signing-client s) c))))
   (gone!)
   (join-task writing)
   (close-port in)
@@ -442,6 +559,12 @@
 (advice-add! plugins:configuration-loaded (lambda (next) (next) (%listen!)))
 (on-exit
   (lambda ()
+    ;; A restart is in the same process, where a listener that a sign-in did not close would stay open.
+    (for-each (lambda (s) (%end! s "Chai is ending")) (%signings-where (lambda (s) #t)))
+    (let wait ([left 40])
+      (when (and (pair? (%signings-where (lambda (s) #t))) (> left 0))
+        (timers:sleep 1/20)
+        (wait (- left 1))))
     ;; macOS goes on accepting on a listener that was shut down, until it is closed.
     (when %listener
       (set! %closing? #t)

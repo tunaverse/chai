@@ -1,6 +1,7 @@
 #!chai
 (plugin chatgpt)
-(import (chai) (sessions) (models) (options) (tables) (chatgpt accounts) (chatgpt catalog)
+(import (chai) (sessions) (sessions conditions) (models) (options) (tables) (chatgpt accounts) (chatgpt catalog)
+  (chatgpt sign-in)
   (only (ai) make-provider prepared renewed-credential)
   (only (ai provider) format-provider provider-answer)
   (only (ai vendor) make-vendor)
@@ -9,9 +10,10 @@
   (only (ai conversation) reply-parts reply-failure reply-with-failure make-failure failure-kind failure-message
     failure-status failure-retryable? failure-retry-after))
 
-;;; The models of a ChatGPT plan, asked through OpenAI's public Responses API with the token that `chai login chatgpt`
-;;; got. chatgpt/MODEL@NAME asks with the account NAME. A session is given that name, and the person it stands for, when
-;;; the model is chosen, or at its first request with a model that names none, and only the user changes either.
+;;; The models of a ChatGPT plan, asked through OpenAI's public Responses API with the token that a sign-in got, by a
+;;; client or `chai login chatgpt`. chatgpt/MODEL@NAME asks with the account NAME. A session is given that name, and the
+;;; person it stands for, when the model is chosen, or at its first request with a model that names none, and only the
+;;; user changes either.
 
 (options:define-option account "default" account-name?
   "The account for chatgpt/MODEL, when a session chooses it; chatgpt/MODEL@NAME chooses another.")
@@ -45,7 +47,9 @@
 (define (%sign-in-of name)
   (let ([found (and (account-name? name) (read-account name))])
     (unless (signed-in? found)
-      (errorf #f "there is no sign-in for the ChatGPT account ~a; run: chai login chatgpt ~a" name name))
+      (models:raise-signed-out "chatgpt" name
+        (format "there is no sign-in for the ChatGPT account ~a. Sign in to it; in a terminal: chai login chatgpt ~a"
+          name name)))
     found))
 
 ;;; The person behind a session's account, kept in the session as notes, of which an `id` sent again adds no second.
@@ -135,7 +139,7 @@
                    (begin (hashtable-set! %tried name now) #t))))
       (fork-task
         (lambda (restore)
-          (guard (c [#t (report c)])
+          (guard (c [#t (report-warning 'chatgpt "the models of the account ~a were not given: ~a" name (condition-text c))])
             (let-values ([(token lasts) (access-token name #f)])
               (fetch-models! name token))))))))
 
@@ -170,7 +174,40 @@
 
 (define %chatgpt (make-provider "chatgpt" %answer))
 
+
+;;; Signing in, for Chai's clients
+
+(define (%check-name name)
+  (unless (account-name? name)
+    (error #f (format "~a cannot name an account: use small letters, digits, - and _" name))))
+
+(define (%accounts)
+  (map (lambda (name)
+         (guard (c [#t `(("name" . ,name) ("signed-in" . #f))])
+           (let* ([found (read-account name)] [email (account-field found "email")])
+             `(("name" . ,name) ("signed-in" . ,(signed-in? found))
+               ,@(if (string? email) `(("as" . ,email)) '())))))
+    (account-names)))
+
+(define (%sign-in name show pasted refuse keep)
+  (%check-name name)
+  (let-values ([(email models)
+                (sign-in! name
+                  (lambda (address redirect hinted)
+                    (show `(("address" . ,hinted) ("paste" . "Address")
+                            ("note" . "Is the browser on another computer? It ends at a page that does not load. \
+                                       Paste its address here."))))
+                  pasted refuse keep)])
+    email))
+
+(define (%sign-out name)
+  (%check-name name)
+  (if (sign-out! name) #t "You can disconnect Chai in ChatGPT's settings, under Usage."))
+
 (tables:set! models:providers "chatgpt" (lambda () (load-catalogs!) %chatgpt))
+
+(tables:set! models:sign-ins "chatgpt"
+  (models:make-sign-in "ChatGPT" "https://chatgpt.com/settings/usage" %accounts %sign-in %sign-out))
 
 (advice-add! models:check-choice
   (lambda (next name level)

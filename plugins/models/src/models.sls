@@ -6,6 +6,41 @@
 (tables:define-table providers
   "Maps a vendor's name to a procedure of no arguments that gives its chez-ai provider. A model is named PROVIDER/ID.")
 
+(tables:define-table sign-ins
+  "Maps a vendor's name to how its accounts are signed in to and out of, made with models:make-sign-in.")
+
+(define-record-type (%sign-in make-sign-in sign-in?)
+  (sealed #t)
+  (fields (immutable label sign-in-label) (immutable usage sign-in-usage) (immutable accounts sign-in-accounts)
+          (immutable in sign-in-procedure) (immutable out sign-out-procedure))
+  (protocol
+    (lambda (new)
+      (lambda (label usage accounts sign-in sign-out)
+        "How a vendor is signed in to. LABEL is its name for the user, and USAGE the address of its page about an account, or
+#f. The procedures run on threads of their own. (ACCOUNTS) gives the accounts there are, each an alist with name,
+signed-in (#t or #f) and maybe as, who is signed in, such as an email address.
+
+(SIGN-IN NAME SHOW PASTED REFUSE KEEP) signs in to the account NAME and returns who that is, or #f. (SHOW PAGE) tells the
+user what to do: PAGE is an alist with address, the page for his browser, and maybe code, to type there; paste, what he
+may bring back, such as \"Address\"; and note, said with it. (PASTED) waits a moment and gives what he pasted, or #f;
+call it over and over while waiting, as it raises when the sign-in is to end, whereupon close what was opened. (REFUSE
+WHY) tells why what was pasted was not taken. Save the account in a thunk given to (KEEP THUNK), which raises instead
+of calling it when the sign-in is to end.
+
+(SIGN-OUT NAME) signs out of the account and returns #t, or, when the vendor did not confirm that the sign-in has ended,
+a text that says where the user can end it himself.
+
+What these raise is shown to the user and saved, so it must quote no token, code or pasted text."
+        (assert (string? label))
+        (assert (or (not usage) (string? usage)))
+        (assert (and (procedure? accounts) (procedure? sign-in) (procedure? sign-out)))
+        (new label usage accounts sign-in sign-out)))))
+
+(define (raise-signed-out vendor account why)
+  "Raises from a provider that VENDOR's account ACCOUNT is to be signed in to first, WHY saying so to the user. The
+record of the failed request names both, so that a client can offer the sign-in."
+  (raise (condition (make-signed-out vendor account) (make-message-condition why))))
+
 (define (%level? v) (and (member v '("none" "minimal" "low" "medium" "high" "xhigh" "max")) #t))
 
 (options:define-option model #f (lambda (v) (or (not v) (string? v)))
@@ -89,8 +124,19 @@ there was one."
   (when (and name (not (string=? name ""))) (let-values ([(provider id) (%chosen name)]) (void)))
   (when (and level (not (string=? level "")) (not (%level? level))) (errorf #f "there is no effort ~s" level)))
 
+;; A request to a vendor whose key is to come from a variable that is not set, or which is signed in to and has no account
+;; that is, can only fail. Whether a file or a command gives a key is not looked at, as the user set those himself and is
+;; to be told what is wrong with them.
+(define (%askable? name provider)
+  (let ([variable (provider-key-variable provider)] [sign-in (tables:ref sign-ins name #f)])
+    (and (or (not variable) (and (getenv variable) #t))
+         (or (not sign-in)
+             (exists (lambda (account) (cdr (assoc "signed-in" account))) ((sign-in-accounts sign-in)))))))
+
 (define (catalog)
-  "The models that are known of the vendors there are: alists with model, window, max-output, efforts and prices."
+  "The models that are known of the vendors that can be asked: alists with model, window, max-output, efforts and
+prices. One whose key is to come from an environment variable that is not set cannot, nor one without an account that is
+signed in."
   (define (number x) (or x 'null))
   (apply append
     (map (lambda (entry)
@@ -107,25 +153,28 @@ there was one."
                                            ("cache-read" . ,(number (prices-cache-read prices)))
                                            ("cache-write" . ,(number (prices-cache-write prices))))
                                          'null)))))
-               (provider-models ((cdr entry))))))
+               (let ([provider ((cdr entry))]) (if (%askable? (car entry) provider) (provider-models provider) '())))))
       (tables:entries providers))))
 
 (define (choices)
-  "The names a session can be given: PROVIDER/ID for each model that a vendor lists, and PROVIDER/ for a vendor that
-lists none."
+  "The names a session can be given: PROVIDER/ID for each model that a vendor that can be asked lists, and PROVIDER/ for
+one that lists none."
   (apply append
     (map (lambda (entry)
            (guard (c [(not (cancelled? c)) (report c) '()])
-             (let ([listed (provider-models ((cdr entry)))])
+             (let* ([provider ((cdr entry))] [listed (provider-models provider)])
                (map (lambda (id) (string-append (car entry) "/" id))
-                 (if (null? listed) '("") (map model-id listed))))))
+                 (cond
+                   [(not (%askable? (car entry) provider)) '()]
+                   [(null? listed) '("")]
+                   [else (map model-id listed)])))))
       (tables:entries providers))))
 
 (define (known? name)
-  "Whether NAME is PROVIDER/ID of a model that the vendor lists, or of a vendor that lists none."
+  "Whether NAME is PROVIDER/ID of a model that the vendor lists, or of a vendor that lists none, and can be asked."
   (guard (c [(not (cancelled? c)) #f])
-    (let-values ([(provider id) (%chosen name)])
-      (or (null? (provider-models provider)) (and (find-model provider id) #t)))))
+    (let-values ([(provider id) (%chosen name)] [(vendor id-again) (%split name)])
+      (and (%askable? vendor provider) (or (null? (provider-models provider)) (and (find-model provider id) #t))))))
 
 ;;; What a request holds
 
@@ -347,7 +396,11 @@ session is to stop."
   (let ([asked (sessions:save-asked! s)])
     (when asked
       (guard (c [(not (cancelled? c))
-                 (sessions:save-failure! s asked `(("why" . ,(condition-text c)) ("kind" . "error")))])
+                 (sessions:save-failure! s asked
+                   `(("why" . ,(condition-text c)) ("kind" . "error")
+                     ,@(if (signed-out? c)
+                           `(("sign-in" . (("vendor" . ,(signed-out-vendor c)) ("account" . ,(signed-out-account c)))))
+                           '())))])
         (let*-values ([(parts) (system s)]
                       [(offered) (%tools tools)]
                       [(told) (sessions:keep-told! s parts tools)]
