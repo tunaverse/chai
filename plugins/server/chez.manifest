@@ -1,0 +1,12 @@
+(library chez-json
+  (git "https://github.com/jaybonthius/chez-json.git")
+  (commit "64e81386f3ad2e7495c74c803278334550d904de"))
+(library chez-net
+  (git "https://github.com/jaybonthius/chez-net.git")
+  (commit "73b1efb745e2c713db1e5691c6cd054a72d6b3ce"))
+(library chez-process
+  (git "https://github.com/jaybonthius/chez-process.git")
+  (commit "24a9abc9d651aad79f96dd3ef29f0c47b04b7078"))
+(library chez-ai
+  (git "https://github.com/jaybonthius/chez-ai.git")
+  (commit "9dd9a67bc6c9796d8b66aa0906d5c8bc61546dcf"))

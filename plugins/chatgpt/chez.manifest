@@ -1,0 +1,16 @@
+(library chez-ai
+  (git "https://github.com/jaybonthius/chez-ai.git")
+  (commit "9dd9a67bc6c9796d8b66aa0906d5c8bc61546dcf"))
+(library chez-json
+  (git "https://github.com/jaybonthius/chez-json.git")
+  (commit "64e81386f3ad2e7495c74c803278334550d904de"))
+(library chez-digest
+  (git "https://github.com/jaybonthius/chez-digest.git")
+  (commit "dc98451cd22fc2fb494e13a976736bc984f28a11"))
+(library chez-libcurl
+  (git "https://github.com/jaybonthius/chez-libcurl.git")
+  (commit "d551f1104b2b734905985e85b9664304682c0959"))
+;; The listener to which the browser comes back.
+(library chez-net
+  (git "https://github.com/jaybonthius/chez-net.git")
+  (commit "73b1efb745e2c713db1e5691c6cd054a72d6b3ce"))

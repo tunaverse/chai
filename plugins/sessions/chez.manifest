@@ -1,0 +1,9 @@
+(library chez-json
+  (git "https://github.com/jaybonthius/chez-json.git")
+  (commit "64e81386f3ad2e7495c74c803278334550d904de"))
+(library chez-sqlite
+  (git "https://github.com/jaybonthius/chez-sqlite.git")
+  (commit "d85212428d5613fcc80d8ca1fdd81cb9aa80d53f"))
+(library chez-digest
+  (git "https://github.com/jaybonthius/chez-digest.git")
+  (commit "dc98451cd22fc2fb494e13a976736bc984f28a11"))

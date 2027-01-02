@@ -1,0 +1,15 @@
+(library chez-html
+  (git "https://github.com/jaybonthius/chez-html.git")
+  (commit "844d5df519c3eff41cd05422b0eb7ef0343e0c9f"))
+(library chez-url
+  (git "https://github.com/jaybonthius/chez-url.git")
+  (commit "ab9133ae0d5db203dee08393569cd09b0003182c"))
+(library chez-net
+  (git "https://github.com/jaybonthius/chez-net.git")
+  (commit "73b1efb745e2c713db1e5691c6cd054a72d6b3ce"))
+(library chez-json
+  (git "https://github.com/jaybonthius/chez-json.git")
+  (commit "64e81386f3ad2e7495c74c803278334550d904de"))
+(library chez-libcurl
+  (git "https://github.com/jaybonthius/chez-libcurl.git")
+  (commit "d551f1104b2b734905985e85b9664304682c0959"))

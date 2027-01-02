@@ -1,5 +1,0 @@
-(library chez-json
-  (git "https://github.com/jaybonthius/chez-json.git")
-  (commit "64e81386f3ad2e7495c74c803278334550d904de")
-  (library-directories ("src" . "build/obj/src"))
-  (build))

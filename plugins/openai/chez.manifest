@@ -1,0 +1,3 @@
+(library chez-ai
+  (git "https://github.com/jaybonthius/chez-ai.git")
+  (commit "9dd9a67bc6c9796d8b66aa0906d5c8bc61546dcf"))

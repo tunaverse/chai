@@ -1,0 +1,3 @@
+(library chez-process
+  (git "https://github.com/jaybonthius/chez-process.git")
+  (commit "24a9abc9d651aad79f96dd3ef29f0c47b04b7078"))

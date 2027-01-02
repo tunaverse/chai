@@ -1,0 +1,9 @@
+(library chez-host
+  (git "https://github.com/jaybonthius/chez-host.git")
+  (commit "4a61b63a625e9f397da0d517a85daf6542e88e22"))
+(library chez-ai
+  (git "https://github.com/jaybonthius/chez-ai.git")
+  (commit "9dd9a67bc6c9796d8b66aa0906d5c8bc61546dcf"))
+(library chez-digest
+  (git "https://github.com/jaybonthius/chez-digest.git")
+  (commit "dc98451cd22fc2fb494e13a976736bc984f28a11"))

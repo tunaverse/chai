@@ -191,7 +191,7 @@ This one runs one call at a time and makes at most ten requests a turn. To use i
 
 ## A model vendor
 
-Chai asks models through [chez-ai](https://github.com/jaybonthius/chez-ai). A vendor is an entry in the table `models:providers`: a name, and a procedure of no arguments that gives a chez-ai provider. Its models are named `NAME/ID`, as in the option `models:model` and the client's `:model`. A plugin that imports chez-ai names it, and what it imports, in a `chai.manifest` beside it; a plugin in `lib/` can use what `models` has brought.
+Chai asks models through [chez-ai](https://github.com/jaybonthius/chez-ai). A vendor is an entry in the table `models:providers`: a name, and a procedure of no arguments that gives a chez-ai provider. Its models are named `NAME/ID`, as in the option `models:model` and the client's `:model`. A plugin that imports chez-ai names it in a `chez.manifest` beside it; a plugin in `lib/` can use what `models` has brought.
 
 A vendor that speaks one of the three common formats takes a few lines. `(anthropic CREDENTIAL)` speaks Messages, `(openai CREDENTIAL)` Responses and `(openai-compatible NAME URL CREDENTIAL)` Chat Completions, and `(at-url PROVIDER URL)` gives the first two another address. A credential is `(key-from-variable NAME)`, `(key-from-file PATH)`, `(key-from-command LINE)` or `(renewed-credential PROCEDURE)`. For a key from one of the first three, `models:add-key-provider!` adds the vendor, as the `anthropic` and `openai` plugins do.
 

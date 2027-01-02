@@ -1,0 +1,6 @@
+(library chez-process
+  (git "https://github.com/jaybonthius/chez-process.git")
+  (commit "24a9abc9d651aad79f96dd3ef29f0c47b04b7078"))
+(library chez-host
+  (git "https://github.com/jaybonthius/chez-host.git")
+  (commit "4a61b63a625e9f397da0d517a85daf6542e88e22"))
